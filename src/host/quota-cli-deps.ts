@@ -1,8 +1,8 @@
 import type { ManagedAccount } from '../common/pool-types.ts'
-import { isSlotAtLeastAsFresh, sameCredentialGrant } from '../domain/credentials/docs.ts'
+import { isProtectedNonConsumerCredential, isSlotAtLeastAsFresh, sameCredentialGrant } from '../domain/credentials/docs.ts'
 import { installSlotTracked, isExternalSlotSignIn } from '../domain/credentials/external-guard.ts'
 import type { CredentialPlatform } from '../domain/credentials/platform.ts'
-import { defaultSlotIo, readPrimaryCredential } from './credential-slot.ts'
+import { defaultSlotIo, readPrimaryCredential, syncPrimaryDiskToken } from './credential-slot.ts'
 
 export interface SyncPrimarySlotOpts {
   respectExternalSignIn?: boolean
@@ -12,7 +12,7 @@ export interface SyncPrimarySlotOpts {
 /**
  * Push `.primary-credential.json` into `io`'s Windows Credential Manager slot
  * whenever the slot is missing, expired/stale, or holds a different grant that
- * is not a protected external sign-in (issue #199).
+ * is not a protected external sign-in or non-consumer/GCP credential (issue #199).
  */
 export function syncPrimarySlotFromStore(
   io: CredentialPlatform,
@@ -21,14 +21,27 @@ export function syncPrimarySlotFromStore(
 ): boolean {
   const raw = readPrimaryCredential(poolDir)?.raw
   if (raw === undefined || raw === '') return false
+  const diskOpts = {
+    baseDir: poolDir,
+    respectExternalSignIn: opts.respectExternalSignIn === true,
+    log: opts.log,
+  }
   const live = io.readSlot()
-  if (isSlotAtLeastAsFresh(live, raw)) return true
+  if (isProtectedNonConsumerCredential(live, raw)) {
+    opts.log('[agy-link] quota token sync skipped: preserving non-consumer / GCP credential in Windows slot')
+    return false
+  }
+  if (isSlotAtLeastAsFresh(live, raw)) {
+    syncPrimaryDiskToken(raw, diskOpts)
+    return true
+  }
   if (!sameCredentialGrant(live, raw) && opts.respectExternalSignIn === true && isExternalSlotSignIn(live, raw, poolDir)) {
     opts.log('[agy-link] quota token sync skipped: preserving external standalone AGY sign-in in Windows slot')
     return false
   }
   try {
     installSlotTracked(io, raw, poolDir, opts.log, 'quota token refresh')
+    syncPrimaryDiskToken(raw, diskOpts)
     return true
   } catch {
     return false

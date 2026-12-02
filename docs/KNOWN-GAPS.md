@@ -76,6 +76,16 @@ and pushes its result later as `tool_call_update` / `agent_message_chunk`.
   process starts, with one reinstall-and-retry; and the primary credential is
   re-asserted once a drained secondary process exits. A process that still
   reports the wrong account is refused instead of billing it.
+- **agy's questions are asked through DSH's own card (issue #236).** Over
+  ACP, agy parks an `ask_question` and ends the turn. When `ask_user_question`
+  is reachable — directly, or inside the PTC tools SDK — the bridge synthesises
+  that call instead of mirroring the step, the turn ends on the card, and the
+  answer returns as its tool result: forwarded to agy as the next prompt, which
+  agy resolves as the pending answer. A question the host timed out on, or a
+  call that failed, ends the hop without calling agy — the card stays
+  answerable and a later reply is an ordinary user message. Without the host
+  tool, on auxiliary calls, and always on the `cli` transport (where agy
+  auto-answers `User Skipped`), nothing changes.
 
 ## Credential injection: what agy actually supports (verified 2026-10-17)
 
@@ -206,6 +216,23 @@ reference-counted slot is the strongest isolation the plugin can provide.
   history.
 
 ## Upstream behaviors observed
+
+- **Switching to another plugin's model compacts with THIS provider first
+  (issue #245).** DSH's `dsh-compaction-basic` prices the switch against the
+  TARGET model's window, but the summary itself is produced by the session's
+  previous model unless `summarizationProvider` / `summarizationModel` are
+  configured (`summarizeWithLlm`: `configured ?? latest ?? agentTarget`). With
+  an Antigravity model as `latest`, a drained pool turns the switch into
+  `Cannot switch to …: context compaction failed: All Antigravity accounts are
+  unavailable …` and the previous model is kept. Two ways out, neither of them
+  a bridge change:
+  1. point the summarizer at a provider that is always available —
+     `compaction.summarizationProvider` + `summarizationModel` in the DSH
+     config — so a switch never needs Antigravity; or
+  2. make sure the pool can serve at switch time (an enabled account outside
+     its cooldown; `/agy clear-cooldown` clears a stale one).
+  Note that step-boundary compaction failure is only a warning in DSH; the
+  model-switch one is fatal by design.
 
 - Permission prompts hang print mode (upstream issue #318) — hence the
   permission-mode design.

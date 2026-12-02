@@ -8,9 +8,11 @@
 // are all registry-file concerns — kept here so `mcp-bridge.ts` stays the
 // transport/bridge file it was.
 import { chmodSync, existsSync, readFileSync, rmSync, unlinkSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { writeFileAtomicSync } from '../common/atomic-write.ts'
 import { SANITIZE_SHIM_NAME, unwrapForeignServers, wrapForeignServers } from './mcp-sanitize.ts'
+import type { PluginConfig } from '../common/types.ts'
 
 /** Registry key stem shared with the bridge (`dsh-tools-<port>`). */
 export const BRIDGE_SERVER_KEY = 'dsh-tools'
@@ -105,6 +107,122 @@ export function unwrapIfOrphaned(servers: Record<string, unknown>): string[] {
   }
   return unwrapForeignServers(servers)
 }
+/**
+ * Where agy keeps its configuration: `GEMINI_CLI_HOME` when the caller sets it
+ * (pool accounts get an isolated home), else `$HOME`.
+ */
+export function agyConfigHome(env: NodeJS.ProcessEnv = process.env): string {
+  const home = env.GEMINI_CLI_HOME
+  if (typeof home === 'string' && home !== '') return home
+  const plain = env.HOME
+  if (typeof plain === 'string' && plain !== '') return plain
+  return homedir()
+}
+
+export function agyMcpConfigPath(override = '', env: NodeJS.ProcessEnv = process.env): string {
+  if (override !== '') return override
+  const gch = env.GEMINI_CLI_HOME
+  if (typeof gch === 'string' && gch !== '') {
+    return basename(gch) === '.gemini'
+      ? join(gch, 'config', 'mcp_config.json')
+      : join(gch, '.gemini', 'config', 'mcp_config.json')
+  }
+  const home = typeof env.HOME === 'string' && env.HOME !== '' ? env.HOME : homedir()
+  return join(home, '.gemini', 'config', 'mcp_config.json')
+}
+
+export function mcpServerKey(port: number): string {
+  return BRIDGE_SERVER_KEY + '-' + String(port)
+}
+
+export function mcpRegistryTargets(
+  cfg: Pick<PluginConfig, 'mcpConfigScope' | 'mcpConfigPath' | 'workspaceRoot'>,
+  accountDirs: readonly string[],
+  isolatedHome: (dir: string) => NodeJS.ProcessEnv,
+  cwd: string,
+): string[] {
+  const targets: string[] = []
+  if (cfg.mcpConfigScope === 'global' || cfg.mcpConfigScope === 'both') {
+    targets.push(agyMcpConfigPath(cfg.mcpConfigPath))
+    for (const dir of accountDirs) targets.push(agyMcpConfigPath('', isolatedHome(dir)))
+  }
+  if (cfg.mcpConfigScope === 'workspace' || cfg.mcpConfigScope === 'both') {
+    targets.push(join(cfg.workspaceRoot !== '' ? cfg.workspaceRoot : cwd, '.mcp.json'))
+  }
+  return Array.from(new Set(targets))
+}
+
+export interface StandaloneDoctorState {
+  doctorRestores?: Array<() => void>
+}
+
+export interface StandaloneDoctorOptions extends SchemaDoctorOptions {
+  enabled: boolean
+}
+
+function makeStandaloneRestore(file: string): () => void {
+  return () => {
+    try {
+      if (!existsSync(file)) return
+      const current = readFileSync(file, 'utf8')
+      const parsed = JSON.parse(current) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+      const doc = parsed as Record<string, unknown>
+      if (!doc.mcpServers || typeof doc.mcpServers !== 'object' || Array.isArray(doc.mcpServers)) return
+      const servers = doc.mcpServers as Record<string, unknown>
+      if (unwrapIfOrphaned(servers).length === 0) return
+      writePrivateMcpFile(file, JSON.stringify({ ...doc, mcpServers: servers }, null, 2) + '\n')
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+/**
+ * Apply or tear down foreign MCP schema-doctor wrappers independently of `mcpBridge`.
+ * When disabled or handed an empty target list, any previous standalone wrappers are
+ * unwrapped cleanly via `state.doctorRestores`.
+ */
+export function syncStandaloneSchemaDoctor(
+  state: StandaloneDoctorState,
+  targets: readonly string[],
+  opts: StandaloneDoctorOptions,
+): void {
+  if (state.doctorRestores) {
+    for (const undo of state.doctorRestores) undo()
+  }
+  state.doctorRestores = []
+  if (!opts.enabled) {
+    for (const file of targets) makeStandaloneRestore(file)()
+    return
+  }
+  if (!existsSync(opts.shimScript)) return
+  for (const file of targets) {
+    try {
+      if (!existsSync(file)) continue
+      const previous = readFileSync(file, 'utf8')
+      const parsed = JSON.parse(previous) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      const root = parsed as Record<string, unknown>
+      if (!root.mcpServers || typeof root.mcpServers !== 'object' || Array.isArray(root.mcpServers)) continue
+      const servers = root.mcpServers as Record<string, unknown>
+      const wrapped = applySchemaDoctor(servers, opts)
+      if (wrapped.length === 0) continue
+      const nextBytes = JSON.stringify({ ...root, mcpServers: servers }, null, 2) + '\n'
+      if (nextBytes !== previous) {
+        writePrivateMcpFile(file, nextBytes)
+        const cleared = invalidateToolStateCaches(file, wrapped)
+        if (cleared.length > 0) {
+          opts.log?.('[mcp] dropped stale agy tool state for: ' + cleared.join(','))
+        }
+      }
+      state.doctorRestores.push(makeStandaloneRestore(file))
+    } catch {
+      /* best effort: leave unreadable/invalid user registries untouched */
+    }
+  }
+}
+
 /** Atomic 0600 write: the registry embeds `DSH_MCP_TOKEN`. */
 export function writePrivateMcpFile(file: string, content: string): void {
   writeFileAtomicSync(file, content, 0o600)

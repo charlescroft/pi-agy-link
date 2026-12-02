@@ -58,8 +58,35 @@ export class WarmupHistoryStore {
   }
 
   record(key: string, now = Date.now()): void {
+    // Re-read disk first so concurrent web + headless hosts never clobber each other's warmup timestamps.
+    this.load()
     this.history.set(key, now)
     this.save()
+  }
+
+  hasPrefix(prefix: string): boolean {
+    this.load()
+    for (const key of this.history.keys()) {
+      if (key.startsWith(prefix)) return true
+    }
+    return false
+  }
+
+  delete(key: string): void {
+    this.load()
+    if (this.history.delete(key)) this.save()
+  }
+
+  deleteByPrefix(prefix: string): void {
+    this.load()
+    let changed = false
+    for (const key of [...this.history.keys()]) {
+      if (key === prefix || key.startsWith(`${prefix}:`)) {
+        this.history.delete(key)
+        changed = true
+      }
+    }
+    if (changed) this.save()
   }
 
   pruneOldEntries(now = Date.now()): void {
@@ -69,6 +96,11 @@ export class WarmupHistoryStore {
         this.history.delete(k)
       }
     }
+  }
+
+  /** In-memory timestamp map snapshot for read-only UI status derivation (no disk I/O). */
+  entriesSnapshot(): ReadonlyMap<string, number> {
+    return new Map(this.history)
   }
 
   clear(): void {

@@ -765,7 +765,7 @@ test('AccountsPanel shows collapsed cooling hint, host-synced spinners, explicit
         skipped: 1,
         failed: 0,
         accounts: [
-          { accountId: 'acc_inh', alias: 'inh', probed: 0, succeeded: 0, skipped: 1, failed: 0 },
+          { accountId: 'acc_inh', alias: 'inh', probed: 0, succeeded: 0, skipped: 1, failed: 0, skipReason: 'All weekly quota windows in cooldown or not yet due for reset' },
           { accountId: 'acc_exp', alias: 'exp', probed: 1, succeeded: 1, skipped: 0, failed: 0 },
         ],
       },
@@ -773,6 +773,7 @@ test('AccountsPanel shows collapsed cooling hint, host-synced spinners, explicit
     accounts: [accInheritedProxy, accExplicitProxy] as never,
   }))
   assert.ok(finishedBar.includes('warmup.lastRun'), 'WarmupStatusBar displays lastRun summary once idle')
+  assert.ok(finishedBar.includes('All weekly quota windows in cooldown or not yet due for reset'), 'WarmupStatusBar tooltip surfaces skipReason for skipped accounts')
 })
 
 
@@ -860,4 +861,235 @@ test('AccountsPanel renames by clicking the label itself and always offers re-lo
   assert.equal(typeof alias.props?.onClick, 'function', 'the label must carry a click handler')
   alias.props!.onClick!()
   assert.deepEqual(edited, ['acc_healthy'], 'clicking the label opens that account\'s alias editor')
+})
+
+test('AccountsPanel renders unactivated sliding-idle windows without 98% tick, isolates active vs queued warmup, and surfaces card errors', () => {
+  const now = Date.now()
+  const acc1 = {
+    id: 'acc_1',
+    alias: 'first',
+    dir: '/tmp/1',
+    enabled: true,
+    createdAt: 1,
+    cooldowns: {},
+    quotas: {
+      google: {
+        remainingFraction: 1,
+        resetTime: new Date(now + 5 * 3_600_000 - 2_000).toISOString(),
+        weeklyFraction: 1,
+        weeklyResetTime: new Date(now + 7 * 86_400_000 - 2_000).toISOString(),
+        updatedAt: now,
+      },
+    },
+  }
+  const acc2 = {
+    id: 'acc_2',
+    alias: 'second',
+    dir: '/tmp/2',
+    enabled: true,
+    createdAt: 2,
+    cooldowns: {},
+    quotas: {
+      google: {
+        remainingFraction: 0.75,
+        resetTime: new Date(now + 2 * 3_600_000).toISOString(),
+        weeklyFraction: 0.9,
+        weeklyResetTime: new Date(now + 4 * 86_400_000).toISOString(),
+        updatedAt: now,
+      },
+    },
+  }
+  const t = ((k: string, vars?: Record<string, string | number>) =>
+    vars ? `${k}:${JSON.stringify(vars)}` : k) as never
+
+  const warmupState = {
+    running: true,
+    scope: 'all',
+    activeAccountIds: ['acc_1', 'acc_2'],
+    currentAccountId: 'acc_1',
+    startedAt: now - 1000,
+    completed: 0,
+    total: 2,
+    lastRun: null,
+    accountStates: {
+      acc_1: {
+        unactivatedWindows: ['google:5h', 'google:weekly'],
+        lastStatus: 'failed' as const,
+        lastAt: now - 60_000,
+        lastError: 'model unavailable',
+      },
+    },
+  }
+
+  const tree = JSON.stringify(AccountsPanel({
+    t,
+    pool: { mode: 'sequential', accounts: [acc1, acc2], primaryAccountId: 'acc_1' } as never,
+    accounts: [acc1, acc2] as never,
+    loadingAction: null,
+    quotaRefreshing: [],
+    warmupState,
+    proxyInputs: {},
+    setProxyInputs: () => {},
+    editingProxyId: null,
+    setEditingProxyId: () => {},
+    aliasInputs: {},
+    setAliasInputs: () => {},
+    editingAliasId: null,
+    setEditingAliasId: () => {},
+    expandedModels: {},
+    toggleExpand: () => {},
+    optimisticActiveByFamily: {},
+    handlers: {
+      moveAccount: async () => {},
+      setActiveAccount: async () => {},
+      removeAccount: async () => {},
+      toggleAccountEnabled: async () => {},
+      refreshQuota: async () => {},
+      warmupAccount: async () => {},
+      saveProxy: async () => {},
+      saveAlias: async () => {},
+      clearCooldown: async () => {},
+    },
+  }))
+
+  // Card 1: unactivated windows show quota.unactivated & no 98% black notch & failed note
+  assert.ok(tree.includes('quota.unactivated'), 'unactivated sliding-idle windows must render quota.unactivated')
+  assert.equal(tree.includes('quota.timeMarkerTitle'), true, 'active 75% acc2 window keeps time marker')
+  // Verify Card 1 alone omits ↻ countdown & timeMarkerTitle
+  const card1Tree = JSON.stringify(renderFamilyQuotaBar(t, 'Gemini', 'google', acc1 as never, false, {
+    unactivated5h: true,
+    unactivatedWeekly: true,
+  }))
+  assert.ok(card1Tree.includes('quota.unactivated'))
+  assert.equal(card1Tree.includes('↻ '), false, 'unactivated window must not render fake ↻ reset countdown')
+  assert.equal(card1Tree.includes('quota.timeMarkerTitle'), false, 'unactivated 100% bar must not render 98% tick marker')
+
+  assert.ok(tree.includes('agy-card-warmup-failed'), 'card displays failed warmup outcome note')
+  assert.ok(tree.includes('model unavailable'), 'card warmup note includes lastError')
+  // Only currentAccountId (acc_1) shows account.warmingUp; queued acc_2 shows account.warmupQueued
+  assert.equal(tree.split('"account.warmingUp"').length - 1, 1, 'only currentAccountId should show warmingUp spinner')
+  assert.equal(tree.split('"account.warmupQueuedTitle"').length - 1, 1, 'only queued pool warmup account should show warmupQueued')
+})
+
+test('AccountsPanel hides Claude/GPT-OSS expand button and bars when account has no access', () => {
+  const now = Date.now()
+  const t = ((k: string) => k) as never
+  const baseHandlers = {
+    moveAccount: async () => {},
+    setActiveAccount: async () => {},
+    beginReauth: async () => {},
+    removeAccount: async () => {},
+    toggleAccountEnabled: async () => {},
+    refreshQuota: async () => {},
+    warmupAccount: async () => {},
+    saveProxy: async () => {},
+    saveAlias: async () => {},
+    clearCooldown: async () => {},
+  }
+  const render = (acc: Record<string, unknown>, expanded: boolean, models?: Array<{ id: string; name: string }>) =>
+    JSON.stringify(AccountsPanel({
+      t,
+      pool: { mode: 'sequential', accounts: [acc], primaryAccountId: acc.id } as never,
+      accounts: [acc] as never,
+      accountModels: models ? { [String(acc.id)]: models as never } : undefined,
+      loadingAction: null,
+      proxyInputs: {},
+      setProxyInputs: () => {},
+      editingProxyId: null,
+      setEditingProxyId: () => {},
+      aliasInputs: {},
+      setAliasInputs: () => {},
+      editingAliasId: null,
+      setEditingAliasId: () => {},
+      expandedModels: expanded ? { [String(acc.id)]: true } : {},
+      toggleExpand: () => {},
+      optimisticActiveId: null,
+      handlers: baseHandlers,
+    }))
+
+  // Gemini-only account with no child models: hides the expand button entirely.
+  const geminiOnly = {
+    id: 'acc_gemini_only',
+    alias: 'Gemini Only',
+    dir: '/tmp/g',
+    enabled: true,
+    createdAt: 1,
+    cooldowns: {},
+    quotas: {
+      google: { remainingFraction: 0.9, resetTime: new Date(now + 3_600_000).toISOString(), updatedAt: now },
+    },
+  }
+  const emptyCollapsedTree = render(geminiOnly, false)
+  assert.equal(emptyCollapsedTree.includes('account.expandOthers'), false, 'must hide Claude/GPT-OSS label without access')
+  assert.equal(emptyCollapsedTree.includes('account.expandModels'), false, 'must hide expand button when neither secondary families nor child models exist')
+  const emptyExpandedTree = render(geminiOnly, true)
+  assert.equal(emptyExpandedTree.includes('"data-family":"anthropic"'), false, 'must not render Claude quota bar without access')
+  assert.equal(emptyExpandedTree.includes('"data-family":"openai"'), false, 'must not render GPT-OSS quota bar without access')
+
+  // Gemini-only account WITH discovered model details: keeps expand button with
+  // model-details label and renders per-model details without Claude/GPT-OSS bars.
+  const geminiCatalogCollapsed = render(geminiOnly, false, [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }])
+  assert.equal(geminiCatalogCollapsed.includes('account.expandOthers'), false, 'must not mention Claude/GPT-OSS when account only has Gemini')
+  assert.ok(geminiCatalogCollapsed.includes('account.expandModels'), 'must keep expand button for model details')
+  const geminiCatalogExpanded = render(geminiOnly, true, [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }])
+  assert.ok(geminiCatalogExpanded.includes('account.collapseModels'), 'must show collapse model details label when expanded')
+  assert.ok(geminiCatalogExpanded.includes('Gemini 4 Neon'), 'must still render per-model details when expanded')
+  assert.equal(geminiCatalogExpanded.includes('"data-family":"anthropic"'), false, 'must not render Claude quota bar without access')
+  assert.equal(geminiCatalogExpanded.includes('"data-family":"openai"'), false, 'must not render GPT-OSS quota bar without access')
+
+  // Claude-only account: shows expand button and renders only Claude bar when expanded.
+  const claudeOnly = {
+    ...geminiOnly,
+    id: 'acc_claude_only',
+    quotas: {
+      google: { remainingFraction: 0.9, updatedAt: now },
+      anthropic: { remainingFraction: 0.75, updatedAt: now },
+    },
+  }
+  assert.ok(render(claudeOnly, false).includes('account.expandOthers'), 'must show expand button when Claude is available')
+  const claudeExpanded = render(claudeOnly, true)
+  assert.ok(claudeExpanded.includes('"data-family":"anthropic"'), 'must render Claude quota bar')
+  assert.equal(claudeExpanded.includes('"data-family":"openai"'), false, 'must not render GPT-OSS bar when only Claude is available')
+
+  // Both Claude and GPT-OSS available: renders both bars when expanded.
+  const both = {
+    ...geminiOnly,
+    id: 'acc_both',
+    quotas: {
+      google: { remainingFraction: 0.9, updatedAt: now },
+      anthropic: { remainingFraction: 0.75, updatedAt: now },
+      openai: { remainingFraction: 0.5, updatedAt: now },
+    },
+  }
+  const bothExpanded = render(both, true)
+  assert.ok(bothExpanded.includes('"data-family":"anthropic"'), 'must render Claude quota bar')
+  assert.ok(bothExpanded.includes('"data-family":"openai"'), 'must render GPT-OSS quota bar')
+
+  // Stale third-party quotas & cooldowns must not show Claude/GPT-OSS bars when
+  // authoritative accountModels only contains Gemini, while still allowing
+  // expansion to inspect Gemini model details.
+  const staleRevoked = {
+    ...both,
+    id: 'acc_stale_revoked',
+    cooldowns: {
+      anthropic: { cooldownUntil: now + 3_600_000, reason: '429', consecutiveFailures: 1 },
+    },
+  }
+  const revokedCollapsed = render(staleRevoked, false, [{ id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }])
+  assert.equal(revokedCollapsed.includes('account.expandOthers'), false, 'must not show Claude/GPT-OSS expand label when catalog only has Gemini')
+  assert.ok(revokedCollapsed.includes('account.expandModels'), 'must still offer model-details expand button')
+  assert.equal(revokedCollapsed.includes('account.collapsedCoolingHint'), false, 'must not show stale Claude cooling hint')
+  const revokedExpanded = render(staleRevoked, true, [{ id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }])
+  assert.ok(revokedExpanded.includes('account.collapseModels'), 'must show collapse model details label')
+  assert.ok(revokedExpanded.includes('Gemini 4 Hydrogen'), 'must render Gemini model details')
+  assert.equal(revokedExpanded.includes('"data-family":"anthropic"'), false, 'must not render stale Claude quota bar')
+  assert.equal(revokedExpanded.includes('"data-family":"openai"'), false, 'must not render stale GPT-OSS quota bar')
+
+  // Claude-only catalog with mirrored openai quota: renders Claude only.
+  const claudeOnlyCatalogExpanded = render(both, true, [
+    { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+  ])
+  assert.ok(claudeOnlyCatalogExpanded.includes('"data-family":"anthropic"'), 'must render Claude bar from catalog')
+  assert.equal(claudeOnlyCatalogExpanded.includes('"data-family":"openai"'), false, 'must hide GPT-OSS bar when absent from catalog')
 })

@@ -1,8 +1,20 @@
 import { createHash } from 'node:crypto'
-import type { PermissionMode, PluginConfig } from '../../common/types.ts'
+import type { ReadableRecordingLike } from '../../common/background-types.ts'
+import type { PermissionMode } from '../../common/types.ts'
+import { isWslUncPath } from '../../domain/credentials/docs.ts'
 import { slotGuardStats } from '../../domain/credentials/guards.ts'
+import { ActiveWorkGuard } from './active-work.ts'
 import { AcpProcess, type AcpProcessOptions } from './client.ts'
-import { realStrayDeps, reapStrayAcpProcesses, type StrayDeps } from './strays.ts'
+import { realStrayDeps, StraySweeper, type StrayDeps } from './strays.ts'
+import type {
+  AcpDrainClosedInfo,
+  AcpDrainExpiredInfo,
+  AcpDrainSession,
+  AcpPoolOptions,
+  DrainingEntry,
+  RetainedSession,
+} from './pool-types.ts'
+export type { AcpDrainClosedInfo, AcpDrainExpiredInfo, AcpDrainSession, AcpPoolOptions } from './pool-types.ts'
 
 /** Default grace window before a draining process is force-closed. */
 const DEFAULT_DRAIN_MS = 10 * 60_000
@@ -12,84 +24,6 @@ const DEFAULT_DRAIN_MS = 10 * 60_000
  * write in half.
  */
 const GRACEFUL_EXIT_MS = 400
-/** How often `status()` may re-read the process table for stray counting. */
-const STRAY_SCAN_OBSERVE_MS = 15_000
-
-/** One session still owed background work by a draining process. */
-export interface AcpDrainSession {
-  /** agy-side ACP session id (what the pool knows). */
-  acpSessionId: string
-  /** DSH session key the user actually sees ('' when unknown). */
-  sessionKey: string
-}
-
-export interface AcpDrainExpiredInfo {
-  /** Pool keys of the processes that hit the drain deadline and were closed. */
-  keys: readonly string[]
-  /** Sessions that were still retained on those processes. */
-  sessions: readonly string[]
-  /** Same sessions, with the DSH key needed to address the transcript. */
-  targets: readonly AcpDrainSession[]
-  /** Why they were drained in the first place ('account-switch' | 'capacity'). */
-  reason: string
-}
-
-export interface AcpDrainClosedInfo {
-  keys: readonly string[]
-  /** Sessions that were still retained when the process was closed. */
-  sessions: readonly string[]
-  targets: readonly AcpDrainSession[]
-  reason: string
-  /** True when the drain hit its budget instead of finishing on its own. */
-  expired: boolean
-}
-
-export interface AcpPoolOptions {
-  bin: () => string | null
-  cfg: () => PluginConfig
-  log?: (msg: string) => void
-  maxProcesses?: number
-  idleTtlMs?: number
-  createProcess?: (opts: AcpProcessOptions) => AcpProcess
-  /** Called when a drained process hits its deadline and had to be closed. */
-  onDrainExpired?: (info: AcpDrainExpiredInfo) => void
-  /**
-   * Called whenever a draining process is closed (finished or expired). The
-   * host uses it to put the primary credential back into the Windows slot; it
-   * must not raise its own user-visible notice (onDrainExpired owns that).
-   */
-  onDrainClosed?: (info: AcpDrainClosedInfo) => void
-  /** Called when the last live or draining process is gone. */
-  onIdle?: () => void
-  /**
-   * Process-table hooks for the stray `agy acp` reaper. `null` disables the
-   * sweep (unit tests never signal a real pid); omitted means "real machine".
-   */
-  strays?: StrayDeps | null
-}
-
-interface DrainingEntry {
-  /** Unique per drain: a key can be drained more than once over a session. */
-  id: string
-  key: string
-  proc: AcpProcess
-  startedAt: number
-  deadline: number
-  reason: string
-  /**
-   * Sessions that still had background work on this process when it started
-   * draining. Snapshotted here because the caller that reports the closure is
-   * the very retain that just let go — by then the live refcount is gone, and
-   * the host still needs to know WHICH sessions lost their background work.
-   */
-  sessions: readonly AcpDrainSession[]
-}
-
-interface RetainedSession {
-  acpSessionId: string
-  sessionKey: string
-  count: number
-}
 
 export class AcpSessionPool {
   private readonly procs = new Map<string, AcpProcess>()
@@ -97,24 +31,27 @@ export class AcpSessionPool {
   private readonly retainedSessions = new Map<string, RetainedSession>()
   private readonly draining = new Map<string, DrainingEntry>()
   private readonly maxProcesses: number
+  private readonly maxScopedProcesses: number
   private readonly idleTtlMs: number
   private sweepTimer: NodeJS.Timeout | null = null
-  private readonly strays: StrayDeps | null
   private readonly usesRealStrays: boolean
-  private strayObserved: readonly number[] = []
-  private strayScanAt = 0
-  private reapedStrays = 0
+  /** Stray `agy acp` reaper bookkeeping; null when the sweep is disabled. */
+  private readonly straySweeper: StraySweeper | null
+  private readonly activeWork: ActiveWorkGuard
   private drainSeq = 0
   private slotOverwriteDetectedCount = 0
   private lastSlotRecoveryAt: number | null = null
 
   constructor(private readonly opts: AcpPoolOptions) {
     this.maxProcesses = opts.maxProcesses ?? 4
+    this.maxScopedProcesses = opts.maxScopedProcesses ?? Math.max(this.maxProcesses * 4, 16)
     this.idleTtlMs = opts.idleTtlMs ?? 15 * 60_000
     this.usesRealStrays = opts.strays === undefined
-    this.strays = opts.strays === undefined
+    const strays: StrayDeps | null = opts.strays === undefined
       ? (process.env.NODE_TEST_CONTEXT === undefined ? realStrayDeps() : null)
       : opts.strays
+    this.straySweeper = strays === null ? null : new StraySweeper(strays, (m) => this.opts.log?.(m))
+    this.activeWork = new ActiveWorkGuard(strays, opts.isArchived, (m) => this.opts.log?.(m))
     if (this.usesRealStrays) {
       getProcessAcpPools().add(this)
     }
@@ -142,9 +79,10 @@ export class AcpSessionPool {
     }
   }
 
-  private keyFor(opts: { env?: NodeJS.ProcessEnv; accountId?: string; mode: PermissionMode; sandbox: boolean; agent: string; settingsTag?: string }): string {
+  private keyFor(opts: { env?: NodeJS.ProcessEnv; accountId?: string; mode: PermissionMode; sandbox: boolean; agent: string; settingsTag?: string; cwd?: string }): string {
     const scope = opts.env?.DSH_MCP_ROUTE
-    const base = `${opts.accountId || 'primary'}|${opts.mode}|${opts.sandbox ? '1' : '0'}|${opts.agent}|${opts.settingsTag ?? ''}`
+    const wsl = process.platform === 'win32' && isWslUncPath(opts.cwd) ? '|wsl' : ''
+    const base = `${opts.accountId || 'primary'}|${opts.mode}|${opts.sandbox ? '1' : '0'}|${opts.agent}|${opts.settingsTag ?? ''}${wsl}`
     return scope ? base + '|scope:' + createHash('sha256').update(scope).digest('hex') : base
   }
 
@@ -214,15 +152,12 @@ export class AcpSessionPool {
     if (existing) this.procs.delete(key)
 
     while (this.procs.size >= this.maxProcesses) {
-      const victimKey = this.pickCapacityVictim()
+      const victimKey = this.pickCapacityVictim(this.procs.size >= this.maxScopedProcesses)
       if (victimKey === null) break
       const victim = this.procs.get(victimKey)
       if (!victim) break
       this.procs.delete(victimKey)
-      if (this.hasRetainedSession(victim)) {
-        // Never kill a process that still owes background work to a session:
-        // hand it to the drain list, which keeps it alive until the work is done
-        // (or its budget expires) and notifies that session either way.
+      if (this.hasProtectedSession(victim)) {
         this.drain(victimKey, victim, 'capacity')
       } else {
         this.closeProc(victim, false)
@@ -243,7 +178,11 @@ export class AcpSessionPool {
       ...(this.opts.log ? { log: this.opts.log } : {}),
     }
     const proc = this.opts.createProcess ? this.opts.createProcess(procOpts) : new AcpProcess(procOpts)
+    if (typeof (proc as { on?: unknown }).on === 'function') {
+      proc.on('idle', () => { this.closeFinishedDrains() })
+    }
     proc.once('exit', () => {
+      this.activeWork.noteProcessExit(proc.pid)
       if (this.procs.get(key) === proc) this.procs.delete(key)
       for (const [id, entry] of [...this.draining.entries()]) {
         if (entry.proc === proc) this.draining.delete(id)
@@ -255,24 +194,33 @@ export class AcpSessionPool {
     return proc
   }
 
-  /** Oldest process first, but idle (unretained) ones take priority over retained. */
-  private pickCapacityVictim(): string | null {
+  /** Oldest process first: idle un-scoped > retained un-scoped; evicts idle `|scope:` peers only once `maxScopedProcesses` is reached. */
+  private pickCapacityVictim(allowScoped: boolean): string | null {
     let oldestFree: string | null = null
     let oldestFreeAt = Infinity
     let oldestAny: string | null = null
     let oldestAnyAt = Infinity
+    let oldestScopedFree: string | null = null
+    let oldestScopedFreeAt = Infinity
     for (const [k, p] of this.procs) {
-      if (k.includes('|scope:') || p.isBusy) continue // Preserve session-bound bridge routes and in-flight turns.
+      if (p.isBusy || this.activeWork.hasRecentWorkerChildren(p.pid)) continue
+      if (k.includes('|scope:')) {
+        if (allowScoped && !this.hasProtectedSession(p) && p.lastUsedAt < oldestScopedFreeAt) {
+          oldestScopedFreeAt = p.lastUsedAt
+          oldestScopedFree = k
+        }
+        continue
+      }
       if (p.lastUsedAt < oldestAnyAt) {
         oldestAnyAt = p.lastUsedAt
         oldestAny = k
       }
-      if (!this.hasRetainedSession(p) && p.lastUsedAt < oldestFreeAt) {
+      if (!this.hasProtectedSession(p) && p.lastUsedAt < oldestFreeAt) {
         oldestFreeAt = p.lastUsedAt
         oldestFree = k
       }
     }
-    return oldestFree ?? oldestAny
+    return oldestFree ?? oldestAny ?? (allowScoped ? oldestScopedFree : null)
   }
 
   /**
@@ -329,26 +277,48 @@ export class AcpSessionPool {
     }
   }
 
-  evictOtherAccounts(keepAccountId?: string): number {
-    const prefix = `${keepAccountId || 'primary'}|`
+  private evictMatching(match: (key: string) => boolean, reason: string): number {
     let evicted = 0
     for (const [k, p] of [...this.procs.entries()]) {
-      if (k.startsWith(prefix)) continue
-      if (this.hasRetainedSession(p)) {
-        // Account switch: keep serving the old session's background work in a
-        // draining slot, but never hand it new prompts (the credential slot now
-        // holds the new account — a new prompt would bill the wrong account).
-        this.drain(k, p, 'account-switch')
-      } else {
+      if (!match(k)) continue
+      if (this.hasProtectedSession(p)) this.drain(k, p, reason)
+      else {
         this.procs.delete(k)
         this.closeProc(p, false)
       }
       evicted++
     }
-    // Deliberately no stopSweepTimerIfEmpty() here: this runs at the START of
-    // acquiring a process for the incoming account, so an empty pool is
-    // transient and firing onIdle would race the new spawn into a slot restore.
     if (evicted > 0) this.ensureSweepTimer()
+    return evicted
+  }
+
+  evictOtherAccounts(keepAccountId?: string): number {
+    const prefix = `${keepAccountId || 'primary'}|`
+    return this.evictMatching((k) => !k.startsWith(prefix), 'account-switch')
+  }
+
+  /**
+   * Evict cached ACP processes belonging to a specific account (e.g. after
+   * re-auth or deletion). With `force = true`, both live (including retained)
+   * and already-draining processes are closed immediately.
+   */
+  evictAccount(accountId?: string, force = false): number {
+    const prefix = `${accountId || 'primary'}|`
+    if (!force) return this.evictMatching((k) => k.startsWith(prefix), 'reauth')
+    let evicted = 0
+    for (const [k, p] of [...this.procs.entries()]) {
+      if (!k.startsWith(prefix)) continue
+      this.procs.delete(k)
+      this.closeProc(p, true)
+      evicted++
+    }
+    for (const [id, entry] of [...this.draining.entries()]) {
+      if (!entry.key.startsWith(prefix)) continue
+      this.draining.delete(id)
+      this.closeProc(entry.proc, true)
+      evicted++
+    }
+    this.stopSweepTimerIfEmpty()
     return evicted
   }
 
@@ -379,6 +349,19 @@ export class AcpSessionPool {
     }
   }
 
+  noteAttemptSettled(sid: string, sessionKey: string, rec: ReadableRecordingLike, accountHome?: string, now = Date.now()): void {
+    this.activeWork.noteAttemptSettled(sid, sessionKey, rec, accountHome, now)
+  }
+  isSessionProtected(acpSessionId: string, now = Date.now()): boolean {
+    return this.retainedSessions.has(acpSessionId) || this.activeWork.isSessionProtected(acpSessionId, now)
+  }
+  hasActiveWorkForSession(sessionKey: string, now = Date.now()): boolean {
+    return this.activeWork.hasProtectedDshSession(sessionKey, now)
+  }
+  private hasProtectedSession(proc: AcpProcess, now = Date.now()): boolean {
+    return this.hasRetainedSession(proc) || this.activeWork.hasProtectedSession(proc, now)
+  }
+
   private hasRetainedSession(proc: AcpProcess): boolean {
     if (this.retainedSessions.size === 0) return false
     const fn = (proc as unknown as { hasOpenSession?: (sid: string) => boolean }).hasOpenSession
@@ -398,23 +381,10 @@ export class AcpSessionPool {
     return out
   }
 
-  private fireDrainClosed(
-    keys: readonly string[],
-    targets: readonly AcpDrainSession[],
-    reason: string,
-    expired: boolean,
-  ): void {
+  private fireDrainClosed(keys: readonly string[], targets: readonly AcpDrainSession[], reason: string, expired: boolean): void {
     try {
-      this.opts.onDrainClosed?.({
-        keys,
-        sessions: targets.map((t) => t.acpSessionId),
-        targets,
-        reason,
-        expired,
-      })
-    } catch {
-      /* a failing hook must not break the pool sweep */
-    }
+      this.opts.onDrainClosed?.({ keys, sessions: targets.map((t) => t.acpSessionId), targets, reason, expired })
+    } catch { /* a failing hook must not break the pool sweep */ }
   }
 
   /** Draining processes whose last retained session let go can be closed at once. */
@@ -425,7 +395,7 @@ export class AcpSessionPool {
         this.draining.delete(id)
         continue
       }
-      if (!this.hasRetainedSession(entry.proc)) {
+      if (!this.hasProtectedSession(entry.proc, now) && entry.proc.hasActivePrompt?.() !== true) {
         this.draining.delete(id)
         const targets = entry.sessions
         this.closeProc(entry.proc, false)
@@ -436,19 +406,10 @@ export class AcpSessionPool {
         this.draining.delete(id)
         const targets = entry.sessions
         this.closeProc(entry.proc, true)
-        this.opts.log?.(
-          `[acp-pool] drained ${entry.key} hit its ${Math.round((now - entry.startedAt) / 1000)}s budget — force-closed`,
-        )
+        this.opts.log?.(`[acp-pool] drained ${entry.key} hit its ${Math.round((now - entry.startedAt) / 1000)}s budget — force-closed`)
         try {
-          this.opts.onDrainExpired?.({
-            keys: [entry.key],
-            sessions: targets.map((t) => t.acpSessionId),
-            targets,
-            reason: entry.reason,
-          })
-        } catch {
-          /* a failing notice hook must not break the pool sweep */
-        }
+          this.opts.onDrainExpired?.({ keys: [entry.key], sessions: targets.map((t) => t.acpSessionId), targets, reason: entry.reason })
+        } catch { /* a failing notice hook must not break the pool sweep */ }
         this.fireDrainClosed([entry.key], targets, entry.reason, true)
         closed++
       }
@@ -492,63 +453,47 @@ export class AcpSessionPool {
     return false
   }
 
-  /**
-   * Reconcile the machine's process table with what this pool tracks.
-   *
-   * `kill: false` only observes; eviction always passes `kill: true`. A stray is
-   * a DIRECT child of this host, so a second DSH instance or a terminal `agy` is
-   * never a target.
-   */
-  private sweepStrays(now: number, kill: boolean): { strays: readonly number[]; reaped: number } {
-    if (this.strays === null) return { strays: [], reaped: 0 }
-    const input = { parentPid: process.pid, trackedPids: this.trackedPids() }
-    const result = reapStrayAcpProcesses(this.strays, input, { kill })
-    let observed: readonly number[] = result.strays
-    if (kill && result.strays.length > 0) {
-      // The badge must not keep showing the graveyard: recount what survived
-      // the kill instead of trusting the pre-kill table.
-      observed = reapStrayAcpProcesses(this.strays, input, { kill: false }).strays
-      this.reapedStrays += result.strays.length
-      this.opts.log?.(`[acp-pool] reaped ${result.strays.length} stray agy acp process(es): ${result.killed.join(',')}`)
-    }
-    this.strayObserved = observed
-    this.strayScanAt = now
-    return { strays: observed, reaped: kill ? result.strays.length : 0 }
-  }
-
-  /** Strays seen by the last sweep; read-only while pool owns processes. */
-  private observeStrays(now: number): readonly number[] {
-    if (this.strays === null) return []
-    if (this.strayScanAt !== 0 && now - this.strayScanAt < STRAY_SCAN_OBSERVE_MS) return this.strayObserved
-    return this.sweepStrays(now, !this.hasAnyTrackedProcessInHost()).strays
-  }
-
-  // A live turn is never idle: re-stamp it; otherwise TTL + no retained session.
+  // A live turn or standing background work is never idle; otherwise check live worker children before evicting.
   private shouldEvict(p: AcpProcess, now: number): boolean {
     if (p.isBusy || p.hasActivePrompt?.() === true) { p.lastUsedAt = now; return false }
-    return now - p.lastUsedAt > this.idleTtlMs && !this.hasRetainedSession(p)  // TTL, no retained session
+    return now - p.lastUsedAt > this.idleTtlMs && !this.hasProtectedSession(p, now)
   }
   evictIdle(now = Date.now()): number {
     let evicted = 0
+    const candidates: Array<[string, AcpProcess]> = []
     for (const [k, p] of [...this.procs.entries()]) {
-      if (!p.isAlive() || this.shouldEvict(p, now)) {
-        if (p.isAlive()) this.opts.log?.(`[acp-pool] evicting idle pid=${p.pid} after ${Math.floor((now - p.lastUsedAt) / 1_000)}s`)
+      if (!p.isAlive()) { this.procs.delete(k); this.closeProc(p, false); evicted++; continue }
+      if (this.shouldEvict(p, now)) candidates.push([k, p])
+    }
+    evicted += this.activeWork.reconcileIdleCandidates(candidates, now, {
+      canEvict: (k, p, ts) => this.procs.get(k) === p && p.isAlive() && this.shouldEvict(p, ts),
+      evict: (k, p, ts) => {
+        this.opts.log?.(`[acp-pool] evicting idle pid=${p.pid} after ${Math.floor((ts - p.lastUsedAt) / 1_000)}s`)
         this.procs.delete(k)
         this.closeProc(p, false)
-        evicted++
-      }
-    }
+        this.stopSweepTimerIfEmpty()
+      },
+    })
     evicted += this.closeFinishedDrains(now)
-    evicted += this.sweepStrays(now, true).reaped
+    evicted += this.straySweeper?.reap(now, () => this.trackedPids()) ?? 0
     this.stopSweepTimerIfEmpty()
     return evicted
   }
 
-  /**
-   * Drop a process that can no longer be trusted (a turn that died without a
-   * single event). It is closed immediately — draining would only keep a broken
-   * child alive — and its slot is freed for a fresh spawn.
-   */
+  /** Stop routing new turns to `proc`; drain while sibling prompts run, else discard immediately. */
+  retireProcess(proc: AcpProcess, reason = 'retire'): void {
+    if (proc.isAlive() && proc.hasActivePrompt?.() === true) {
+      for (const entry of this.draining.values()) if (entry.proc === proc) return
+      let procKey = 'retired'
+      for (const [k, p] of this.procs) if (p === proc) { procKey = k; break }
+      this.drain(procKey, proc, reason)
+      this.ensureSweepTimer()
+      return
+    }
+    this.discardProcess(proc)
+  }
+
+  /** Drop a broken process immediately and free its pool slot. */
   discardProcess(proc: AcpProcess): void {
     for (const [k, p] of [...this.procs.entries()]) {
       if (p === proc) this.procs.delete(k)
@@ -595,7 +540,11 @@ export class AcpSessionPool {
       for (const c of p.advertisedCommands ?? []) cmdMap.set(c.name, c)
     }
     const drainingKeys = [...this.draining.values()].map((e) => e.key)
-    const strayPids = this.observeStrays(Date.now())
+    // Never blocks on the real (async) table read: hands back the last
+    // observation and refreshes it in the background (issue #229). Strays are
+    // only killed from an empty pool; a stray is a DIRECT child of this host, so
+    // a second DSH instance or a terminal `agy` is never a target.
+    const strayPids = this.straySweeper?.observe(Date.now(), () => this.trackedPids(), !this.hasAnyTrackedProcessInHost()) ?? []
     // The credential-slot state machine observes overwrites/recoveries itself;
     // report the union so a host-level recovery is visible from this endpoint.
     const guards = slotGuardStats()
@@ -607,7 +556,7 @@ export class AcpSessionPool {
       drainingKeys,
       strayProcesses: strayPids.length,
       strayPids: [...strayPids],
-      reapedStrays: this.reapedStrays,
+      reapedStrays: this.straySweeper?.reapedTotal() ?? 0,
       slotOverwriteDetectedCount: Math.max(this.slotOverwriteDetectedCount, guards.overwriteDetected),
       lastSlotRecoveryAt: Math.max(this.lastSlotRecoveryAt ?? 0, guards.lastRecoveryAt ?? 0) || null,
       availableCommands: [...cmdMap.values()],
@@ -618,6 +567,8 @@ export class AcpSessionPool {
     if (this.usesRealStrays) {
       getProcessAcpPools().delete(this)
     }
+    this.straySweeper?.dispose()
+    this.activeWork.dispose()
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer)
       this.sweepTimer = null

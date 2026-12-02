@@ -7,13 +7,57 @@ export type StepSchemas = NonNullable<GenerateOptions['tools']>
 export interface StepToolSet {
   view(scope?: unknown): ReadonlyMap<string, unknown>
 }
+/**
+ * DSH 0.2.3's step-owned tool selection. `system-prompt/assemble` used to hand
+ * the adapter a `ResolvedToolSet` (`toolSet`); 0.2.3 replaced it with a
+ * `ToolStep` (`toolStep`) whose admitted entries are `declarations`.
+ */
+export interface StepToolSelection {
+  readonly declarations: readonly { name: string }[]
+}
 interface AssemblyStep {
   agent: { session: { id: string } }
   signal: AbortSignal
   toolSet: StepToolSet
+  /** Present on 0.2.3+; forwarded so `tools.execute` admits the exact step. */
+  toolStep?: StepToolSelection
 }
 export interface BridgeStep extends AssemblyStep {
   schemas: StepSchemas
+  /** Re-enter the host driver's initiator scope for this validated live step. */
+  runInInitiator?: <T>(fn: () => T) => T
+}
+
+/**
+ * Normalise the host's step-owned tool selection across DSH versions.
+ *
+ * Requiring only `toolSet` meant `capture` silently did nothing on 0.2.3, so no
+ * step was ever minted, agy never received `DSH_MCP_ROUTE`, and `/tools`
+ * answered an empty list forever (issue #260).
+ */
+function stepToolsOf(context: {
+  agent?: { session: { id: string } }
+  toolSet?: StepToolSet
+  toolStep?: StepToolSelection
+}): { toolSet: StepToolSet; toolStep?: StepToolSelection } | undefined {
+  const declared = context.toolStep
+  const toolStep = declared && Array.isArray(declared.declarations) ? declared : undefined
+  // A transitional host may carry both; keep the 0.2.2 view and still forward
+  // the 0.2.3 selection rather than silently dropping one of them.
+  if (context.toolSet) return { toolSet: context.toolSet, ...(toolStep ? { toolStep } : {}) }
+  if (!toolStep) return undefined
+  const agent = context.agent
+  return {
+    toolStep,
+    toolSet: {
+      // 0.2.2 never admits another scope; keep that boundary when adapting.
+      view: (scope?: unknown) => new Map(
+        scope !== undefined && scope !== agent
+          ? []
+          : toolStep.declarations.map((definition) => [definition.name, definition] as const),
+      ),
+    },
+  }
 }
 
 // The host owns the admitted set. Only an active generation may borrow it.
@@ -29,15 +73,20 @@ export class BridgeSteps {
   }
 
   capture(context: Partial<AssemblyStep>): void {
-    const { agent, signal, toolSet } = context
-    if (agent && signal && toolSet) {
+    const { agent, signal } = context
+    const tools = stepToolsOf(context)
+    if (agent && signal && tools) {
       const previous = this.owners.get(agent)
-      if (previous && this.assemblies.get(agent)?.toolSet !== toolSet) this.revoke(previous.token)
-      this.assemblies.set(agent, { agent, signal, toolSet })
+      if (previous && this.assemblies.get(agent)?.toolSet !== tools.toolSet) this.revoke(previous.token)
+      this.assemblies.set(agent, { agent, signal, ...tools })
     }
   }
 
-  enter(agent: object | undefined, options: Pick<GenerateOptions, 'tools' | 'signal'> & { sessionId?: string; purpose?: string }) {
+  enter(
+    agent: object | undefined,
+    options: Pick<GenerateOptions, 'tools' | 'signal'> & { sessionId?: string; purpose?: string },
+    runInInitiator?: <T>(fn: () => T) => T,
+  ) {
     const assembly = agent && this.assemblies.get(agent)
     if (!agent || !assembly || assembly.signal.aborted || !options.signal ||
       options.signal !== assembly.signal || String(options.sessionId) !== String(assembly.agent.session.id) ||
@@ -45,7 +94,16 @@ export class BridgeSteps {
     this.leases.get(agent)?.abort()
     const stop = new AbortController()
     this.leases.set(agent, stop)
-    const step = { ...assembly, schemas: options.tools ?? [], signal: AbortSignal.any([assembly.signal, stop.signal]), stop }
+    const signal = AbortSignal.any([assembly.signal, stop.signal])
+    const step: BridgeStep & { stop: AbortController } = {
+      ...assembly,
+      schemas: options.tools ?? [],
+      signal,
+      stop,
+      ...(runInInitiator
+        ? { runInInitiator: <T>(fn: () => T): T => (signal.aborted ? fn() : runInInitiator(fn)) }
+        : {}),
+    }
     let token: string | undefined
     const close = () => {
       stop.abort()
@@ -87,10 +145,56 @@ export function observeBridgeAssemblies(ctx: Context, steps: BridgeSteps, enable
   })
 }
 
+type AgentsWithInitiator = {
+  get(id: unknown): object | undefined
+  currentInitiator?(): unknown
+  withInitiator?<T>(agent: unknown, operation: () => T): T
+}
+
+/**
+ * The boundary re-entry for a bridge step, or undefined when one must not be
+ * minted.
+ *
+ * DSH's contract is explicit: `withInitiator` grants nothing by itself
+ * ("presence is neither liveness proof nor authorization"), and a wire receiver
+ * may establish the boundary only after identifying the caller and resolving
+ * the exact live Agent. This is that resolution, done once where the step is
+ * created (inside the driver's own scope) and re-checked on every entry (the
+ * agent may be gone by the time the call arrives).
+ *
+ * Both reads are defensive: `currentInitiator()` and `get()` throw once the
+ * agents service is disposed, and a boundary we cannot verify must not be
+ * established — the step is still issued, and the call simply behaves as it
+ * did before this boundary existed.
+ */
+function boundaryFor<T>(agents: AgentsWithInitiator | undefined, agent: object, sessionId: unknown): (<R>(fn: () => R) => R) | undefined {
+  if (agents === undefined || typeof agents.withInitiator !== 'function') return undefined
+  if (typeof agents.currentInitiator === 'function') {
+    try {
+      if (agents.currentInitiator() !== agent) return undefined
+    } catch {
+      return undefined
+    }
+  }
+  const stillTheSameLiveAgent = (): boolean => {
+    try {
+      return agents.get(sessionId) === agent
+    } catch {
+      return false
+    }
+  }
+  // Method-call form: the service keeps its own `this` (it delegates internally).
+  return <R>(fn: () => R): R => (stillTheSameLiveAgent() ? agents.withInitiator!(agent, fn) : fn())
+}
+
 export function enterHostStep(ctx: Context, steps: BridgeSteps, options: Parameters<BridgeSteps['enter']>[1], serverName = '') {
   if (!options.sessionId) return
-  const agents = ctx.get('agents') as { get(id: unknown): object | undefined } | undefined
-  const lease = steps.enter(agents?.get(options.sessionId), options)
+  const agents = ctx.get('agents') as AgentsWithInitiator | undefined
+  const agent = agents?.get(options.sessionId)
+  // Only re-enter DSH's initiator AsyncLocalStorage boundary for calls backed by
+  // a live capability token captured inside the agent's own active driver.
+  const runInInitiator = agent !== undefined ? boundaryFor(agents, agent, options.sessionId) : undefined
+  const lease = steps.enter(agent, options, runInInitiator)
   return lease && { ...lease, serverName }
 }
 

@@ -27,10 +27,11 @@ import {
   type CallbackHandle,
 } from './oauth.ts'
 import type { ManagedAccount } from '../common/pool-types.ts'
+import { macFileAuthOnly } from '../common/config.ts'
 import type { AccountPoolManager } from './pool.ts'
 import type { QuotaService } from './quota.ts'
 import { detectSystemProxy, writeWindowsCredentialRaw } from './wincred.ts'
-import { writePrimaryCredential } from './credential-slot.ts'
+import { writePrimaryCredential, syncPrimaryDiskToken } from './credential-slot.ts'
 import { extractRefreshToken, saveCredentialBackup } from './credential-backup.ts'
 import { writeMacKeychainToken } from '../features/quota/token.ts'
 import { writeSystemKeyringRaw } from '../runtime/agy/keychain.ts'
@@ -88,6 +89,8 @@ export interface PoolAuthFlowDeps {
   refreshTokens?: typeof refreshTokens
   onUpdate?: () => void
   onIsolatedAccountCommitted?: (account: ManagedAccount) => void
+  /** Called when an existing account's credentials are replaced (evicts stale ACP processes). */
+  onAccountReauthenticated?: (accountId: string) => void
   /**
    * Injectable Windows credential-slot writer. Defaults to the real slot, but
    * tests MUST override it: the machine-wide slot is shared with the running
@@ -114,6 +117,7 @@ export class PoolAuthFlow {
   private readonly refresh: typeof refreshTokens
   private readonly onUpdate?: () => void
   private readonly onIsolatedAccountCommitted?: (account: ManagedAccount) => void
+  private readonly onAccountReauthenticated?: (accountId: string) => void
   private readonly writeSlot: (raw: string) => boolean
   private readonly writeKeyring: (raw: string, homeDir: string) => boolean
 
@@ -129,6 +133,7 @@ export class PoolAuthFlow {
     this.refresh = deps.refreshTokens ?? refreshTokens
     this.onUpdate = deps.onUpdate
     this.onIsolatedAccountCommitted = deps.onIsolatedAccountCommitted
+    this.onAccountReauthenticated = deps.onAccountReauthenticated
     this.writeSlot = deps.writeSlot ?? ((raw) => writeWindowsCredentialRaw(raw, 'gemini:antigravity'))
     this.writeKeyring = deps.writeKeyring ?? ((raw, homeDir) => writeSystemKeyringRaw(raw, homeDir))
   }
@@ -221,6 +226,7 @@ export class PoolAuthFlow {
    * same browser flow, tokens land in ~/.gemini so the real agy stays signed in.
    */
   async beginPrimary(proxyUrl?: string): Promise<PoolAuthStatus & { ok: boolean; dir?: string }> {
+    if (macFileAuthOnly()) return { ok: false, phase: 'failed', code: 'request_failed' }
     const { homedir } = await import('node:os')
     return this.startFlow({ stagingId: 'acc_primary', dir: homedir(), primary: true, proxyUrl: proxyUrl || detectSystemProxy() })
   }
@@ -286,6 +292,9 @@ export class PoolAuthFlow {
             const docStr = buildAgyCredentialDoc(tokens)
             this.writeSlot(docStr)
             writePrimaryCredential({ raw: docStr, email, savedAt: Date.now() }, this.pool.dir)
+            // Explicit user action (refresh-token import): the file-based mirror
+            // follows the new primary unconditionally, like the slot write above.
+            syncPrimaryDiskToken(docStr, { baseDir: this.pool.dir, respectExternalSignIn: false, log: this.log })
           } catch {
             // best effort
           }
@@ -294,7 +303,9 @@ export class PoolAuthFlow {
             const { homedir } = await import('node:os')
             const primaryFile = writeAgyTokenFile(homedir(), tokens)
             saveCredentialBackup(primaryFile)
-            this.writeKeyring(readFileSync(primaryFile, 'utf8'), homedir())
+            if (!macFileAuthOnly()) {
+              this.writeKeyring(readFileSync(primaryFile, 'utf8'), homedir())
+            }
           } catch {
             // best effort
           }
@@ -321,6 +332,7 @@ export class PoolAuthFlow {
         void this.quota.refreshAccountQuota(existing).catch(() => undefined)
         this.log(`imported refresh token for existing account ${existing.id}${email ? ` <${email}>` : ''}`)
         this.setStatus({ phase: 'done', alias: existing.alias || email, code: 'account_activated' })
+        this.onAccountReauthenticated?.(existing.id)
         this.onUpdate?.()
         return { ok: true, account: existing, isNew: false, email }
       }
@@ -417,6 +429,7 @@ export class PoolAuthFlow {
         this.flow = null
         if (flow.listener) void flow.listener.close().catch(() => undefined)
         this.setStatus({ phase: 'done', alias: account.alias, code: 'account_activated' })
+        this.onAccountReauthenticated?.(account.id)
         this.onUpdate?.()
         return
       }
@@ -439,6 +452,7 @@ export class PoolAuthFlow {
         }
       }
       const email = await this.userEmail(tokens.access_token, flow.proxyUrl)
+      if (this.flow !== flow) return
       if (flow.primary && process.platform === 'win32') {
         try {
           // Record the freshly verified primary credential so every later slot
@@ -458,34 +472,61 @@ export class PoolAuthFlow {
       }
       if (flow.primary) {
         // System-HOME login: update the primary account in place, never
-        // stage/commit and NEVER delete the real home directory.
-        const primary =
-          this.pool.getAccount('acc_primary') ??
-          this.pool.getAccounts().find((a) => a.systemHome) ??
-          this.pool.getAccounts()[0]
-        if (primary) {
-          if (flow.proxyUrl && !primary.proxyUrl) {
-            this.pool.setAccountProxy(primary.id, flow.proxyUrl)
-          }
-          // Issue #152 part 2: when the primary slot is re-authenticated as a
-          // DIFFERENT Google account, reset identity-bound state and restore
-          // the default primary label so the previous account's custom alias
-          // never lingers next to the new email address.
-          const emailChanged = Boolean(
-            email && primary.email && primary.email.toLowerCase() !== email.toLowerCase(),
-          )
-          if (emailChanged && email) {
-            this.pool.resetAccountIdentity(primary.id, email, true)
-          }
-          this.pool.clearAuthRequired(primary.id, true)
-          this.pool.clearCooldown(primary.id, undefined, true)
-          this.pool.updateAccountQuotas(primary.id, emailChanged ? {} : primary.quotas, email)
-          void this.quota.refreshAccountQuota(primary, true).catch(() => undefined)
+        // stage/commit and NEVER delete the real home directory. A deleted
+        // primary slot is re-created here (and ONLY here): boot never does it,
+        // and this must never fall back to `accounts[0]` — that used to put the
+        // system account's identity onto a backup slot.
+        const primary = this.pool.ensurePrimaryAccount(flow.proxyUrl)
+        if (flow.proxyUrl && !primary.proxyUrl) {
+          this.pool.setAccountProxy(primary.id, flow.proxyUrl)
         }
+        // Issue #152 part 2: when the primary slot is re-authenticated as a
+        // DIFFERENT Google account, reset identity-bound state and restore
+        // the default primary label so the previous account's custom alias
+        // never lingers next to the new email address.
+        const emailChanged = Boolean(
+          email && primary.email && primary.email.toLowerCase() !== email.toLowerCase(),
+        )
+        if (emailChanged && email) {
+          this.pool.resetAccountIdentity(primary.id, email, true)
+        }
+        this.pool.clearAuthRequired(primary.id, true)
+        this.pool.clearCooldown(primary.id, undefined, true)
+        this.pool.updateAccountQuotas(primary.id, emailChanged ? {} : primary.quotas, email)
+        void this.quota.refreshAccountQuota(primary, true).catch(() => undefined)
         this.log(`primary account signed in${email ? ` <${email}>` : ''}`)
         this.flow = null
         if (flow.listener) void flow.listener.close().catch(() => undefined)
         this.setStatus({ phase: 'done', alias: email, code: 'primary_activated' })
+        this.onAccountReauthenticated?.(primary.id)
+        this.onUpdate?.()
+        return
+      }
+      // Deduplicate by email when adding an isolated account: if this email already
+      // exists as an isolated account in the pool, update its credentials in place
+      // instead of creating a duplicate row that shares the same Google quota.
+      const normalizedNewEmail = email?.toLowerCase()
+      const duplicateIso = normalizedNewEmail
+        ? this.pool.getAccounts().find((a) => !a.systemHome && Boolean(a.dir) && a.email?.toLowerCase() === normalizedNewEmail)
+        : undefined
+      if (duplicateIso) {
+        const targetDir = join(duplicateIso.dir, '.gemini', 'antigravity-cli')
+        mkdirSync(targetDir, { recursive: true })
+        const targetFile = join(targetDir, 'antigravity-oauth-token')
+        renameSync(tokenFile, targetFile)
+        saveCredentialBackup(targetFile)
+        if (flow.alias?.trim()) this.pool.setAccountAlias(duplicateIso.id, flow.alias.trim())
+        if (flow.proxyUrl?.trim()) this.pool.setAccountProxy(duplicateIso.id, flow.proxyUrl.trim())
+        this.pool.clearAuthRequired(duplicateIso.id, true)
+        this.pool.clearCooldown(duplicateIso.id, undefined, true)
+        this.pool.updateAccountQuotas(duplicateIso.id, duplicateIso.quotas ?? {}, email)
+        this.pool.cleanupStagingSlot(flow.dir)
+        void this.quota.refreshAccountQuota(duplicateIso, true).catch(() => undefined)
+        this.log(`pool auth refreshed existing account ${duplicateIso.id}${email ? ` <${email}>` : ''} (deduplicated)`)
+        this.flow = null
+        if (flow.listener) void flow.listener.close().catch(() => undefined)
+        this.setStatus({ phase: 'done', alias: duplicateIso.alias || email, code: 'account_activated' })
+        this.onAccountReauthenticated?.(duplicateIso.id)
         this.onUpdate?.()
         return
       }

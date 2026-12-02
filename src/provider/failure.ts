@@ -6,16 +6,15 @@
 import {
   Err,
   ELIGIBILITY_ERROR_HINT,
+  extractAgyFailureBanner,
   HEADLESS_PERMISSION_ERROR_HINT,
-  extractModelConfigDiagnostic,
-  extractTransportDiagnostic,
+  isTransientBurstRateLimit,
+  isTransientUpstreamBanner,
   looksLikeAiCreditsLow,
   looksLikeContextWindowExceeded,
   looksLikeEligibilityFailure,
   looksLikeHardRateLimit,
   looksLikeHeadlessPermissionDenial,
-  looksLikeModelConfigFetchFailure,
-  looksLikePlanModelNotSpecified,
   looksLikeTosViolation,
   looksLikeValidationRequired,
 } from '../common/types.ts'
@@ -55,9 +54,9 @@ export interface FailureContext {
   transportFailure: boolean
   keyringJitter: boolean
   rawErrText: string
-  runLogText?: string
   isRateLimit: boolean
   silentTimeout: boolean
+  failureBanner?: string
 }
 
 function detailText(c: FailureContext, fallback = ''): string {
@@ -80,7 +79,8 @@ function classifyPolicyOrQuota(c: FailureContext): AttemptFailure | null {
   if (c.isRateLimit) {
     const bestMsg = detailText(c, 'Rate limit or quota reached')
     const aiCreditsLow = looksLikeAiCreditsLow(c.rawErrText) || looksLikeAiCreditsLow(bestMsg)
-    const hard = looksLikeHardRateLimit(c.rawErrText) || aiCreditsLow
+    const transientBurst = !aiCreditsLow && isTransientBurstRateLimit(c.rawErrText)
+    const hard = !transientBurst && (looksLikeHardRateLimit(c.rawErrText) || aiCreditsLow)
     return {
       kind: 'error',
       code: hard ? Err.RATE_LIMIT : Err.OVERLOADED,
@@ -132,71 +132,43 @@ function classifyPolicyOrQuota(c: FailureContext): AttemptFailure | null {
       message: HEADLESS_PERMISSION_ERROR_HINT + (detail !== '' ? ' (' + detail + ')' : ''),
     }
   }
-  const combinedErr = [c.rawErrText, resultErr, c.runLogText ?? ''].filter(Boolean).join('\n')
-  const planModelMissing = looksLikePlanModelNotSpecified(c.rawErrText) || looksLikePlanModelNotSpecified(resultErr)
-  const modelConfigFetchFailed = looksLikeModelConfigFetchFailure(combinedErr)
-  if (planModelMissing || modelConfigFetchFailed) {
-    if (c.transportFailure) {
-      const netDetail = extractTransportDiagnostic(c.runLogText)
-        ?? extractTransportDiagnostic(c.rawErrText)
-        ?? detailText(c, brief(c.rawErrText))
-      return {
-        kind: 'error',
-        code: Err.NETWORK,
-        message: 'Network/proxy error prevented agy from fetching model config — check proxy or network connectivity (网络/代理异常导致 agy 无法拉取模型配置，并非所选模型无效，请检查代理或网络): '
-          + (netDetail !== '' ? netDetail : brief(c.rawErrText)),
-      }
-    }
-    if (modelConfigFetchFailed) {
-      const cfgDetail = extractModelConfigDiagnostic(c.runLogText)
-        ?? extractModelConfigDiagnostic(c.rawErrText)
-        ?? detailText(c, brief(c.rawErrText))
-      return {
-        kind: 'error',
-        code: Err.AGY_ERROR,
-        message: 'agy failed to fetch available model config from server — not a network disconnect; try /agy refresh or switch account (无法拉取可用模型配置，非网络断连，请尝试 /agy refresh 或切换账号): '
-          + (cfgDetail !== '' ? cfgDetail : brief(c.rawErrText)),
-      }
-    }
-    return {
-      kind: 'error',
-      code: Err.UNKNOWN_MODEL,
-      message: 'agy could not apply the selected model (未指定或当前账号不支持所选模型，请重新选择模型或刷新模型列表): '
-        + detailText(c, brief(c.rawErrText)),
-    }
-  }
   return null
 }
 
 function classifyExitOrFallback(c: FailureContext): AttemptFailure {
-  const netDetail = c.transportFailure
-    ? (extractTransportDiagnostic(c.runLogText) ?? extractTransportDiagnostic(c.rawErrText))
-    : undefined
+  const banner = c.failureBanner ?? extractAgyFailureBanner(c.rawErrText)
   if (c.outcome.code !== 0) {
     // `detailText` only looks at the parsed result / stderr. The ACP path's own
     // exception (e.g. "ACP prompt returned an empty turn: ...") lives in
     // rawErrText, and dropping it turned every such failure into the useless
     // "agy exited with code 1". Fall back to it when nothing else is present.
     const detail = detailText(c, brief(c.rawErrText))
-    return c.transportFailure
-      ? {
-          kind: 'error',
-          code: Err.NETWORK,
-          message: 'agy hit a network error while talking to Google — the automatic retry usually succeeds (网络连接异常，通常会自动重试成功): '
-            + (netDetail ?? (detail !== '' ? detail : brief(c.rawErrText))),
-        }
-      : { kind: 'error', code: Err.PROCESS_EXIT, message: 'agy exited with code ' + c.outcome.code + (detail !== '' ? ': ' + detail : '') }
+    if (c.transportFailure) {
+      return {
+        kind: 'error',
+        code: Err.NETWORK,
+        message: 'agy hit a network error while talking to Google — the automatic retry usually succeeds. ' + (detail !== '' ? detail : brief(c.rawErrText)),
+      }
+    }
+    if (banner !== undefined && !isTransientUpstreamBanner(banner)) {
+      return { kind: 'error', code: Err.AGY_ERROR, message: brief(banner) }
+    }
+    return { kind: 'error', code: Err.PROCESS_EXIT, message: 'agy exited with code ' + c.outcome.code + (detail !== '' ? ': ' + detail : '') }
   }
   if (c.transportFailure) {
     return {
       kind: 'error',
       code: Err.NETWORK,
-      message: 'agy hit a network error while talking to Google — the automatic retry usually succeeds (网络连接异常，通常会自动重试成功): '
-        + (netDetail ?? brief(c.rawErrText)),
+      message: 'agy hit a network error while talking to Google — the automatic retry usually succeeds. ' + brief(c.rawErrText),
     }
   }
   if (c.parser.stats.lastResultError) {
     return { kind: 'error', code: Err.AGY_ERROR, message: 'agy reported an error: ' + c.parser.stats.lastResultError }
+  }
+  if (banner !== undefined) {
+    return isTransientUpstreamBanner(banner)
+      ? { kind: 'error', code: Err.PROCESS_EXIT, message: 'agy ended with upstream error banner: ' + brief(banner) }
+      : { kind: 'error', code: Err.AGY_ERROR, message: brief(banner) }
   }
   return { kind: 'error', code: Err.INVALID_OUTPUT, message: 'agy produced no result event (' + c.parser.stats.garbage + ' unparseable lines)' }
 }

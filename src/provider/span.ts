@@ -9,11 +9,13 @@
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { Err, type AgyEvent } from '../common/types.ts'
 import type { CompactionNotice } from '../common/compaction.ts'
-import type { RunRecording, RunRegistry } from '../host/recording.ts'
+import type { RunRecording } from '../host/recording.ts'
+import type { RunRegistry } from '../host/run-registry.ts'
 import { EventMapper } from '../host/mapper.ts'
 import { readFullToolArgs, readStepThoughts } from '../host/agy-db.ts'
 import { getGitHeadContentAsync, unwrapMcpTool } from '../host/mirror-tool.ts'
 import type { GoalContext } from '../host/dsh-goal.ts'
+import { NO_BRIDGE_TOOLS, type BridgeToolSupport } from '../host/host-tools.ts'
 
 /** What the span driver needs from the adapter (nothing more). */
 export interface SpanDeps {
@@ -23,17 +25,24 @@ export interface SpanDeps {
   getMediaBaseUrl?: () => string | null
   /** Live check that `agy_tool` is currently registered & visible to `sessionId`. */
   isMirrorToolAvailable?: (sessionId?: string) => boolean
+  /** Live goal check so turn-end completion skips goals already transitioned via MCP. */
+  sessionGoal?: (sessionId: string) => { goalId: string; revision: number } | null | undefined
 }
 
 class ChunkQueue {
   private chunks: StreamChunk[] = []
   private wake: (() => void) | null = null
   private closed = false
+  yieldedFinish = false
 
   push(ch: StreamChunk): void {
     this.chunks.push(ch)
     this.wake?.()
     this.wake = null
+  }
+
+  dropUnconsumedFinish(): void {
+    this.chunks = this.chunks.filter((ch) => ch.type !== 'finish')
   }
 
   close(): void {
@@ -46,7 +55,10 @@ class ChunkQueue {
     for (;;) {
       while (this.chunks.length > 0) {
         const ch = this.chunks.shift()
-        if (ch !== undefined) yield ch
+        if (ch !== undefined) {
+          if (ch.type === 'finish') this.yieldedFinish = true
+          yield ch
+        }
       }
       if (this.closed) return
       await new Promise<void>((resolve) => {
@@ -199,8 +211,7 @@ export async function* driveSpan(
   cutOnTool: boolean,
   useCodeWrapper: boolean,
   goalContext?: GoalContext | null,
-  supportsGoalUpdate?: boolean,
-  supportsPlanExit?: boolean,
+  tools: BridgeToolSupport = NO_BRIDGE_TOOLS,
   signal?: AbortSignal,
   compactionNotice?: CompactionNotice,
   skipDbEnrichment = false,
@@ -223,7 +234,7 @@ export async function* driveSpan(
   deps.runs.remember(rec)
   deps.runs.pin(rec.runId)
   try {
-    yield* driveSpanBody(deps, rec, from, cutOnTool, useCodeWrapper, goalContext, supportsGoalUpdate, supportsPlanExit, signal, compactionNotice, skipDbEnrichment, sessionId)
+    yield* driveSpanBody(deps, rec, from, cutOnTool, useCodeWrapper, goalContext, tools, signal, compactionNotice, skipDbEnrichment, sessionId)
   } finally {
     deps.runs.unpin(rec.runId)
     deps.runs.remember(rec)
@@ -238,51 +249,66 @@ export async function* driveSpanBody(
   cutOnTool: boolean,
   useCodeWrapper: boolean,
   goalContext?: GoalContext | null,
-  supportsGoalUpdate?: boolean,
-  supportsPlanExit?: boolean,
+  tools: BridgeToolSupport = NO_BRIDGE_TOOLS,
   signal?: AbortSignal,
   compactionNotice?: CompactionNotice,
   skipDbEnrichment = false,
   sessionId?: string,
 ): AsyncIterable<StreamChunk> {
   const queue = new ChunkQueue()
+  // Resolve FULL tool args and thoughts from the agy conversation DB.
+  const resolved = new Map<number, Record<string, unknown>>()
+  const resolvedThoughts = new Map<number, string>()
+  const mapper = new EventMapper({
+    runId: rec.runId,
+    cutOnTool,
+    ...(deps.isMirrorToolAvailable === undefined
+      ? {}
+      : { canCutOnTool: () => cutOnTool && deps.isMirrorToolAvailable!(sessionId) }),
+    initialSawText: rec.sawTextBefore(from),
+    useCodeWrapper,
+    usage: rec,
+    resolvedFullArgs: resolved,
+    resolvedThoughts,
+    mediaBaseUrl: deps.getMediaBaseUrl?.() ?? undefined,
+    goalContext,
+    ...(deps.sessionGoal === undefined || sessionId === undefined || sessionId === ''
+      ? {}
+      : {
+          resolveGoalContext: () => {
+            const live = deps.sessionGoal!(sessionId)
+            if (live === undefined) return goalContext ?? null
+            return live === null ? null : { goalId: live.goalId, revision: live.revision }
+          },
+        }),
+    supportsGoalUpdate: tools.goalUpdate,
+    supportsPlanExit: tools.planExit,
+    supportsAskUser: tools.askUser,
+    compactionNotice: from === 0 ? compactionNotice : undefined,
+  })
   let abortedLocally = false
   const onAbort = () => {
+    if (abortedLocally) return
     abortedLocally = true
     rec.markAbortRequested()
     rec.requestAbort?.()
-    queue.push({
-      type: 'finish',
-      reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'aborted by caller' } },
-    })
+    if (!queue.yieldedFinish) {
+      if (!mapper.isFinished) {
+        for (const ch of mapper.emitFailure('aborted', 'ABORTED', 'aborted by caller')) queue.push(ch)
+      } else {
+        queue.dropUnconsumedFinish()
+        queue.push({
+          type: 'finish',
+          reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'aborted by caller' } },
+        })
+      }
+    }
     queue.close()
   }
   signal?.addEventListener('abort', onAbort, { once: true })
+  if (signal?.aborted) onAbort()
 
   void (async () => {
-    // Resolve FULL tool args and thoughts from the agy conversation DB (agy's
-    // stream output strips CodeContent/TargetContent/ReplacementContent via
-    // filterToolParameters, and strips thought text from print mode). We
-    // pre-resolve them so diff cards and reasoning blocks render real content.
-    const resolved = new Map<number, Record<string, unknown>>()
-    const resolvedThoughts = new Map<number, string>()
-    const mapper = new EventMapper({
-      runId: rec.runId,
-      cutOnTool,
-      ...(deps.isMirrorToolAvailable === undefined
-        ? {}
-        : { canCutOnTool: () => cutOnTool && deps.isMirrorToolAvailable!(sessionId) }),
-      initialSawText: rec.sawTextBefore(from),
-      useCodeWrapper,
-      usage: rec,
-      resolvedFullArgs: resolved,
-      resolvedThoughts,
-      mediaBaseUrl: deps.getMediaBaseUrl?.() ?? undefined,
-      goalContext,
-      supportsGoalUpdate,
-      supportsPlanExit,
-      compactionNotice: from === 0 ? compactionNotice : undefined,
-    })
     let i = from
     const pendingThoughtSteps = new Map<number, string>()
     try {
@@ -295,12 +321,10 @@ export async function* driveSpanBody(
           }
           await resolveEventToolArgs(rec, ev, i, resolved)
         }
+        if (abortedLocally || signal?.aborted) break
         for (const ch of mapper.map(ev, i)) queue.push(ch)
         i++
         if (mapper.isFinished) {
-          // Remember where the span stopped so a duplicate-debounce rescue
-          // can re-drive this recording from exactly the cut point without
-          // a parseable mirror callId (see RunRecording.lastCutIndex).
           rec.lastCutIndex = i - 1
           break
         }

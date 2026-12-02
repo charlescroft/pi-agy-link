@@ -6,13 +6,14 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import type {
   AccountPlanTier,
+  AccountPlanTierSource,
   FamilyQuotaInfo,
   ManagedAccount,
   ModelFamily,
   QuotaUnavailableReason,
   QuotaUnavailableState,
 } from '../../common/pool-types.ts'
-import { quotaSummarySuppressed } from '../../common/pool-types.ts'
+import { isValidationRequiredAuthError, quotaSummarySuppressed } from '../../common/pool-types.ts'
 import { QUOTA_FREE_TIER_RETRY_MS, QUOTA_LICENSE_RETRY_MS, QUOTA_SUMMARY_REFUSED_RETRY_MS } from '../../common/timeouts.ts'
 import { shouldReleaseOrphanedCooldown, summaryHasArgonGroup } from '../../domain/quota/buckets.ts'
 import { inferAccountPlanTier, type PlanTierGroupLike } from '../../domain/quota/tier.ts'
@@ -37,7 +38,7 @@ export interface QuotaRefreshPool {
   readonly dir: string
   getAccounts(): readonly ManagedAccount[]
   markAuthRequired(id: string, reason?: string): void
-  clearAuthRequired(id: string): void
+  clearAuthRequired(id: string, force?: boolean): void
   noteDedicatedGroup(id: string, family: ModelFamily): void
   forgetDedicatedGroup(id: string, family: ModelFamily): void
   clearQuotaFamily(id: string, family: ModelFamily): void
@@ -50,8 +51,8 @@ export interface QuotaRefreshPool {
   noteQuotaUnavailable(id: string, state: QuotaUnavailableState): void
   /** Clears that marker once an authoritative snapshot arrives. */
   clearQuotaUnavailable(id: string): void
-  /** Persist inferred subscription tier (optional for lightweight test doubles). */
-  setAccountPlanTier?(id: string, tier: AccountPlanTier | undefined): boolean
+  /** Persist inferred or ACP-verified subscription tier (optional for lightweight test doubles). */
+  setAccountPlanTier?(id: string, tier: AccountPlanTier | undefined, source?: AccountPlanTierSource): boolean
 }
 
 /**
@@ -80,6 +81,14 @@ export interface QuotaRefreshDeps {
   summaryFailure?(): QuotaSummaryFailure | null
   /** Raw CLI `/usage` groups from the most recent readCliUsageFamilies call. */
   lastCliUsageGroups?(): readonly PlanTierGroupLike[] | undefined
+  /** Active ACP tier probe for manual sync, first-time paid verification, and periodic re-verification. */
+  readCliPlanTier?(account: ManagedAccount): Promise<AccountPlanTier | null>
+  /**
+   * True when an ACP-verified tier should be checked again (its re-verify
+   * window has elapsed — issue #250). Absent, a verified tier is final until a
+   * manual sync.
+   */
+  planTierReverifyDue?(account: ManagedAccount): boolean
 }
 
 /** Map the HTTP verdict onto the account-level marker. */
@@ -172,6 +181,27 @@ export async function refreshAccountQuotaPipeline(
   if (deps.shouldUseCli()) {
     const cliFamilies = await deps.readCliUsageFamilies(account)
     if (cliFamilies !== null && Object.keys(cliFamilies).length > 0) {
+      // Check email/sibling collision before committing CLI-first results too.
+      if (email && email.toLowerCase() !== (account.email ?? '').toLowerCase()) {
+        const collisionsWithSibling =
+          Boolean(account.dir) &&
+          !account.systemHome &&
+          deps.pool.getAccounts().some(
+            (other) =>
+              other.id !== account.id &&
+              other.email !== undefined &&
+              other.email.toLowerCase() === email!.toLowerCase() &&
+              other.dir !== account.dir,
+          )
+        if (collisionsWithSibling) {
+          deps.pool.markAuthRequired(
+            account.id,
+            `stored credential belongs to ${email} (another account's login) — sign in again`,
+          )
+          return null
+        }
+        if (account.email) deps.pool.resetAccountIdentity(account.id, email)
+      }
       if (account.authRequired) {
         deps.pool.clearAuthRequired(account.id)
       }
@@ -201,8 +231,19 @@ export async function refreshAccountQuotaPipeline(
         groups: deps.lastCliUsageGroups?.(),
         quotas: cliFamilies,
       })
-      if (cliTier !== undefined) {
-        deps.pool.setAccountPlanTier?.(account.id, cliTier)
+      const shouldProbeAcpTier =
+        deps.readCliPlanTier !== undefined
+        && account.planTierOverride === undefined
+        && (force
+          || (account.planTierSource !== 'acp' && cliTier === 'pro')
+          || (account.planTierSource === 'acp' && deps.planTierReverifyDue?.(account) === true))
+      const acpTier = shouldProbeAcpTier
+        ? await deps.readCliPlanTier!(account).catch(() => null)
+        : null
+      if (acpTier !== null && acpTier !== undefined) {
+        deps.pool.setAccountPlanTier?.(account.id, acpTier, 'acp')
+      } else if (cliTier !== undefined) {
+        deps.pool.setAccountPlanTier?.(account.id, cliTier, 'inferred')
       }
       deps.pool.updateAccountQuotas(account.id, cliFamilies, email)
       return cliFamilies
@@ -315,8 +356,9 @@ export async function refreshAccountQuotaPipeline(
   // never overwrite good data), so without this marker an account whose
   // summary is refused shows yesterday's percentages forever with no error.
   let currentUnavailReason = account.quotaUnavailable?.reason
+  let summaryAuthoritative = false
   if (!suppressSummary) {
-    const summaryAuthoritative = (summary?.groups?.length ?? 0) > 0 || (summary?.buckets?.length ?? 0) > 0
+    summaryAuthoritative = (summary?.groups?.length ?? 0) > 0 || (summary?.buckets?.length ?? 0) > 0
     if (summaryAuthoritative) {
       deps.pool.clearQuotaUnavailable(account.id)
       currentUnavailReason = undefined
@@ -331,8 +373,11 @@ export async function refreshAccountQuotaPipeline(
       // plan: an account that already reported a 5-hour window is a paid account
       // being refused transiently. Freezing it for a week left its Gemini row on
       // a multi-day-old snapshot while Argon kept advancing (2026-11-23).
+      // Exclude unmetered 100% placeholders without a resetTime from 5h evidence.
       const has5hEvidence = Object.values(account.quotas ?? {}).some(
-        (q) => typeof q?.remainingFraction === 'number',
+        (q) =>
+          typeof q?.remainingFraction === 'number' &&
+          (q.remainingFraction < 0.999 || (typeof q.resetTime === 'string' && q.resetTime.trim() !== '')),
       )
       const retryMs = reason === 'no_summary_access'
         ? (has5hEvidence ? QUOTA_SUMMARY_REFUSED_RETRY_MS : QUOTA_FREE_TIER_RETRY_MS)
@@ -361,7 +406,7 @@ export async function refreshAccountQuotaPipeline(
   // disproven — unless the summary call JUST revealed VALIDATION_REQUIRED or
   // TOS_VIOLATION, which requires user intervention before the account can run.
   if (account.authRequired && currentUnavailReason !== 'validation_required' && currentUnavailReason !== 'tos_violation') {
-    deps.pool.clearAuthRequired(account.id)
+    deps.pool.clearAuthRequired(account.id, summaryAuthoritative && isValidationRequiredAuthError(account.authError))
   }
 
   const { familyQuotas, summaryGroups } = buildFamilyQuotas({
@@ -415,7 +460,7 @@ export async function refreshAccountQuotaPipeline(
     modelIds: Object.keys(modelsCatalog),
   })
   if (restTier !== undefined) {
-    deps.pool.setAccountPlanTier?.(account.id, restTier)
+    deps.pool.setAccountPlanTier?.(account.id, restTier, 'inferred')
   }
 
   deps.pool.updateAccountQuotas(account.id, familyQuotas, email)

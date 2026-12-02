@@ -17,6 +17,11 @@ import type {
 } from '../../common/warmup-types.ts'
 import type { AccountPoolManager } from '../../host/pool.ts'
 import type { QuotaService } from '../../host/quota.ts'
+import {
+  deriveWarmupAccountStates,
+  summarizeAccountOutcome,
+  type AccountWarmupOutcome,
+} from './account-state.ts'
 import { WarmupHistoryStore } from './history.ts'
 import {
   runWarmupProbe,
@@ -68,14 +73,19 @@ function summarizeWarmupRun(
     if (r.skipped) {
       entry.skipped += 1
       skipped += 1
+      if (entry.probed === 0 && !entry.skipReason && r.skipReason) {
+        entry.skipReason = r.skipReason
+      }
     } else if (r.success) {
       entry.probed += 1
       entry.succeeded += 1
       succeeded += 1
+      delete entry.skipReason
     } else {
       entry.probed += 1
       entry.failed += 1
       failed += 1
+      delete entry.skipReason
       if (r.error) entry.lastError = r.error
     }
   }
@@ -104,6 +114,7 @@ export class WarmupService {
   private readonly recentHistory: WarmupAuditEntry[] = []
   private readonly resetObservations = new Map<string, ResetObservation>()
   private readonly slidingIdleKeys = new Set<string>()
+  private readonly lastAccountOutcomes = new Map<string, AccountWarmupOutcome>()
 
   constructor(
     private readonly pool: AccountPoolManager,
@@ -121,12 +132,16 @@ export class WarmupService {
   }
 
   private probeContext(): WarmupProbeContext {
+    const quota = this._quota
     return {
       pool: this.pool,
       cfg: this.config,
       proxy: this.globalProxy,
       agyVersion: this._agyVersion,
       log: this.log,
+      ...(typeof quota?.getValidAccessToken === 'function'
+        ? { prepareToken: async (acc: ManagedAccount) => (await quota.getValidAccessToken(acc, 5 * 60_000)) !== null }
+        : {}),
       ...(this.cliDeps.bin !== undefined ? { bin: this.cliDeps.bin } : {}),
     }
   }
@@ -192,25 +207,37 @@ export class WarmupService {
     const quotas = account.quotas ?? {}
     for (const [fam, q] of Object.entries(quotas)) {
       if (!q) continue
+      // Anchor observation time on the quota snapshot's own `updatedAt` when
+      // available so repeated scans of an unchanged snapshot never synthesize
+      // false sliding-idle drift.
+      const observedAt = typeof q.updatedAt === 'number' && Number.isFinite(q.updatedAt) && q.updatedAt > 0
+        ? q.updatedAt
+        : now
       if (q.weeklyResetTime && q.weeklyFraction !== undefined) {
         const key = `${identity}:${fam}:weekly`
-        const curr: ResetObservation = { resetTimeIso: q.weeklyResetTime, observedAtMs: now, remainingFraction: q.weeklyFraction }
-        if (detectSlidingIdleReset(this.resetObservations.get(key), curr)) {
-          this.slidingIdleKeys.add(key)
-        } else if (q.weeklyFraction < 0.999) {
-          this.slidingIdleKeys.delete(key)
+        const prev = this.resetObservations.get(key)
+        if (!prev || prev.observedAtMs !== observedAt || prev.resetTimeIso !== q.weeklyResetTime) {
+          const curr: ResetObservation = { resetTimeIso: q.weeklyResetTime, observedAtMs: observedAt, remainingFraction: q.weeklyFraction }
+          if (detectSlidingIdleReset(prev, curr)) {
+            this.slidingIdleKeys.add(key)
+          } else if (q.weeklyFraction < 0.999) {
+            this.slidingIdleKeys.delete(key)
+          }
+          this.resetObservations.set(key, curr)
         }
-        this.resetObservations.set(key, curr)
       }
       if (q.resetTime && q.remainingFraction !== undefined) {
         const key = `${identity}:${fam}:5h`
-        const curr: ResetObservation = { resetTimeIso: q.resetTime, observedAtMs: now, remainingFraction: q.remainingFraction }
-        if (detectSlidingIdleReset(this.resetObservations.get(key), curr)) {
-          this.slidingIdleKeys.add(key)
-        } else if (q.remainingFraction < 0.999) {
-          this.slidingIdleKeys.delete(key)
+        const prev = this.resetObservations.get(key)
+        if (!prev || prev.observedAtMs !== observedAt || prev.resetTimeIso !== q.resetTime) {
+          const curr: ResetObservation = { resetTimeIso: q.resetTime, observedAtMs: observedAt, remainingFraction: q.remainingFraction }
+          if (detectSlidingIdleReset(prev, curr)) {
+            this.slidingIdleKeys.add(key)
+          } else if (q.remainingFraction < 0.999) {
+            this.slidingIdleKeys.delete(key)
+          }
+          this.resetObservations.set(key, curr)
         }
-        this.resetObservations.set(key, curr)
       }
     }
     return this.slidingIdleKeys
@@ -239,15 +266,19 @@ export class WarmupService {
           this.slidingIdleKeys.delete(extra)
         }
         this.history.record(`${identity}:${target.model}:100`, now)
+        this.history.delete(target.failureKey)
+        this.history.deleteByPrefix(`${identity}:${target.family}:parked`)
         this.pool.recordSuccess?.(account.id, target.family)
         this.pool.recordModelSuccess?.(account.id, target.model)
       } else {
-        this.history.record(target.failureKey, now)
         if (isModelUnavailableError(res.error ?? '')) {
-          // Retrying a retired model every 30 minutes is pure footprint: park the
-          // family for a day and let the model catalog catch up.
+          // Retrying a retired model every 30 minutes is pure footprint: park it
+          // for a day while recording the model slug so switching models unblocks immediately.
           this.history.record(`${identity}:${target.family}:parked`, now)
+          this.history.record(`${identity}:${target.family}:parked:${target.model}`, now)
           this.log(`[Warmup] ${target.model} is unavailable upstream — parking ${target.family} for 24h`)
+        } else {
+          this.history.record(target.failureKey, now)
         }
       }
       this.pushAudit({
@@ -304,16 +335,35 @@ export class WarmupService {
         ? { ...this.lastRun, accounts: this.lastRun.accounts.map((a) => ({ ...a })) }
         : null,
       recentHistory: this.recentHistory.map((e) => ({ ...e })),
+      accountStates: deriveWarmupAccountStates({
+        accounts: this.pool.getAccounts(),
+        slidingIdleKeys: this.slidingIdleKeys,
+        historyEntries: this.history.entriesSnapshot(),
+        outcomes: this.lastAccountOutcomes,
+      }),
     }
   }
 
   async warmupAccount(
     account: ManagedAccount,
-    options: { force?: boolean; model?: string; ignoreFailureBackoff?: boolean; trigger?: WarmupAuditEntry['trigger']; now?: number } = {},
+    options: {
+      force?: boolean
+      model?: string
+      ignoreFailureBackoff?: boolean
+      trigger?: WarmupAuditEntry['trigger']
+      now?: number
+      /** Maximum CLI probes allowed for this account (used to enforce per-target run budgets). */
+      maxProbes?: number
+      /** Internal flag set by `warmupAllAccounts` to bypass standalone re-entrancy guard. */
+      nested?: boolean
+    } = {},
   ): Promise<WarmupResult[]> {
     const now = options.now ?? Date.now()
     const trigger: WarmupAuditEntry['trigger'] = options.trigger ?? (options.force ? 'manual' : 'auto')
-    const trackStandalone = this.activeScope === null
+    if (!options.nested && this.activeScope !== null) {
+      return [skippedWarmupResult(account, options.model ?? 'default', 'Warmup run already in progress')]
+    }
+    const trackStandalone = !options.nested
     if (trackStandalone) {
       this.activeScope = account.id
       this.activeAccountIds = [account.id]
@@ -371,14 +421,27 @@ export class WarmupService {
         slidingIdleKeys: this.slidingIdleKeys,
         now,
         isCoolingDown: (key, cooldownMs) => this.history.checkCooldown(key, cooldownMs, now),
+        hasModelSpecificPark: (id, fam) => this.history.hasPrefix(`${id}:${fam}:parked:`),
       })
       if (plan.kind === 'skip') {
         results = [skippedWarmupResult(account, plan.model, plan.reason, true)]
         return results
       }
-      results = await this.runWarmupTargets(account, plan.targets, now, trigger)
+      const cap = options.maxProbes
+      const plannedTargets = cap !== undefined && cap > 0 && plan.targets.length > cap
+        ? plan.targets.slice(0, cap)
+        : plan.targets
+      const deferredTargets = cap !== undefined && cap > 0 && plan.targets.length > cap
+        ? plan.targets.slice(cap)
+        : []
+      results = await this.runWarmupTargets(account, plannedTargets, now, trigger)
+      for (const deferred of deferredTargets) {
+        results.push(skippedWarmupResult(account, deferred.model, 'Run probe budget exhausted'))
+      }
       return results
     } finally {
+      const outcome = summarizeAccountOutcome(results, Date.now())
+      if (outcome) this.lastAccountOutcomes.set(account.id, outcome)
       if (trackStandalone) {
         this.activeCompleted = 1
         this.lastRun = summarizeWarmupRun(account.id, now, results)
@@ -397,6 +460,7 @@ export class WarmupService {
    * account hits a terminal `TOS_VIOLATION` (ban-sweep circuit breaker).
    */
   async warmupAllAccounts(options: { force?: boolean; ignoreFailureBackoff?: boolean; trigger?: WarmupAuditEntry['trigger']; now?: number } = {}): Promise<WarmupResult[]> {
+    if (this.activeScope !== null) return []
     const startedAt = options.now ?? Date.now()
     const accounts = this.pool.getAccounts().filter((a) =>
       a.enabled && !isAccountCriticalAuth(a) && (options.force || !accountPollSuppressed(a, startedAt)),
@@ -411,8 +475,7 @@ export class WarmupService {
     this.activeTotal = accounts.length
 
     try {
-      // Hard ceiling on probes per run. `0` disables the cap. Without it a
-      // 7-account pool × 4 families = 28 probes, all from one egress IP.
+      // Hard ceiling on probes per run (enforced per target, not just per account). `0` disables the cap.
       const budget = Math.max(0, this.config().warmupMaxProbesPerRun ?? 0)
       let probesRan = 0
       for (let i = 0; i < accounts.length; i++) {
@@ -426,7 +489,14 @@ export class WarmupService {
           break
         }
         this.currentAccountId = acc.id
-        const res = await this.warmupAccount(acc, options)
+        const remainingBudget = budget > 0 ? Math.max(1, budget - probesRan) : undefined
+        const accNow = options.now ?? Date.now()
+        const res = await this.warmupAccount(acc, {
+          ...options,
+          now: accNow,
+          nested: true,
+          ...(remainingBudget !== undefined ? { maxProbes: remainingBudget } : {}),
+        })
         allResults.push(...res)
         probesRan += res.filter((r) => !r.skipped).length
         this.activeCompleted = i + 1
@@ -434,10 +504,6 @@ export class WarmupService {
           this.log('[agy-link] warmup: terminal TOS_VIOLATION detected — halting remaining pool warmup as sweep protection')
           break
         }
-        // Only pace between accounts when at least one CLI probe actually ran,
-        // and never when the budget is spent (the next tick would skip): a
-        // pointless 2-minute wait is its own kind of damage.
-        // Accounts are minutes apart, not seconds: see warmupAccountGapMs().
         const moreToProbe = i < accounts.length - 1 && (budget === 0 || probesRan < budget)
         if (moreToProbe && res.some((r) => !r.skipped)) {
           await this.pause(warmupAccountGapMs())
@@ -458,11 +524,7 @@ export class WarmupService {
   async runScheduledWarmup(now = Date.now()): Promise<WarmupResult[]> {
     const cfg = this.config()
     if (!cfg.autoWarmup) return []
-    // A manual run (one-click / single account) can last minutes since accounts
-    // are paced apart; a tick that stacked a second sweep on it would double the
-    // probes and fight over `lastRun`. The HTTP route already refuses this, the
-    // scheduler must too.
-    if (this.isRunning()) return []
+    if (this.isRunning() || this.cliDeps.isBusy?.()) return []
     const dailyTime = (cfg.warmupDailyTime ?? '').trim()
     const intervalHours = cfg.warmupIntervalHours ?? 0
     if (dailyTime !== '' || intervalHours > 0) {

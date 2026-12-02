@@ -19,6 +19,11 @@ export interface SessionBinding {
    * Capped (see `SENT_IMAGE_IDS_MAX`) — order is oldest-first.
    */
   sentImageIds?: string[]
+  /** Hashes acknowledged by this agy conversation on a successful turn. */
+  sentSystemHash?: string
+  sentSnapshotHashes?: Record<string, string>
+  /** Earliest expiry of a referenced system/snapshot archive. */
+  prefixFilesExpireAt?: number
   /**
    * The last turn on this conversation was cut mid-flight (Stop button, steer
    * preemption, idle watchdog). agy's server-side turn has no finalized reply,
@@ -174,6 +179,7 @@ export class SessionStore {
    * Prevents deleted account ids from lingering in sessions.json.
    */
   cleanupStaleAccounts(validAccountIds: Set<string>): void {
+    this.reloadIfChanged()
     let changed = false;
     for (const key of Object.keys(this.data)) {
       // Session ids may themselves contain ':' (composite keys produced by
@@ -243,8 +249,12 @@ export class SessionStore {
       this.data = merged;
       this.dirty.clear();
       this.removed.clear();
-    } catch {
-      // best-effort persistence; memory copy still serves this process
+    } catch (err) {
+      try {
+        console.error('[dsh-agy-link] sessions persist failed: ' + String(err))
+      } catch {
+        // ignore
+      }
     }
   }
 }

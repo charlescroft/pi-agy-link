@@ -1,4 +1,5 @@
 import { bridgeAllows, projectBridgeTools } from '../common/bridge-tools.ts'
+import { NATIVE_SUBAGENTS_DISABLED_NOTICE } from '../common/subagent-policy.ts'
 import { lastHistoryIndex } from './history-boundary.ts'
 // Prompt assembly (ADR-7): turn DSH messages into the single agy prompt for
 // this hop (trailing user/tool selection, binding lookup/invalidation, history
@@ -7,24 +8,23 @@ import { LlmError, type Message } from '@deepseek-ai/dsh-llm'
 import { Err, type PluginConfig } from '../common/types.ts'
 import type { AgyGenerateOptions } from '../common/protocol.ts'
 import type { ManagedAccount } from '../common/pool-types.ts'
-import { clearStaleFamilyModelBindings } from './stale-model-bindings.ts'
+import { resolvePromptBinding, type PromptPlanDeps } from './prompt-binding.ts'
+export type { ActiveRunView, PromptPlanDeps } from './prompt-binding.ts'
 import { protectTrailingRequest } from './live-last-request.ts'
 import { promptBudgetBytes } from './prompt-budget.ts'
-import type { SessionBinding, SessionStore } from '../host/sessions.ts'
-import type { ImageRefLike } from '../host/media.ts'
-import { resolveModelSlug } from '../host/models.ts'
+import type { SessionBinding } from '../host/sessions.ts'
 import type { CompactionNotice } from '../common/compaction.ts'
 import type { CallContext } from './call-context.ts'
 import { buildCompactionPrompt } from './compaction-prompt.ts'
-import type { DeliverContextOptions } from './context-delivery.ts'
 import { toolCallIdOf } from './continuation.ts'
+import { ASK_BRIDGE_PREFIX, askAnswerPrompt, askQuestionsOfCall } from '../host/dsh-ask.ts'
 import { stageHistoricalAttachments, stageLivePromptMedia } from './history-media.ts'
-import { cloakPromptText } from './prompt-cloak.ts'
+import { plannedWatermarks, systemDelta, systemPrefix, type SystemWatermarks } from './system-budget.ts'
+import { deliverSystemPrompt } from './system-delivery.ts'
 import { extractLeadingAgySlash, formatWithLeadingAgySlash } from './leading-slash.ts'
 import type { PurposePolicy } from './purpose-policy.ts'
 import {
   buildDigest,
-  snapshotSource,
   isForeignAssistant,
   isSyntheticHarnessMessage,
   isToolResultMessage,
@@ -34,30 +34,6 @@ import {
   utf8Bytes,
   wrapLiveRequest,
 } from './prompt-text.ts'
-
-/** Projection of a live AgyAdapter run needed for binding adoption. */
-export interface ActiveRunView {
-  isSettled: boolean
-  conversationId: string | null
-  accountHome?: string
-}
-
-export interface PromptPlanDeps {
-  store: SessionStore
-  /** Reads image bytes from DSH attachment storage (multimodal staging). */
-  readImage?: (ref: ImageRefLike) => Promise<Uint8Array | null>
-  /** Look up the live run owning a session (for conversation adoption). */
-  getActiveRun: (sessionKey: string) => ActiveRunView | undefined
-  /** Per-session "recently compacted" timestamps (mutated in place). */
-  recentlyCompactedSessions: Map<string, number>
-  /** Delivers a history digest: inline when small, tail-inline + archive file when large. */
-  deliverContext: (
-    digest: string,
-    sessionKey: string,
-    extraAddDirs: string[],
-    opts?: DeliverContextOptions,
-  ) => Promise<string>
-}
 
 export interface PromptPlanInput {
   bridgeServer?: string
@@ -71,7 +47,7 @@ export interface PromptPlanInput {
   deps: PromptPlanDeps
 }
 
-export interface PromptPlan {
+export interface PromptPlan extends SystemWatermarks {
   prompt: string
   /** Roots added because the prompt staged images (mirrors the old stagedDirs). */
   stagedDirs: string[]
@@ -140,7 +116,7 @@ function resolveAddDirs(workspaceRoot: string, stagedDirs: string[], neutralAuxW
  * Assemble everything needed to spawn one agy call for this hop. The adapter
  * calls this once; nothing here touches process state or account selection.
  */
-export async function buildPromptPlan(input: PromptPlanInput): Promise<PromptPlan> {
+export async function buildPromptPlan(input: PromptPlanInput, freshConversation = false): Promise<PromptPlan> {
   const { options, cfg, ctx, policy, account, activeModel, deps } = input
   const { isAux, isTranslateSession, translateSession, sessionKey, isImage, workspaceRoot, neutralAuxWorkspace } = ctx
   const messages = options.messages
@@ -150,7 +126,7 @@ export async function buildPromptPlan(input: PromptPlanInput): Promise<PromptPla
   const sessionAccountKey = account ? `${bindingKey}:${account.id}` : bindingKey
   const currentModel = activeModel === '' ? cfg.defaultModel : activeModel
 
-  const { binding, compactionNotice } = resolvePromptBinding({
+  const { binding, compactionNotice } = freshConversation ? { binding: undefined, compactionNotice: undefined } : resolvePromptBinding({
     cfg, ctx, account, activeModel, currentModel, persistBinding,
     bindingKey, sessionAccountKey, messages, lastAssistantIdx, deps,
   })
@@ -173,41 +149,6 @@ export async function buildPromptPlan(input: PromptPlanInput): Promise<PromptPla
     coveredHistory = digestRes.coveredHistory
   }
 
-  if (
-    (cfg.forwardSystemPrompt && !isAux) ||
-    ctx.isReview ||
-    ctx.isTitle ||
-    (ctx.isCompaction && typeof options.system === 'string' && options.system.trim() !== '')
-  ) {
-    const lastSystem = messages.findLast(m => m.role === 'system')
-    const system = options.system ?? (lastSystem ? textOf(lastSystem) : '')
-    const sys = cloakPromptText(system, cfg.cloakSystemPrompt)
-    const sections = sys ? ['System instructions:\n' + sys] : []
-    if (!isAux) {
-      const snapshots = new Map<string, string>()
-      for (const message of messages) {
-        const source = snapshotSource(message)
-        if (source) snapshots.set(source, cloakPromptText(textOf(message), cfg.cloakSystemPrompt))
-      }
-      if (snapshots.size) sections.push('Current DSH context (supersedes previous snapshots):\n' + [...snapshots.values()].join('\n\n'))
-    }
-    if (sections.length) prompt = [...sections, prompt].filter(Boolean).join('\n\n')
-  }
-  if (!isAux && !isTranslateSession && !isImage && cfg.slimPromptRules) {
-    const guardrails = [
-      '[Execution Guardrails]',
-      '- Read target files before referencing or editing; never guess uninspected code.',
-      '- Prefer minimal, targeted edits; include 3-5 unique context lines when editing.',
-      '- Skip filler preambles before tool calls; verify only the affected scope after edits.',
-      '- Ignore irrelevant interactive artifact/knowledge/slash-command flows in headless mode.',
-    ].join('\n')
-    prompt = guardrails + '\n\n' + prompt
-  }
-  if (input.bridgeServer && options.tools?.length) {
-    prompt = bridgeRouting(input.bridgeServer, options.tools, cfg) + prompt
-  }
-  if (leadingSlash) prompt = formatWithLeadingAgySlash(leadingSlash, prompt)
-
   const newlySentImageIds: string[] = [...historicalStagedIds]
   const stagedImages: Array<{ path: string; mediaType: string }> = []
   if (!isAux) {
@@ -220,18 +161,49 @@ export async function buildPromptPlan(input: PromptPlanInput): Promise<PromptPla
     if (staged.stagedDir !== null && !stagedDirs.includes(staged.stagedDir)) stagedDirs.push(staged.stagedDir)
     newlySentImageIds.push(...staged.stagedIds)
     stagedImages.push(...staged.stagedImages)
-    if (prompt.trim() === '') {
-      throw new LlmError('request carries no user text or images to forward to agy', Err.AGY_ERROR)
-    }
-  } else if (prompt.trim() === '') {
-    throw new LlmError('request carries no user text to forward to agy', Err.AGY_ERROR)
+  }
+  const bridgeHint = input.bridgeServer && options.tools?.length ? bridgeRouting(input.bridgeServer, options.tools, cfg) : ''
+  const subagentHint = !cfg.nativeSubagents && !isAux ? `${NATIVE_SUBAGENTS_DISABLED_NOTICE}\n\n` : ''
+  const slimHint = !isAux && !isTranslateSession && !isImage && cfg.slimPromptRules
+    ? [
+        '[Execution Guardrails]',
+        '- Read target files before referencing or editing; never guess uninspected code.',
+        '- Prefer minimal, targeted edits; include 3-5 unique context lines when editing.',
+        '- Skip filler preambles before tool calls; verify only the affected scope after edits.',
+        '- Ignore irrelevant interactive artifact/knowledge/slash-command flows in headless mode.',
+      ].join('\n') + '\n\n'
+    : ''
+  const routing = bridgeHint + subagentHint + slimHint
+  // A host-declared auxiliary purpose (issue #262) gets its system slot only
+  // when it explicitly supplied one: dsh-timeline's level-0 report forbids
+  // tools and must not inherit the main prompt, while its level-1+ summaries
+  // carry their JSON-schema/style instructions in `options.system`.
+  const forward = (cfg.forwardSystemPrompt && !isAux) || ctx.isReview || ctx.isTitle
+    || ((ctx.isCustomAux || ctx.isCompaction) && typeof options.system === 'string' && options.system.trim() !== '')
+  const reusable = persistBinding && (!binding?.prefixFilesExpireAt || binding.prefixFilesExpireAt > Date.now()) ? binding : undefined
+  const delta = forward ? systemDelta(options.system, messages, cfg.cloakSystemPrompt, !isAux, reusable) : undefined
+  const maxBytes = promptBudgetBytes(cfg)
+  if (delta && !isAux) {
+    delta.nextPrefixFilesExpireAt = reusable?.prefixFilesExpireAt
+    const slashBytes = leadingSlash ? utf8Bytes(leadingSlash.commandLine) + 2 : 0
+    const latest = utf8Bytes(prompt) + slashBytes + utf8Bytes(routing) > maxBytes ? latestUserTaskText(messages) : undefined
+    const delivered = await deliverSystemPrompt(delta, prompt, routing, sessionKey, stagedDirs, slashBytes, maxBytes, latest)
+    prompt = delivered.prompt
+    delta.nextPrefixFilesExpireAt = delivered.expiresAt
+  } else {
+    const prefix = delta ? systemPrefix(delta.system, delta.snapshots) : ''
+    prompt = routing + [prefix, prompt].filter(Boolean).join('\n\n')
+  }
+  if (leadingSlash) prompt = formatWithLeadingAgySlash({ ...leadingSlash, rest: '' }, prompt)
+  if (prompt.trim() === '') {
+    throw new LlmError(isAux ? 'request carries no user text to forward to agy' : 'request carries no user text or images to forward to agy', Err.AGY_ERROR)
   }
 
   // "Live-last" requests (no assistant anchor: DSH's auto-review, session titles)
   // carry their decisive content at the tail. Fit them to the budget here, as the
   // last shaping step, so the generic tail trim downstream never sees them.
   if (lastAssistantIdx < 0 && !isImage && !isTranslateSession && !(isAux && options.purpose === 'compaction')) {
-    prompt = protectTrailingRequest(prompt, messages, promptBudgetBytes(cfg))
+    prompt = protectTrailingRequest(prompt, messages, maxBytes)
   }
   if (compactionNotice && compactionNotice.afterTokens <= 0) {
     compactionNotice.afterTokens = Math.max(100, Math.round(prompt.length / 3.5))
@@ -239,147 +211,9 @@ export async function buildPromptPlan(input: PromptPlanInput): Promise<PromptPla
   const addDirs = resolveAddDirs(workspaceRoot, stagedDirs, neutralAuxWorkspace)
   return {
     prompt, stagedDirs, addDirs, binding, bindingKey, persistBinding, sessionAccountKey,
+    ...(delta ? plannedWatermarks(delta) : {}),
     currentModel, compactionNotice, newlySentImageIds, stagedImages, messages, lastAssistantIdx,
   }
-}
-
-interface ResolveBindingInput {
-  cfg: PluginConfig
-  ctx: CallContext
-  account: ManagedAccount | undefined
-  activeModel: string
-  currentModel: string
-  persistBinding: boolean
-  bindingKey: string
-  sessionAccountKey: string
-  messages: readonly Message[]
-  lastAssistantIdx: number
-  deps: PromptPlanDeps
-}
-
-
-/**
- * Look up (or adopt) the agy conversation binding for this session, then apply
- * model-switch and compaction invalidation. Returns the binding to use for
- * prompt assembly plus any compaction notice to surface downstream.
- */
-function resolvePromptBinding(input: ResolveBindingInput): {
-  binding: SessionBinding | undefined
-  compactionNotice: CompactionNotice | undefined
-} {
-  const { cfg, ctx, account, activeModel, currentModel, persistBinding, bindingKey, sessionAccountKey, messages, lastAssistantIdx, deps } = input
-  const { sessionKey, isAux } = ctx
-
-  if (!persistBinding || bindingKey === '') {
-    return { binding: undefined, compactionNotice: undefined }
-  }
-
-  let binding = sessionAccountKey !== '' ? deps.store.get(sessionAccountKey) : undefined
-  if (binding === undefined && bindingKey !== '') {
-    binding = deps.store.get(bindingKey)
-    if (binding === undefined && account === undefined) {
-      for (const [k, b] of Object.entries(deps.store.all())) {
-        if (k.startsWith(`${bindingKey}:`)) {
-          binding = b
-          break
-        }
-      }
-    }
-  }
-
-  // If a live run already owns this session and has named an agy conversation,
-  // adopt it before prompt assembly. A tool-cut or caller abort used to drop
-  // that id entirely, so the next hop started a brand new conversation with a
-  // digest-only prompt (issue #35). The live run must belong to the SAME
-  // account: a conversation id from account A's isolated HOME does not exist
-  // under account B, and adopting it there produced "conversation not found".
-  if (binding === undefined && !isAux && sessionKey !== '') {
-    const live = deps.getActiveRun(sessionKey)
-    const liveCid = live !== undefined && !live.isSettled && (live.accountHome ?? '') === (account?.dir ?? '')
-      ? live.conversationId
-      : null
-    if (liveCid) {
-      binding = {
-        conversationId: liveCid,
-        lastMessageCount: Math.max(0, lastAssistantIdx + 1),
-        updatedAt: Date.now(),
-        model: activeModel === '' ? cfg.defaultModel : activeModel,
-      }
-    }
-  }
-
-  // Model switch detection: drop stale agy conversation binding only when the
-  // normalized underlying model slug actually changed (avoids busting Google
-  // prompt cache on effort-only or alias-only variations).
-  if (
-    persistBinding &&
-    binding !== undefined &&
-    binding.model &&
-    resolveModelSlug(binding.model) !== resolveModelSlug(currentModel)
-  ) {
-    if (sessionAccountKey !== '') deps.store.delete(sessionAccountKey)
-    clearStaleFamilyModelBindings(deps.store, bindingKey, currentModel, account)
-    binding = undefined
-  }
-
-  // Compaction detection (ADR-013): If DSH compacted history or cleared earlier
-  // turns, messages.length drops significantly below the recorded watermark.
-  // Invalidate the stale agy conversation binding so a clean agy session is
-  // started and seeded with the compacted summary. Minor fluctuations (e.g.
-  // 1-2 messages removed by telemetry filtering) should NOT invalidate the
-  // binding, but simply update the watermark.
-  const lastCompactedAt = sessionKey ? deps.recentlyCompactedSessions.get(sessionKey) : undefined
-  const now = Date.now()
-  const isCompacted = binding !== undefined && (!lastCompactedAt || now - lastCompactedAt > 60_000) && (
-    (messages.length <= 4 && binding.lastMessageCount >= 5) ||
-    (binding.lastMessageCount > 10 && messages.length < Math.floor(binding.lastMessageCount * 0.8)) ||
-    (binding.lastMessageCount <= 10 && messages.length < binding.lastMessageCount - 2)
-  )
-  let compactionNotice: CompactionNotice | undefined = undefined
-  if (persistBinding && binding !== undefined && isCompacted) {
-    const beforeTokens = typeof binding.lastInputTokens === 'number' && binding.lastInputTokens > 0
-      ? binding.lastInputTokens
-      : Math.round(binding.lastMessageCount * 750)
-    const items = Math.max(1, binding.lastMessageCount - messages.length)
-    let extractedSummary: string | undefined = undefined
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i]
-      if (!msg) continue
-      const txt = textOf(msg)
-      const m = /<compacted-summary>([\s\S]*?)<\/compacted-summary>/i.exec(txt)
-      if (m && m[1]) {
-        extractedSummary = m[1].trim()
-        break
-      }
-    }
-    compactionNotice = {
-      beforeTokens,
-      afterTokens: 0,
-      items,
-      ...(extractedSummary ? { summary: extractedSummary } : {}),
-    }
-    if (sessionKey) {
-      deps.recentlyCompactedSessions.set(sessionKey, now)
-      if (deps.recentlyCompactedSessions.size > 200) {
-        for (const [k, t] of deps.recentlyCompactedSessions) {
-          if (now - t > 120_000) deps.recentlyCompactedSessions.delete(k)
-        }
-      }
-      for (const k of Object.keys(deps.store.all())) {
-        if (k === sessionKey || k.startsWith(sessionKey + ':')) {
-          deps.store.delete(k)
-        }
-      }
-    } else if (sessionAccountKey !== '') {
-      deps.store.delete(sessionAccountKey)
-    }
-    binding = undefined
-  } else if (binding !== undefined && messages.length < binding.lastMessageCount) {
-    binding.lastMessageCount = messages.length
-    if (sessionAccountKey !== '') deps.store.set(sessionAccountKey, binding)
-  }
-
-  return { binding, compactionNotice }
 }
 
 interface BranchPromptInput {
@@ -465,11 +299,17 @@ function buildChatPromptText(input: ChatPromptInput): string {
     const callId = toolCallIdOf(m)
     return callId !== null && callId.startsWith('agytc-bridge-')
   }
+  // The answer to the bridge's question (issue #236) is a host result object;
+  // agy gets it as readable Q/A lines quoting the question it asked.
+  const bridgeText = (m: Message): string => {
+    const callId = toolCallIdOf(m)
+    if (callId === null || !callId.startsWith(ASK_BRIDGE_PREFIX)) return textOf(m)
+    return askAnswerPrompt(textOf(m), askQuestionsOfCall(callId, messages) ?? [])
+  }
   const trailingText = effectiveTrailingUser
     .filter((m) => !(dropToolPayloads && isToolResultMessage(m) && !isBridgeToolResult(m)))
-    .map(textOf)
-    .map((s) => s.trim())
-    .filter((s) => s !== '')
+    .map(bridgeText)
+    .filter((s) => s.trim() !== '')
   const hasBridgeToolResult = effectiveTrailingUser.some(isBridgeToolResult)
   const trailingJoined = trailingText.join('\n\n')
   let prompt: string

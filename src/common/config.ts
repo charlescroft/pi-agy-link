@@ -6,7 +6,7 @@ import { defaultConfig, type AgyTransportMode, type PermissionMode, type PluginC
 import { MIN_WARMUP_INTERVAL_HOURS } from './timeouts.ts'
 import { readFileSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 
 export interface OverridesFile { [key: string]: unknown }
 
@@ -49,6 +49,28 @@ function readJson(file: string): Record<string, unknown> {
 
 export function readOverrides(file = overridesPath()): OverridesFile {
   return readJson(file)
+}
+
+/**
+ * macOS file-only auth mode: use isolated pool token files exclusively and
+ * skip all macOS `security` Keychain CLI calls so SecurityAgent never prompts
+ * for the login keychain password. Honors `DSH_AGY_MAC_FILE_AUTH_ONLY` first,
+ * then `runtime-overrides.json`'s `macFileAuthOnly` flag.
+ */
+export function macFileAuthOnly(
+  env: NodeJS.ProcessEnv = process.env,
+  overrides?: OverridesFile,
+): boolean {
+  if (process.platform !== 'darwin') return false
+  if (env.DSH_AGY_MAC_FILE_AUTH_ONLY !== undefined) {
+    const fromEnv = asBool(env.DSH_AGY_MAC_FILE_AUTH_ONLY)
+    if (fromEnv !== undefined) return fromEnv
+  }
+  if (overrides !== undefined) return asBool(overrides.macFileAuthOnly) === true
+  // Avoid leaking a developer's real ~/.dsh/agy-link/runtime-overrides.json
+  // into unrelated node:test suites unless the test isolated DSH_HOME.
+  if (env.NODE_TEST_CONTEXT !== undefined && !env.DSH_HOME) return false
+  return asBool(readOverrides().macFileAuthOnly) === true
 }
 
 function asString(v: unknown): string | undefined {
@@ -128,7 +150,13 @@ export function resolveConfig(
   const base = defaultConfig()
   const e = entry ?? {}
   const layers: Array<Record<string, unknown>> = [overrides, e]
+  // Runtime overrides may explicitly clear a string setting to `''` even when
+  // the Cordis entry supplied a non-empty value; entry layers still skip `''`
+  // because cordis.patch.yml defaults unset env vars to `''`.
   const get = (k: string): unknown => {
+    if (Object.prototype.hasOwnProperty.call(overrides, k) && overrides[k] !== undefined && overrides[k] !== null) {
+      return overrides[k]
+    }
     for (const l of layers) if (l[k] !== undefined && l[k] !== null && l[k] !== '') return l[k]
     return undefined
   }
@@ -161,6 +189,7 @@ export function resolveConfig(
     dispatchRetries: asNum(get('dispatchRetries')) ?? base.dispatchRetries,
     parallelSameAccount: asBool(get('parallelSameAccount')) ?? base.parallelSameAccount,
     respectExternalSignIn: asBool(get('respectExternalSignIn')) ?? base.respectExternalSignIn,
+    macFileAuthOnly: asBool(get('macFileAuthOnly')) ?? base.macFileAuthOnly,
     reapOrphanMcp: asBool(get('reapOrphanMcp')) ?? base.reapOrphanMcp,
     maxConcurrent: asNum(get('maxConcurrent')) ?? base.maxConcurrent,
     contextWindowDefault: asNum(get('contextWindowDefault')) ?? base.contextWindowDefault,
@@ -181,6 +210,7 @@ export function resolveConfig(
     allowAuxiliary: asBool(get('allowAuxiliary')) ?? base.allowAuxiliary,
     compactionMaxChars: asNum(get('compactionMaxChars')) ?? base.compactionMaxChars,
     workspaceRoot: asString(get('workspaceRoot')) ?? base.workspaceRoot,
+    addDirs: asStringArray(get('addDirs')) ?? base.addDirs,
     fallbackModels: Array.isArray(get('fallbackModels'))
       ? (get('fallbackModels') as unknown[]).filter(
           (x): x is PluginConfig['fallbackModels'][number] =>
@@ -195,16 +225,22 @@ export function resolveConfig(
     mediaMaxBytes: asNum(get('mediaMaxBytes')) ?? base.mediaMaxBytes,
     mediaMaxImages: asNum(get('mediaMaxImages')) ?? base.mediaMaxImages,
     mcpBridge: asBool(get('mcpBridge')) ?? base.mcpBridge,
+    mcpSchemaDoctor: asBool(get('mcpSchemaDoctor')) ?? base.mcpSchemaDoctor,
     mcpBridgeScope: [env.DSH_AGY_MCP_BRIDGE_SCOPE, overrides.mcpBridgeScope, e.mcpBridgeScope]
       .find(value => value === 'all' || value === 'host-only') ?? base.mcpBridgeScope,
     mcpConfigScope: asMcpConfigScope(get('mcpConfigScope')) ?? base.mcpConfigScope,
     mcpConfigPath: asString(get('mcpConfigPath')) ?? base.mcpConfigPath,
     mcpToolAllowlist: asString(get('mcpToolAllowlist')) ?? base.mcpToolAllowlist,
+    mcpAlwaysLoadMaxBytes: (() => {
+      const v = asNum(get('mcpAlwaysLoadMaxBytes'))
+      return v !== undefined && v >= 0 ? Math.floor(v) : base.mcpAlwaysLoadMaxBytes
+    })(),
     rateLimitPerMinute: asNum(get('rateLimitPerMinute')) ?? base.rateLimitPerMinute,
     autoFallbackModel: asBool(get('autoFallbackModel')) ?? base.autoFallbackModel,
     logRetentionDays: asNum(get('logRetentionDays')) ?? base.logRetentionDays,
     disableTelemetry: asBool(get('disableTelemetry')) ?? base.disableTelemetry,
     quotaPollIntervalMs: asNum(get('quotaPollIntervalMs')) ?? base.quotaPollIntervalMs,
+    poolResetWaitMs: asNum(get('poolResetWaitMs')) ?? base.poolResetWaitMs,
     quotaViaCli: asBool(get('quotaViaCli')) ?? base.quotaViaCli,
     proxyUrl: asString(get('proxyUrl')) ?? base.proxyUrl,
     suppressAgyAutoUpdate: asBool(get('suppressAgyAutoUpdate')) ?? base.suppressAgyAutoUpdate,
@@ -229,6 +265,8 @@ export function resolveConfig(
     translateMinIntervalMs: asNum(get('translateMinIntervalMs')) ?? base.translateMinIntervalMs,
     showHeaderBadge: asBool(get('showHeaderBadge')) ?? base.showHeaderBadge,
     showTranslateAction: asBool(get('showTranslateAction')) ?? base.showTranslateAction,
+    showOrchestration: asBool(get('showOrchestration')) ?? base.showOrchestration,
+    nativeSubagents: asBool(get('nativeSubagents')) ?? base.nativeSubagents,
     poolWideCatalog: asBool(get('poolWideCatalog')) ?? base.poolWideCatalog,
     imageModel: asString(get('imageModel')) ?? base.imageModel,
     imageEffort: asString(get('imageEffort')) ?? base.imageEffort,
@@ -244,6 +282,7 @@ export function resolveConfig(
     backgroundWakeup: asBool(get('backgroundWakeup')) ?? base.backgroundWakeup,
     backgroundWakeupTtlMinutes: asNum(get('backgroundWakeupTtlMinutes')) ?? base.backgroundWakeupTtlMinutes,
     backgroundWakeupMaxPerSession: asNum(get('backgroundWakeupMaxPerSession')) ?? base.backgroundWakeupMaxPerSession,
+    scheduleReleaseSeconds: asNum(get('scheduleReleaseSeconds')) ?? base.scheduleReleaseSeconds,
     builtInMediaPreviewOnly: asBool(get('builtInMediaPreviewOnly')) ?? base.builtInMediaPreviewOnly,
   }
   // Env wins last (spec ADR-13).
@@ -307,11 +346,11 @@ export function resolveConfig(
   if (env.DSH_AGY_CONTEXT_WINDOW) {
     const w = asNum(env.DSH_AGY_CONTEXT_WINDOW)
     if (w !== undefined && w > 0) cfg.contextWindowDefault = Math.floor(w)
-  {
+  }
+  if (env.DSH_AGY_PROMPT_MAX_BYTES) {
     const b = asNum(env.DSH_AGY_PROMPT_MAX_BYTES)
     // Range is enforced where it is used (promptBudgetBytes); junk keeps the current value.
     if (b !== undefined && Number.isFinite(b)) cfg.promptMaxBytes = Math.floor(b)
-  }
   }
   if (env.DSH_AGY_MAX_TOKENS) {
     const m = asNum(env.DSH_AGY_MAX_TOKENS)
@@ -332,6 +371,11 @@ export function resolveConfig(
     if (list && list.length > 0) cfg.selectedModels = list
   }
   if (env.DSH_AGY_WORKSPACE_ROOT) cfg.workspaceRoot = env.DSH_AGY_WORKSPACE_ROOT
+  if (env.DSH_AGY_ADD_DIRS !== undefined) {
+    const sepRe = delimiter === ';' ? /[;,\n]/ : /[:,\n]/
+    const list = asStringArray(env.DSH_AGY_ADD_DIRS.split(sepRe))
+    if (list) cfg.addDirs = list
+  }
   if (env.DSH_AGY_MEDIA_DIR) cfg.mediaDir = env.DSH_AGY_MEDIA_DIR
   if (env.DSH_AGY_MEDIA_TTL_MS) {
     const t = asNum(env.DSH_AGY_MEDIA_TTL_MS)
@@ -341,7 +385,15 @@ export function resolveConfig(
     const b = asBool(env.DSH_AGY_MCP_BRIDGE)
     if (b !== undefined) cfg.mcpBridge = b
   }
+  if (env.DSH_AGY_MCP_SCHEMA_DOCTOR !== undefined) {
+    const sd = asBool(env.DSH_AGY_MCP_SCHEMA_DOCTOR)
+    if (sd !== undefined) cfg.mcpSchemaDoctor = sd
+  }
   if (env.DSH_AGY_MCP_TOOL_ALLOWLIST) cfg.mcpToolAllowlist = env.DSH_AGY_MCP_TOOL_ALLOWLIST
+  if (env.DSH_AGY_MCP_ALWAYS_LOAD_MAX_BYTES !== undefined) {
+    const cap = asNum(env.DSH_AGY_MCP_ALWAYS_LOAD_MAX_BYTES)
+    if (cap !== undefined && cap >= 0) cfg.mcpAlwaysLoadMaxBytes = Math.floor(cap)
+  }
   if (env.DSH_AGY_MCP_CONFIG_PATH) cfg.mcpConfigPath = env.DSH_AGY_MCP_CONFIG_PATH
   if (env.DSH_AGY_MCP_CONFIG_SCOPE !== undefined) {
     const scope = asMcpConfigScope(env.DSH_AGY_MCP_CONFIG_SCOPE)
@@ -417,6 +469,14 @@ export function resolveConfig(
     const sta = asBool(env.DSH_AGY_SHOW_TRANSLATE_ACTION)
     if (sta !== undefined) cfg.showTranslateAction = sta
   }
+  if (env.DSH_AGY_SHOW_ORCHESTRATION !== undefined) {
+    const so = asBool(env.DSH_AGY_SHOW_ORCHESTRATION)
+    if (so !== undefined) cfg.showOrchestration = so
+  }
+  if (env.DSH_AGY_NATIVE_SUBAGENTS !== undefined) {
+    const ns = asBool(env.DSH_AGY_NATIVE_SUBAGENTS)
+    if (ns !== undefined) cfg.nativeSubagents = ns
+  }
   if (env.DSH_AGY_POOL_WIDE_CATALOG !== undefined) {
     const pwc = asBool(env.DSH_AGY_POOL_WIDE_CATALOG)
     if (pwc !== undefined) cfg.poolWideCatalog = pwc
@@ -465,7 +525,18 @@ export function resolveConfig(
     const bm = asBool(env.DSH_AGY_BUILTIN_MEDIA_ONLY)
     if (bm !== undefined) cfg.builtInMediaPreviewOnly = bm
   }
+  if (env.DSH_AGY_MAC_FILE_AUTH_ONLY !== undefined) {
+    const mfa = asBool(env.DSH_AGY_MAC_FILE_AUTH_ONLY)
+    if (mfa !== undefined) cfg.macFileAuthOnly = mfa
+  }
+  if (env.DSH_AGY_RESPECT_EXTERNAL_SIGN_IN !== undefined) {
+    const res = asBool(env.DSH_AGY_RESPECT_EXTERNAL_SIGN_IN)
+    if (res !== undefined) cfg.respectExternalSignIn = res
+  }
   cfg.backgroundWakeupTtlMinutes = Math.min(240, Math.max(1, Math.floor(cfg.backgroundWakeupTtlMinutes)))
   cfg.backgroundWakeupMaxPerSession = Math.min(100, Math.max(1, Math.floor(cfg.backgroundWakeupMaxPerSession)))
+  const release = asNum(env.DSH_AGY_SCHEDULE_RELEASE_SECONDS)
+  if (release !== undefined && release >= 0) cfg.scheduleReleaseSeconds = Math.floor(release)
+  cfg.scheduleReleaseSeconds = Math.min(600, Math.max(0, Math.floor(cfg.scheduleReleaseSeconds)))
   return cfg
 }

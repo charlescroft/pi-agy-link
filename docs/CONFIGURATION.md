@@ -19,6 +19,8 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `agySettings` | `DSH_AGY_SETTINGS` | `''` | Inline JSON object or file path passed to `agy --settings` |
 | `transport` | `DSH_AGY_TRANSPORT` | `acp` | `acp` (default) keeps one persistent `agy acp` process per account and session, so background commands, subagents and timers keep running after a turn ends and report back on their own, and per-call usage/cache metrics stay accurate. `cli` runs one-shot `agy -p` per turn (background work dies with the process); switch with `/agy config transport cli`, `/agy transport cli` or the settings page. A pre-stream ACP failure and a no-output ACP turn fall back to `cli` automatically |
 | `syncAccountCustomizations` | `DSH_AGY_SYNC_CUSTOMIZATIONS` | `true` | Mirror primary `plugins`, `skills`, `rules`, `agents`, and MCP config into isolated pool accounts (credentials/keychains never touched) |
+| `macFileAuthOnly` | `DSH_AGY_MAC_FILE_AUTH_ONLY` | `false` | macOS opt-in: use file-based isolated pool credentials only and skip all `security` Keychain calls so SecurityAgent never prompts for the login keychain password; disables system-HOME primary account login/activation. Turning it off again does not re-enable accounts it disabled; re-enable them by hand |
+| `respectExternalSignIn` | `DSH_AGY_RESPECT_EXTERNAL_SIGN_IN` | `true` | Preserve unrecognised external consumer standalone `agy` / Desktop sign-ins in Windows Credential Manager and the WSL disk token instead of re-asserting the saved primary over them. **Since v0.6.124 this is on by default**; set it to `false` to restore the earlier behaviour, where the saved primary was re-asserted over such a sign-in. Non-consumer / GCP Pay-as-you-go credentials and idle/drain slot recovery are always protected, whatever this is set to. |
 | `workspaceRoot` | `DSH_AGY_WORKSPACE_ROOT` | `''` (session cwd) | Workspace root passed to agy |
 
 ## Models and effort
@@ -30,7 +32,7 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `poolWideCatalog` | `DSH_AGY_POOL_WIDE_CATALOG` | `false` | Show the union of models supported by **all** enabled accounts in the picker instead of only the active account's models; `selectAccount(family, model)` then routes automatically to an account that can serve the chosen model (issue #107) |
 | `hiddenModels` | `DSH_AGY_HIDDEN_MODELS` | `[]` | Slugs hidden from the model picker (comma separated). Applied **after** `selectedModels`, so it always wins |
 | `selectedModels` | `DSH_AGY_SELECTED_MODELS` | `[]` | Allow-list: only these slugs appear in the model picker (comma separated). Empty means "no restriction" — every model shows. Written by the tick-list in the settings page; a deselected model still resolves for sessions already using it (issue #131) |
-| `fallbackModels` | `—` | agy 1.5.7 lineup: Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Argon), Gemini 3.8 Flash, Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B (Medium) | Catalog shown before `agy models` succeeds (signed out or offline); mirrors `agy models` exactly, no retired entries |
+| `fallbackModels` | `—` | agy 1.5.18 lineup: Gemini 4 Carbon, Gemini 4 Neon, Gemini 4 Hydrogen, Gemini 4 Argon, Gemini 3.8 Flash, Gemini 3.7 Flash, Gemini 3.6 Flash, Gemini 3.1 Pro, Claude Opus 5.5, Claude Sonnet 5.5, Orchestrator | Catalog shown before `agy models` succeeds (signed out or offline); mirrors `agy models` exactly, no retired entries. Not pruned to what Antigravity retired on 2026-11-30: one machine's catalog cannot tell a Pro-tier lineup from every plan's |
 | `autoFallbackModel` | `DSH_AGY_AUTO_FALLBACK_MODEL` | `false` | Retry on a fallback model when the selected one cannot run |
 | `modelsCacheTtlMs` | `—` | `300000` | Model catalog cache lifetime |
 
@@ -46,6 +48,7 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `backgroundWakeup` | `DSH_AGY_BACKGROUND_WAKEUP` | `false` | Opt-in. When on, idle DSH sessions wake across turns when a one-shot `schedule` timer expires, a detached task/subagent finishes, or a persistent ACP session emits a background completion update. Enable with the settings switch, `/agy config wakeup on`, or `DSH_AGY_BACKGROUND_WAKEUP=1` |
 | `backgroundWakeupTtlMinutes` | `DSH_AGY_BACKGROUND_WAKEUP_TTL_MINUTES` | `30` | Max window (minutes, 1–240) to keep post-turn background watches and one-shot `schedule` timers alive |
 | `backgroundWakeupMaxPerSession` | `DSH_AGY_BACKGROUND_WAKEUP_MAX_PER_SESSION` | `12` | Max automatic background wakeups per session between human turns (1–100) |
+| `scheduleReleaseSeconds` | `DSH_AGY_SCHEDULE_RELEASE_SECONDS` | `10` | With `backgroundWakeup` on: an ACP turn whose only pending work is a one-shot agy `schedule` timer is released after this many quiet seconds (no foreground tool open), so the DSH turn ends, new messages are not queued behind a parked cascade, and the wakeup opens a fresh turn when the timer fires (issue #225). Raise it to give the model more time for a closing sentence; `0` keeps the turn open (old behaviour) |
 | `dispatchTimeoutMinutes` | `—` | `15` | Cap on waiting for the Windows credential slot before backing off and retrying; `0` waits indefinitely |
 | `dispatchRetries` | `—` | `1` | Extra dispatch attempts after a credential-slot timeout |
 | `parallelSameAccount` | `—` | `true` | Concurrent sessions on the credential already in the slot start without exclusivity; `false` restores full slot exclusivity |
@@ -58,7 +61,7 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | --- | --- | --- | --- |
 | `contextWindowDefault` | `DSH_AGY_CONTEXT_WINDOW` | `1048576` | Context window advertised when agy does not report one |
 | `maxTokensDefault` | `DSH_AGY_MAX_TOKENS` | `65536` | Max output tokens advertised when agy does not report one |
-| `forwardSystemPrompt` | `—` | `false` | Forward the current DSH system prompt and latest producer snapshots to agy on each chat turn, including resumed sessions |
+| `forwardSystemPrompt` | `—` | `false` | Forward system instructions and the latest snapshot per producer. Resumed conversations receive changed sections after the previous turn succeeds. A sharp drop in measured context usage triggers a fresh copy of the system instructions. Oversized tool declarations travel in a read-only file so the live request fits. |
 | `digestMaxChars` | `—` | `8000` | Budget for the history digest sent each turn |
 | `contextTransferMaxChars` | `—` | `660000` | Character cap for the transferred context block |
 | `contextTransferMaxBytes` | `—` | `150000` | Byte cap for the transferred context block |
@@ -88,6 +91,7 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `mcpConfigScope` | `DSH_AGY_MCP_CONFIG_SCOPE` | `global` | `global` / `workspace` / `both` |
 | `mcpConfigPath` | `DSH_AGY_MCP_CONFIG_PATH` | `''` | Explicit agy MCP config path |
 | `mcpToolAllowlist` | `DSH_AGY_MCP_TOOL_ALLOWLIST` | `''` | Only expose these MCP tools (comma separated) |
+| `mcpAlwaysLoadMaxBytes` | `DSH_AGY_MCP_ALWAYS_LOAD_MAX_BYTES` | `0` (disabled) | Opt-in per-tool serialized byte cap for `antigravity/alwaysLoad`. When `0`, every bridged tool is marked `alwaysLoad: true`. When positive (e.g. `600`), larger tools omit `alwaysLoad` so `agy` keeps them lazy (`call_mcp_tool`) instead of dropping them in setups that hit an ACP eager-tool limit |
 
 Scope selection takes effect when the bridge is enabled. It applies to discovery, direct calls and the inner tools available to PTC. With an explicit allowlist, include both `run_code` and the inner tools you need. For bridged tools that share an AGY built-in name, the prompt names the session's MCP server and requires that route.
 
@@ -99,9 +103,10 @@ When a chat step includes host tools and either `mcpBridge` or `forwardSystemPro
 | --- | --- | --- | --- |
 | `proxyUrl` | `DSH_AGY_PROXY_URL` | `''` | Global proxy for agy processes; per-account proxies take precedence |
 | `quotaPollIntervalMs` | `DSH_AGY_QUOTA_POLL_INTERVAL_MS` | `3600000` | Background quota poll interval (minimum 60 s) |
+| `poolResetWaitMs` | `—` | `900000` | Upper bound on waiting for a temporarily drained pool's next quota/cooldown reset before picking an account again. The wait is abortable (Stop) and streamed into the session; a reset further away still fails the call with the real state and earliest-reset time. `0` restores the old fail-fast behavior. Auxiliary calls (title / compaction / translation) never wait |
 | `quotaViaCli` | `DSH_AGY_QUOTA_VIA_CLI` | `true` | Prefer the agy CLI path for quota queries. The CLI is only spawned once the account's access token has at least two minutes of life left (refreshed up front when it does not); otherwise that round falls back to the REST quota endpoint |
 | `autoWarmup` | `DSH_AGY_AUTO_WARMUP` | `false` | Opt-in weekly-quota warmup |
-| `warmupModels` | `DSH_AGY_WARMUP_MODELS` | `gemini-3.8-flash,claude-sonnet-5-5` | Models used for warmup probes |
+| `warmupModels` | `DSH_AGY_WARMUP_MODELS` | `gemini-4-hydrogen,claude-sonnet-5-5` | Models used for warmup probes. A persisted `gemini-3.8-flash` is rewritten to `gemini-4-hydrogen` (retired 2026-11-30) |
 | `warmupWindows` | `DSH_AGY_WARMUP_WINDOWS` | `'weekly'` | Target bucket windows for warmup (`weekly`, `5h`, `both`) |
 | `warmupDailyTime` | `DSH_AGY_WARMUP_DAILY_TIME` | `''` | Optional daily warmup time (`HH:MM`) |
 | `warmupTimezone` | `DSH_AGY_WARMUP_TIMEZONE` | `''` | IANA timezone for scheduled daily warmup |
@@ -114,7 +119,7 @@ When a chat step includes host tools and either `mcpBridge` or `forwardSystemPro
 | Key | Environment | Default | Description |
 | --- | --- | --- | --- |
 | `autoTranslate` | `DSH_AGY_AUTO_TRANSLATE` | `false` | Translate every completed turn |
-| `translateModel` | `DSH_AGY_TRANSLATE_MODEL` | `gemini-3.8-flash` | Translate model, with catalog fallback |
+| `translateModel` | `DSH_AGY_TRANSLATE_MODEL` | `gemini-4-hydrogen` | Translate model, with catalog fallback. A persisted `gemini-3.8-flash` is rewritten to `gemini-4-hydrogen` (retired 2026-11-30) |
 | `translateEffort` | `DSH_AGY_TRANSLATE_EFFORT` | `low` | Reasoning effort for the translate model (`low` faster, `medium` / `high` more rigorous) |
 | `translateTargetLanguage` | `DSH_AGY_TRANSLATE_LANG` | `中文（简体）` | Target language wording in the prompt |
 | `translateDisplay` | `DSH_AGY_TRANSLATE_DISPLAY` | `'card'` | Translation presentation mode (`card` below reply or `replace`) |
@@ -133,7 +138,7 @@ When a chat step includes host tools and either `mcpBridge` or `forwardSystemPro
 | Key | Environment | Default | Description |
 | --- | --- | --- | --- |
 | `imageTool` | `DSH_AGY_IMAGE_TOOL` | `true` | Register the `agy_image` DSH tool so any DSH model can generate or edit images via Antigravity |
-| `imageModel` | `DSH_AGY_IMAGE_MODEL` | (empty) | Chat model that drives the `generate_image` / `image-generator` call; empty → `defaultModel` → `gemini-4-hydrogen` (when discovered) → `gemini-3.8-flash` |
+| `imageModel` | `DSH_AGY_IMAGE_MODEL` | (empty) | Chat model that drives the `generate_image` / `image-generator` call; empty → `defaultModel` → `gemini-4-hydrogen` (`gemini-3.8-flash` only for a discovered catalog that predates the 2026-11-30 retirement) |
 | `imageEffort` | `DSH_AGY_IMAGE_EFFORT` | `medium` | Reasoning effort for prompt planning and visual self-review (balanced quality and latency) |
 | `imageTimeoutMs` | `DSH_AGY_IMAGE_TIMEOUT_MS` | `240000` | Wall-clock cap for one image generation |
 | `imageMaxBytes` | `DSH_AGY_IMAGE_MAX_BYTES` | `20971520` | Largest artifact the plugin accepts (20 MiB) |

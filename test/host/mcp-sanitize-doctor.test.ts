@@ -243,6 +243,8 @@ test('writeMcpConfig routes foreign servers through the shim and restores them o
       url: 'http://127.0.0.1:4301',
       port: 4301,
       close: async () => undefined,
+      noteToolsChanged: () => undefined,
+      toolsEpoch: () => 0,
     })
     const written = JSON.parse(readFileSync(cfgFile, 'utf8')) as { mcpServers: Record<string, Record<string, unknown>> }
     assert.ok(written.mcpServers['dsh-tools-4301'], 'bridge entry must still be published')
@@ -279,6 +281,8 @@ test('writeMcpConfig leaves foreign servers alone when the shim is not built', (
       url: 'http://127.0.0.1:4302',
       port: 4302,
       close: async () => undefined,
+      noteToolsChanged: () => undefined,
+      toolsEpoch: () => 0,
     }, (m) => logs.push(m))
     const written = JSON.parse(readFileSync(cfgFile, 'utf8')) as { mcpServers: Record<string, unknown> }
     assert.deepEqual(written.mcpServers.godot, spec, 'without the shim, wrapping would break the server')
@@ -295,4 +299,28 @@ test('the built shim ships next to the bridge script', () => {
   const tsdown = readFileSync(join(process.cwd(), 'tsdown.config.ts'), 'utf8')
   assert.ok(tsdown.includes('src/host/mcp-sanitize-shim.ts'), 'tsdown must build the shim')
   assert.ok(chmodSync !== undefined)
+})
+
+test('writeMcpConfig leaves foreign servers unwrapped when schemaDoctor is false', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-schema-doctor-off-'))
+  try {
+    const bridgeScript = join(dir, 'bridge.mjs')
+    writeFileSync(bridgeScript, '// bridge\n', 'utf8')
+    writeFileSync(join(dir, 'mcp-sanitize.mjs'), '// shim\n', 'utf8')
+    const cfgFile = join(dir, 'mcp_config.json')
+    const spec = { command: 'godot-mcp.cmd', args: [] }
+    writeFileSync(cfgFile, JSON.stringify({ mcpServers: { godot: spec } }, null, 2) + '\n', 'utf8')
+    const restore = writeMcpConfig(
+      cfgFile,
+      { bridgeScript, token: 'tk', url: 'http://127.0.0.1:4303', port: 4303, close: async () => undefined, noteToolsChanged: () => undefined, toolsEpoch: () => 0 },
+      undefined,
+      false,
+    )
+    const written = JSON.parse(readFileSync(cfgFile, 'utf8')) as { mcpServers: Record<string, unknown> }
+    assert.deepEqual(written.mcpServers.godot, spec, 'schemaDoctor: false must leave foreign servers untouched')
+    assert.ok(written.mcpServers['dsh-tools-4303'])
+    restore()
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 30 })
+  }
 })

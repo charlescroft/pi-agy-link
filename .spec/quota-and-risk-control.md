@@ -59,7 +59,7 @@ Google Cloud Code / Antigravity 风控网关会联合校验 TLS 指纹（Go `cry
    - **自动预热（`autoWarmup`，默认关闭）只在配额窗口「可激活」时触发**：调度器每 5 分钟 tick 一次，是否真探由按族判定决定（周窗口 6 天冷却 / 5h 窗口 4 小时冷却 / 失败 30 分钟退避 / 冷却中的族跳过），所以开启后每周每族最多 1 次，5h 模式约每 4 小时 1 次。
    - **调度与手动互斥**：`runScheduledWarmup()` 在 `isRunning()` 为真时直接返回（账号间隔 30–120s 意味着一次全池 run 会持续数分钟），否则一次手动预热会被下一个 tick 叠上第二轮全池扫描。
    - **日锚点带确定性抖动**：`warmupDailyTime` 采用分钟级锚点 + `dailyJitterMinutes(dayKey)`（0–20 分钟，同日稳定、跨日不可预测），避免每天同一分钟准点开跑；锚点钳到 23:59，深夜锚点不会跨日丢失。
-   - **上游下架立即停车**：CLI 报 `retired / no longer available / unknown model` 时写入 `${identity}:${family}:parked`，该族停车 24 小时再试，而不是按 30 分钟退避无限重试（否则一天 48 次无效探针）；手动 force 仍可越过停车。
+   - **上游下架立即停车**：CLI 报 `retired / no longer available / unknown model` 时同时写入 `${identity}:${family}:parked` 与按模型键 `${identity}:${family}:parked:${model}`，该模型在自动调度下停车 24 小时再试，而不是按 30 分钟退避无限重试（否则一天 48 次无效探针）；若配置或映射切换到其它模型则立即解停。手动 `force` 或按钮手动触发（`ignoreFailureBackoff`）可越过停车；探活一旦成功立即清除该族停车与失败退避记录。
    - **调度锚点必须持久化**：日锚点与间隔锚点写入 `warmup-history.json`（`schedule:daily:<dayKey>` / `schedule:interval`），不再只存在内存里。否则插件重载会让间隔模式立刻"到期"、日锚点当天再判一次——按族冷却只是把探针挡住，白跑一轮全池扫描。多宿主共享 state 目录时也靠它去重。
    - **间隔下限 3 小时**（`MIN_WARMUP_INTERVAL_HOURS`，`0` = 关闭）：一次全池 run 按 30–120s 账号间隔要跑几分钟，1–2 小时的间隔会在上一轮没跑完时重新武装。`common/config.ts` 的 `clampWarmupIntervalHours()` 与配置路由校验共用同一常量。
 
@@ -73,17 +73,20 @@ Google Cloud Code / Antigravity 风控网关会联合校验 TLS 指纹（Go `cry
 - **已落盘的错行必须能自愈**：`undoWeeklyInFiveHourSlot()` 把「5 小时行里装着周窗口、且周行缺失或与该窗口同一时刻」的行搬回周行。否则 `mergeFallbackFamilyQuota` 会用它当「last-known-good」把错误和旧时间戳一起永久冻住（面板上的「数据停留在 …」正是这么来的）。
 - **套餐徽章必须与卡片一致**：`isStalePlanTier('pro', ev, quotaUnavailable)` —— 账号处于 `no_summary_access` 且**没有任何 5h 证据**时，持久化的 `pro` 与证据矛盾，按 Free 呈现。有 5h 读数的付费账号不受瞬时拒绝影响（`has5h` 仍成立）。
 
-### Pro / Ultra 不能从配额数据推断（2026-11-24）
+### Pro / Ultra 判别：配额不区分支档，权威来源为 `agy acp` `_meta.antigravity.tier`（2026-11-24 / 2026-11-29）
 
-实测结论（agy 1.5.15，7 账号实测）：
+实测结论（agy 1.5.15–1.5.18）：
 
 - **所有付费账号的 Gemini 组 description 都枚举 `… Gemini 4 Argon …`**，且 `groups` 里没有独立的 Argon 组；所有账号的模型目录也都列出 argon 模型。于是「description 含 argon / 目录含 argon 模型 ⇒ Ultra（折叠共享池）」这条判据对 **Pro 与 Ultra 同样为真**，把 6 个 Pro 账号全部标成了 Ultra（用户报告：「我大多数都是 pro」）。
-- `/usage` 的 JSON 不含任何 tier 字段；本机也没有持久化的用户档位（`jetsy_state.pbtxt` 只有 onboarding 状态）。
-- `loadCodeAssist`（cloudcode-pa）返回的是 **Gemini Code Assist** 的档位，不是 Antigravity 订阅：实测所有账号都是 `currentTier.id = "free-tier"`、`allowedTiers = [free-tier*, standard-tier]`，与「能不能跑 Argon」无关。Antigravity 真实档位在 `google.gca.aicode.v1main.FetchLicensesResponse.userTier`（binary 内含 `G1_PRO_TIER` / `G1_ULTRA_TIER` / `G1_ULTRA_LITE_TIER` / `gcp-ge-ultra-tier` 等），但 `:fetchLicenses` 在 `cloudcode-pa` / `aicode.googleapis.com` 两个主机上都 404（需要 project/parent 上下文），**当前不探测**。
-- 结论：**没有可证的 Ultra 信号时不得声称 Ultra**。付费账号（有 5h 窗口或独立 Argon 桶）一律呈现 **Pro**——既是常见套餐，也是保守答案；`isStalePlanTier('ultra')` 恒为 `true`，持久化的 Ultra 会被重算掉。真要显示 Ultra，必须补一条许可证读取（`userTier`）或用户手动指定档位，而不是从配额数据猜。
-- **用户手动指定档位已落地**（`planTierOverride` + `/agy plan <id|alias> <pro|ultra|free|enterprise|auto>`，`src/host/commands/pool.ts`）：`resolveAccountPlanTier` 先看这个 pin，再用推断；pin 存在 `pool.json` 的账号上，**不受每小时配额刷新影响**（刷新只写 `planTier`，不碰 pin）。`auto` 清除 pin。这是目前唯一诚实的 Ultra 来源，UI 上不额外标注（命令会回报当前状态）。
-- 锚点：`test/domain/plan-tier-and-duplicates.test.ts`（description 枚举形态 → Pro；无证据时 stored Ultra 会被重算）。
-- 锚点：`test/features/quota/quota-weekly-window-filing.test.ts`。
+- `/usage` 的 JSON 与 REST 配额接口仍不含任何 tier 字段；本机也没有持久化的用户档位（`jetski_state.pbtxt` 只有 onboarding 状态）。
+- `loadCodeAssist`（cloudcode-pa）在外部直调或缺少 scope 时不能作为节点侧依据，且消费级凭据的 `:fetchLicenses` 在直连时返回 403/404，**绝不在 Node.js 侧直调 `loadCodeAssist` / `fetchLicenses`**。
+- **权威来源（2026-11-29 实测 agy 1.5.18）**：官方 `agy acp` 二进制在 `initialize` 声明 `agentCapabilities._meta.antigravity.tier: true`，并在 `session/new`、`session/resume`、`session/load` 响应中直接返回 `_meta.antigravity.tier`（含 Google Family Group 共享的 Ultra 账号 `q98` → `{"id":"g1-ultra-tier","name":"Google AI Ultra"}`；普通 Pro 账号 `god` → `{"id":"g1-pro-tier","name":"Google AI Pro"}`）。
+- **零风险采集与持久化规则**：
+  1. **被动零成本采集**：`AcpProcess.openSession()` 从每次 `session/new` / `session/resume` / `session/load` 响应中解析 `parseAcpPlanTier(r)`；在 `runAcpAttempt()` 通过 Gate 2 身份核验（`assertIdentity`）后，写入 `pool.setAccountPlanTier(account.id, tier, 'acp')`，记录 `planTierSource: 'acp'`。
+  2. **主动 ACP 探针（`src/host/agy-acp-tier.ts`）**：`readAgyAcpPlanTier()` 遵循与 `/usage` 相同的 SSH 隔离 / Windows 凭据槽锁门控（绝不调用 ACP `authenticate`，绝不弹浏览器），仅经 `initialize` → `session/list` → `session/resume`（无可用会话时回退 `session/new`）→ `session/close` 获取 `_meta.antigravity.tier`。在 `/usage` 之后**串行**触发，触发条件为：用户手动点击「同步」（`force = true`）**或**付费账号首次校验（`account.planTierSource !== 'acp' && cliTier === 'pro'`，且未设置 `planTierOverride`）。
+  3. **防误判与防覆盖不变量**：无 `planTierSource === 'acp'` 佐证的历史持久化 `planTier: 'ultra'` 仍由 `isStalePlanTier()` 判为过期并重算回 `'pro'`（保留原防伪规则）；一旦 `planTierSource === 'acp'` 落地，常规配额轮询的保守 `'pro'` 推断（`resolvePlanTierMutation(..., 'inferred')`）不得将其降级，多宿主并发写入时 `PoolStore.persist()` 三方合并同步采纳更新的 `'acp'` 档位；账号被外部换号重登（`resetAccountIdentity`）或明确降级为免费版（`no_summary_access` 且无 5h 证据）时清除 `planTierSource`。
+- **用户手动指定档位**（`planTierOverride` + `/agy plan <id|alias> <pro|ultra|free|enterprise|auto>`，`src/host/commands/pool.ts`）仍拥有最高优先级，不受自动推断与 ACP 探测覆盖。
+- 锚点：`test/domain/plan-tier-and-duplicates.test.ts`、`test/features/acp/acp-plan-tier.test.ts`、`test/features/quota/quota-weekly-window-filing.test.ts`。
 
 ## 3. Proto3 零值省略与耗尽态解析
 
@@ -102,10 +105,14 @@ Google Cloud Code PA 使用 Proto3 JSON 序列化：当配额耗尽（`remaining
    - 同时在 CLI 输出流（如 `[warning] This service has been disabled in this account for violation of Terms of Service`）与 HTTP 错误体中识别 `TOS_VIOLATION`（提取 `appeal_url`）和 `VALIDATION_REQUIRED`（提取 `validation_url`）。
    - 一旦某轮请求命中 `TOS_VIOLATION`，立即将该账号标记为终态隔离，且**本轮立即终止自动跨号重放（不消耗 failover 预算去连坐池内其余健康账号）**，向用户明确提示封禁原因与申诉链接。
 3. **同模型族严格单一活跃账号锁死（防同出口多号并发与乒乓切号）**：
-   - 同一个配额族（含 `argonSharesGoogleGroup(acc)` 共享组下的 `google` ↔ `argon`）在同一时刻全池严格只使用一个活跃账号（`activeAccountIds[family]`）；只有不可用或明确不支持当前请求模型时才按顺序轮换。
-   - 禁止 `stickyAccount()` 越过当前族活跃账号复活已轮换走的旧账号（旧账号 5h 配额恢复后必须留在待命池，直到新活跃号耗尽才轮换），禁止 `isInNarrowestTier` 在同族内按模型能力拆号；除跨模型族与生图单请求局部轮换（`quotaModel` + `findAccount`）外，严禁同代理出口下同族多号同时运行。
-4. **上游 Prompt WAF 瞬时裸 429 识别**：
-   - 当账号缓存额度健康（`> 50%`），而请求在极短时间内返回无 `resetTime` 的裸 429（常见于上游系统提示词/工具描述 WAF 拦截），不对其施加长冷却并避免无意义轮转污染全池账号。
+   - 账号池仅保留顺序耗尽模式（`mode: 'sequential'`），永久移除违反防封原则的 `round-robin` 调度模式；`PoolStore.load()` 与 `/pool/mode` 将历史残留值统一折叠为 `sequential`。
+   - 同一个配额族（含 `argonSharesGoogleGroup(acc)` 共享组下的 `google` ↔ `argon`）在同一时刻全池严格只使用一个活跃账号（`activeAccountIds[family]`）；只有不可用或明确不支持当前请求模型时才按顺序轮换；`effectiveFamilyQuota()` 为所有配额门控、排序与展示的唯一真相源，`orderByExpiry()` 使用离散 5 分钟桶键与 `authStrikes` 惩罚确保严格弱序（传递性）。
+   - 禁止 `stickyAccount()` 越过当前族活跃账号复活已轮换走的旧账号（旧账号 5h 配额恢复后必须留在待命池，直到新活跃号耗尽才轮换），禁止 `isInNarrowestTier` 在同族内按模型能力拆号；除跨模型族与生图单请求局部轮换（`quotaModel` + `findAccount`）外，严禁同代理出口下同族多号同时运行；单模型 429（`modelScoped`）仅写 `recordModelFailure`，不移动族粘性指针。
+4. **上游 Prompt WAF 瞬时裸 429 与 `VALIDATION_REQUIRED` 防护**：
+   - 当账号缓存额度健康（`> 50%`），而请求在极短时间内返回无 `resetTime` 的裸 429（或 ≤30s 瞬时突发限流），不对其施加长冷却并避免无意义轮转污染全池账号。
+   - `VALIDATION_REQUIRED` 与 `TOS_VIOLATION` 同属权威需人工介入态：`isAuthoritativeAuthError` 覆盖 `VALIDATION_REQUIRED`，`needsAuthReverify` 与 `AccountAuthFlags.clear(..., force=false)`、`recordSuccess` 均不自动解除，防止后台轮询与前端展示脑裂。
+5. **预热与同出口防并发加固**：
+   - `runStaggered()` 在 `await sleep` 前同步预占 TAT 启动时刻，确保同出口并发 worker 绝不突发撞车；`WarmupService` 锚定 `q.updatedAt` 观测滑动重置、仅在 `resetTime + 15s` 后触发、对 `isBusy()` 让路、按目标数执行 `warmupMaxProbesPerRun`、在 CLI 探针前预刷将过期 Token，且绝不把 exit 0 + 429 横幅判为成功。
 
 ## 5. 验证锚点
 
@@ -239,6 +246,18 @@ agy 1.5.12 起，普通 `Gemini Models` 组的 description 会**枚举成员**�
 4. **单模型粒度主动让路（`isQuotaBenched`）**：
    - 当某族缓存配额的 `models` 列表包含匹配请求模型（`modelMatches`）的条目且**所有匹配条目**的剩馀比例均 `<= LOW_QUOTA_WEEKLY`（0.05）且处于有效重置窗口内时，即使该族宏观均值仍高于 `0.10`，预选阶段也直接判定该账号对该模型进入配额让路（`quotaGateClearedAt` 覆盖规则不变）。
 - **验证锚点**：`test/features/quota/quota-failover-alignment.test.ts`。
+
+## 号池暂时耗尽时的有界等待（2026-11-28）
+
+修复前 `selectSessionAccount()` 只在 `getEarliestAvailableCountdown() <= 20s` 时才等待，超过就直接构造 `AGY_ERROR`。单账号池的 5h 窗口被打到 `remainingFraction=0.04` 时会被 `LOW_QUOTA_5H` 主动 bench（这是正确的安全边界），但从 bench 到真实 reset 往往还有几分钟——20s 上限让整轮在本可自动恢复的情况下直接以错误收尾（2026-11-27 session-4735db50 第 257 轮：reset 还有 665s，step 开始 63ms 后即失败，没有任何 assistant 输出）。
+
+- 规则：全池因**配额窗口或冷却**暂时耗尽、且 `getEarliestAvailableCountdown()` 给出**有限**倒计时时，`selectSessionAccount()` 在 `poolResetWaitMs`（默认 `900000` = 15 分钟，`0` 恢复旧的立即失败）内等到 reset 再重新选号；倒计时超过剩余预算则走原失败路径，并在错误尾部追加 `The reset is beyond the Ns wait cap (poolResetWaitMs); raise the cap to outlast it.`（既有的 `earliest reset in Ns` 与恢复提示保留）。
+- 等待的前提是「reset 真能解锁」：只要有一个启用账号因**reset 修不好的原因**被挡（缺该族 plan、请求模型不在目录、未登录/被禁用），立即失败——等 15 分钟也不会变好，只是把真实错误推迟（`resetCanUnblockPool()`）。
+- 只等非辅助调用：`isAux`（标题、压缩、翻译、审查）直接失败，不占这段等待预算。
+- 可中止：等待监听调用方的 `signal`（Stop），中止时抛 `ABORTED`，绝不 spawn。
+- 等待期必须对用户可见：`provider/session-selection.ts` 用 `awaitWithNotices()` 以 reasoning-delta（`STATUS_NOTICE_BLOCK_INDEX = -1`，与凭据槽等待同一机制）输出「号池暂时耗尽 / 剩余约 N 秒 / 上限 M 秒 / 已等 X 秒 / 按 Stop 可取消」，节奏 20s → 40s → 80s → 上限 120s；每个会话另记一条 WARN。快速选号不产生任何 chunk。
+- 边界：等待期间不刷新配额快照；reset 迟到时在同一 deadline 内再轮询，不会把 cap 再等一遍。快照不前进（倒计时跨过一轮等待后没有变小，说明 reset 早已落地却没刷新，或池里根本没有可用号）时一轮即失败，不把同一个倒计时重播到上限（`src/provider/account-selection.ts` 的 `waitForPoolReset()`）。等待结束后重新选号必须重走调用方的同一套门槛（`quotaModel` 的 `findAccount`、`avoidAccountIds`、模型配额门槛），不允许「用时间把不合格的账号洗白」。
+- 验证锚点：`test/provider/pool-reset-wait.test.ts`。
 
 ## CLI 配额轮询不得使用即将失效的 token（PR #160）
 

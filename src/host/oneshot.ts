@@ -1,7 +1,7 @@
 // One-shot text runner shared by the agy_ask tool: spawn agy, collect the
 // final response text (streamed text steps, else the result envelope), and
 // surface the conversation id so the caller can continue later.
-import type { PluginConfig } from '../common/types.ts'
+import { sleepWithAbort, transientRetryDelayMs, type PluginConfig } from '../common/types.ts'
 import { modelFamilyOf, type ManagedAccount, type ModelFamily } from '../common/pool-types.ts'
 import type { AccountPoolManager } from './pool.ts'
 import {
@@ -19,6 +19,7 @@ import {
   shouldUsePromptStdin,
   stripNulBytes,
 } from './runner.ts'
+import { supportsSshIsolation } from '../runtime/agy/env.ts'
 import { buildAgyEnv } from '../runtime/net/account-env.ts'
 import { parseEffortUnsupported, sameModelId } from '../provider/effort-policy.ts'
 import { settleRunFailure, settleSlotUnavailable } from './run-settlement.ts'
@@ -147,15 +148,33 @@ export interface OneShotDeps {
   cfg: () => PluginConfig
   bin: () => string | null
   pool?: () => AccountPoolManager | undefined
+  agyVersion?: () => string | null
+  resolveAgyVersion?: () => Promise<string | null>
   acquire?: (signal?: AbortSignal) => Promise<() => void>
+  /** Test seam; defaults to the real `acquireCredentialSlot` outside node:test. */
+  acquireSlot?: typeof acquireCredentialSlot
   log?: (msg: string) => void
   effortUnsupported?: () => readonly string[]
   onEffortUnsupported?: (model: string) => void
 }
 
+/** True when a one-shot invocation must acquire the shared Windows credential slot. */
+export function shouldAcquireOneShotSlot(opts: {
+  platform: NodeJS.Platform
+  account: ManagedAccount | undefined
+  agyVersion: string | null
+}): boolean {
+  if (opts.platform !== 'win32' || !opts.account) return false
+  if (opts.account.dir && !opts.account.systemHome && supportsSshIsolation(opts.agyVersion)) {
+    return false
+  }
+  return true
+}
+
 type SingleOneShotAttemptOutcome =
   | { kind: 'done'; result: OneShotResult }
   | { kind: 'retry'; error: string; durationMs: number }
+  | { kind: 'transient-retry'; error: string; durationMs: number }
   | { kind: 'effort-refused'; refusedModel: string; durationMs: number }
 
 async function runSingleOneShotAttempt(opts: {
@@ -195,14 +214,31 @@ async function runSingleOneShotAttempt(opts: {
   try {
     try {
       if (deps.acquire) releaseSem = await deps.acquire(signal)
-      if (process.platform === 'win32' && process.env.NODE_TEST_CONTEXT === undefined && pool && account) {
-        slotLease = await acquireCredentialSlot(account, pool, {
+      const slotAcquirer =
+        deps.acquireSlot
+        ?? (process.env.NODE_TEST_CONTEXT === undefined ? acquireCredentialSlot : undefined)
+      let agyVer = deps.agyVersion?.() ?? null
+      if (process.platform === 'win32' && account?.dir && !account.systemHome && agyVer === null && deps.resolveAgyVersion) {
+        agyVer = await deps.resolveAgyVersion().catch(() => null)
+      }
+      if (
+        slotAcquirer
+        && pool
+        && account
+        && shouldAcquireOneShotSlot({
+          platform: process.platform,
+          account,
+          agyVersion: agyVer,
+        })
+      ) {
+        slotLease = await slotAcquirer(account, pool, {
           baseDir: pool.dir,
           proxyUrl: account.proxyUrl || cfg.proxyUrl || detectSystemProxy() || undefined,
           log: deps.log,
           signal,
           dispatchTimeoutMs: cfg.dispatchTimeoutMinutes > 0 ? cfg.dispatchTimeoutMinutes * 60_000 : 60_000,
           parallel: cfg.parallelSameAccount,
+          respectExternalSignIn: cfg.respectExternalSignIn,
         })
       }
     } catch (e) {
@@ -323,6 +359,9 @@ async function runSingleOneShotAttempt(opts: {
       if (failure.kind === 'effort') {
         return { kind: 'effort-refused', refusedModel: failure.refusedModel, durationMs: outcome.durationMs }
       }
+      if (failure.kind === 'transient') {
+        return { kind: 'transient-retry', error: failure.error, durationMs: outcome.durationMs }
+      }
       // TOS is terminal and a non-consumable policy failure would fail on any account.
       const retryable = failure.kind !== 'tos' && failure.kind !== 'non_consumable'
       if (retryable && canRetry && pool && pool.selectAccount(family, model) !== null) {
@@ -421,6 +460,7 @@ export async function runAgyOnce(
   let totalDurationMs = 0
   let lastError = ''
   let effortRetried = false
+  let transientRetries = 0
   const hasSchema = req.schema !== undefined && req.schema !== null
 
   let cleanup: (() => Promise<void>) | null = null
@@ -490,6 +530,33 @@ export async function runAgyOnce(
           conversationId: null,
           ...(account ? { accountId: account.id } : {}),
           error: `effort "${activeEffort}" is not supported for model ${out.refusedModel}`,
+          durationMs: totalDurationMs,
+        }
+      }
+      if (out.kind === 'transient-retry') {
+        totalDurationMs += out.durationMs
+        lastError = out.error
+        if (transientRetries < 2) {
+          transientRetries += 1
+          await sleepWithAbort(transientRetryDelayMs(transientRetries), req.signal)
+          if (req.signal?.aborted) {
+            return { ok: false, text: '', conversationId: null, error: 'aborted', durationMs: totalDurationMs }
+          }
+          if (account) triedAccounts.delete(account.id)
+          attempt--
+          continue
+        }
+        if (pool && account && attempt + 1 < maxAttempts) {
+          pool.advanceAccount(account.id, family, effectiveModel || undefined)
+          const next = pool.selectAccount(family, effectiveModel || undefined)
+          if (next && !triedAccounts.has(next.id)) continue
+        }
+        return {
+          ok: false,
+          text: '',
+          conversationId: null,
+          ...(account ? { accountId: account.id } : {}),
+          error: out.error,
           durationMs: totalDurationMs,
         }
       }

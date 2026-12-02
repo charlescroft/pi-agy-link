@@ -4,6 +4,9 @@ import { sanitizeCatalogEntries } from '../../../host/models.ts'
 import { resolveEffectiveCompactLimit } from '../../../common/compact-threshold.ts'
 import { mergeCatalogWithQuotaModels, quotaCatalogForAccount } from '../../../domain/models/quota-catalog.ts'
 import type { ManagedAccount } from '../../../common/pool-types.ts'
+import { maskPoolProxyCredentials } from '../../../common/proxy-validate.ts'
+import { isOrchestratorModel } from '../../../common/orchestrator.ts'
+import { redactLine } from '../../../host/diagnostics.ts'
 import { cacheMetrics } from '../../../host/cache-metrics.ts'
 import { snapshotSubagents } from '../../../features/subagent/live.ts'
 
@@ -29,12 +32,29 @@ function uiAndCommandFlags(cfg: ReturnType<HostServices['getConfig']>) {
   return {
     showHeaderBadge: cfg.showHeaderBadge,
     showTranslateAction: cfg.showTranslateAction,
+    showOrchestration: cfg.showOrchestration,
+    nativeSubagents: cfg.nativeSubagents,
     builtInMediaPreviewOnly: cfg.builtInMediaPreviewOnly,
     poolWideCatalog: cfg.poolWideCatalog,
     btwEnabled: cfg.btwEnabled,
     slashCommandsEnabled: cfg.slashCommandsEnabled,
     tslEnabled: cfg.tslEnabled,
   }
+}
+
+function collectAccountModels(
+  catalog: HostServices['catalog'],
+  accounts: readonly { id: string }[],
+): Record<string, Array<{ id: string; name: string; efforts: string[] }>> {
+  const out: Record<string, Array<{ id: string; name: string; efforts: string[] }>> = {}
+  if (typeof catalog.getAccountCatalog !== 'function') return out
+  for (const acc of accounts) {
+    const accCat = catalog.getAccountCatalog(acc.id)
+    if (accCat && accCat.source === 'discovered' && accCat.models.length > 0) {
+      out[acc.id] = sanitizeCatalogEntries(accCat.models).entries
+    }
+  }
+  return out
 }
 
 function handleStatus(services: HostServices, req: unknown, res: unknown): void {
@@ -65,26 +85,23 @@ function handleStatus(services: HostServices, req: unknown, res: unknown): void 
         // the picker never disagree about which models exist.
         const allAccounts = typeof pool?.getAccounts === 'function' ? pool.getAccounts() : []
         const quotaScope = cfg.poolWideCatalog ? allAccounts : (activeAcc ? [activeAcc] : allAccounts.slice(0, 1))
-        const sanitizedCatalogModels = selectableModels(supportedModels, quotaScope)
+        const rawCatalogModels = selectableModels(supportedModels, quotaScope)
+        const sanitizedCatalogModels = cfg.showOrchestration
+          ? rawCatalogModels
+          : rawCatalogModels.filter((m) => !isOrchestratorModel(m.id))
         const activeCat = (!cfg.poolWideCatalog && activeAcc && typeof catalog.getAccountCatalog === 'function')
           ? (catalog.getAccountCatalog(activeAcc.id) ?? cat)
           : cat
         const catalogCount = typeof catalog.getModelsForAccount === 'function'
           ? sanitizedCatalogModels.length
           : activeCat.models.length
-        const accountModels: Record<string, Array<{ id: string; name: string; efforts: string[] }>> = {}
-        if (typeof catalog.getAccountCatalog === 'function') {
-          for (const acc of poolData?.accounts ?? []) {
-            const accCat = catalog.getAccountCatalog(acc.id)
-            if (accCat && accCat.source === 'discovered' && accCat.models.length > 0) {
-              accountModels[acc.id] = sanitizeCatalogEntries(accCat.models).entries
-            }
-          }
-        }
+        const accountModels = collectAccountModels(catalog, poolData?.accounts ?? [])
         const rawAcpStatus = typeof acpPool?.status === 'function' ? acpPool.status() : null
         const acpStatus = rawAcpStatus && typeof rawAcpStatus === 'object' && 'availableCommands' in rawAcpStatus
           ? (({ availableCommands: _omit, ...rest }) => rest)(rawAcpStatus as Record<string, unknown>)
           : rawAcpStatus
+        const safePoolData = poolData ? maskPoolProxyCredentials(poolData) : undefined
+        const safeAgySettings = cfg.agySettings ? redactLine(cfg.agySettings) : cfg.agySettings
         sendJsonWithEtag(req, res as RawRes, 200, {
           plugin: 'dsh-agy-link',
           bin: bin(),
@@ -94,12 +111,13 @@ function handleStatus(services: HostServices, req: unknown, res: unknown): void 
           permissionMode: cfg.permissionMode,
           sandbox: cfg.sandbox,
           agent: cfg.agent,
-          agySettings: cfg.agySettings,
+          agySettings: safeAgySettings,
           transport: cfg.transport,
           acpStatus,
           backgroundWakeup: cfg.backgroundWakeup,
           mcpBridge: cfg.mcpBridge,
           mcpBridgeScope: cfg.mcpBridgeScope,
+          mcpSchemaDoctor: cfg.mcpSchemaDoctor !== false,
           bridgeDiagnostic: adapter.bridgeDiagnostic ?? null,
           backgroundWakeupTtlMinutes: cfg.backgroundWakeupTtlMinutes,
           backgroundWakeupMaxPerSession: cfg.backgroundWakeupMaxPerSession,
@@ -107,6 +125,7 @@ function handleStatus(services: HostServices, req: unknown, res: unknown): void 
           imageTool: cfg.imageTool,
           syncAccountCustomizations: cfg.syncAccountCustomizations,
           workspaceRoot: cfg.workspaceRoot,
+          addDirs: Array.isArray(cfg.addDirs) ? cfg.addDirs : [],
           defaultModel: cfg.defaultModel,
           defaultEffort: cfg.defaultEffort,
           orchestratorPlannerModel: cfg.orchestratorPlannerModel,
@@ -121,11 +140,12 @@ function handleStatus(services: HostServices, req: unknown, res: unknown): void 
           hasProxy: Boolean(cfg.proxyUrl?.trim()),
           auth: auth.status(),
           poolAuth: poolAuth.status(),
-          pool: poolData,
+          pool: safePoolData,
           // Real in-flight refreshes. The client used to derive "syncing" from
           // its own click, which cleared the moment the route answered — so a
           // ~55s serial cascade showed no progress at all.
           quotaRefreshing: typeof quota?.refreshingAccounts === 'function' ? quota.refreshingAccounts() : [],
+          quotaRefreshAll: typeof quota?.isRefreshingAll === 'function' ? quota.isRefreshingAll() : false,
           warmupState: typeof warmup?.status === 'function' ? warmup.status() : null,
           // Live agy-internal subagents per session (header badge). Empty when idle.
           subagents: snapshotSubagents(),

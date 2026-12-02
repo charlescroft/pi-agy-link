@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.7.0 (2026-11-27)
+
+### English
+
+- **Sync upstream `dsh-agy-link` (`v0.6.105` → `v0.6.127`)**:
+  - **Authoritative ACP Plan Tier Detection (`v0.6.114`, `v0.6.122`)**: Read subscription tier directly from ACP `_meta.antigravity.tier` with daily re-check; discovered catalog now outranks stale quota snapshots for family access.
+  - **Transient Banner Interception & Mid-Turn Auto-Retry (`v0.6.112`, `v0.6.121`, `v0.6.123`, `v0.6.124`)**: Intercept streamed `401 / 404 / 503 / 504` transient error banners instead of settling them as green replies, with unified mid-turn same-session auto-retry; keep repeated model-scoped 429s isolated from family cooldowns.
+  - **Finite Pool Reset Wait (`v0.6.107`)**: Wait out finite pool resets (`poolResetWaitMs`, default 15 min) instead of prematurely aborting long turns.
+  - **ACP Lifecycle, Security & Performance (`v0.6.106`–`v0.6.127`)**: Non-blocking async stray scanning and 2s `resolveConfig` TTL cache (#229); protect active ACP sessions with background daemons/crons/subagents from idle eviction (#253); evict cached ACP processes on account deletion and heal `.bak` tokens; prevent result recovery from reading credential files; fix stderr Buffer OAuth URL extraction crash (#240), genuine sign-out classification, primary account re-seeding after deletion, and Gemini 3.8 Flash retirement / `agy 1.5.20` lineup.
+- **Expose All New Upstream APIs (`src/pi/index.ts`)**:
+  - `/agy native-subagents <on|off|status>` (`settings.nativeSubagents`)
+  - `/agy mac-file-auth <on|off|status>` (`settings.macFileAuthOnly`)
+  - `/agy pool-reset-wait <ms|30s|15m|1h|0|default|status>` (`settings.poolResetWaitMs`)
+  - `/agy add-dir <list|add <absPath>|remove <path>|clear>` (`settings.addDirs`)
+  - `/agy mcp-schema-doctor <on|off|status>` (`settings.mcpSchemaDoctor`)
+  - `/agy mcp-always-load-max-bytes <0..1000000|status>` (`settings.mcpAlwaysLoadMaxBytes`)
+  - `/agy respect-external-signin <on|off|status>` (`settings.respectExternalSignIn`)
+  - `/agy show-orchestration <on|off|status>` (`settings.showOrchestration`)
+  - `/agy schedule-release <0..600|default|status>` (`settings.scheduleReleaseSeconds`)
+- **Preserved Pi-Specific Fixes**:
+  - Integrated process-wide `AcpSessionPool` registry (`src/features/acp/pool.ts`) with upstream's async `StraySweeper` / `ActiveWorkGuard`, preserved GUI `node` PATH injection (`src/features/acp/spawn.ts`), and removed 155 legacy duplicate top-level tests moved into `test/<domain>/`.
+
+### 中文
+
+- **跟进上游 `dsh-agy-link`（`v0.6.105` → `v0.6.127`）**：
+  - **ACP 权威订阅等级识别（`v0.6.114`、`v0.6.122`）**：直接从 ACP `_meta.antigravity.tier` 读取官方订阅等级并每日复检；模型家族访问权限优先信任已发现的模型目录而非陈旧配额快照。
+  - **瞬态错误横幅拦截与回合内自动重试（`v0.6.112`、`v0.6.121`、`v0.6.123`、`v0.6.124`）**：统一拦截分片到达的 `401 / 404 / 503 / 504` 瞬态错误横幅，不再误判为正常绿色回复，并支持回合内同会话自动重试；模型级 429 不再污染家族冷却或中断会话。
+  - **有限配额重置等待（`v0.6.107`）**：全池冷却但重置时间在有限窗口内（`poolResetWaitMs`，默认 15 分钟）时自动等待重置而非直接报错结束。
+  - **ACP 生命周期、安全与性能加固（`v0.6.106`–`v0.6.127`）**：非阻塞异步 stray 扫描与 2s `resolveConfig` 缓存（#229）；空闲驱逐保护运行中的后台 daemon/cron/subagent（#253）；删除账号时驱逐缓存的 ACP 进程并修复 `.bak` token；result recovery 拒绝读取敏感凭证文件；修复 stderr Buffer 提取 OAuth URL 崩溃（#240）、真登出误分类、删除主账号重启后被重新 seed，以及 Gemini 3.8 Flash 退场与 `agy 1.5.20` 阵容更新。
+- **全面暴露新增上游接口（`src/pi/index.ts`）**：
+  - `/agy native-subagents <on|off|status>`（`settings.nativeSubagents`）
+  - `/agy mac-file-auth <on|off|status>`（`settings.macFileAuthOnly`）
+  - `/agy pool-reset-wait <ms|30s|15m|1h|0|default|status>`（`settings.poolResetWaitMs`）
+  - `/agy add-dir <list|add <absPath>|remove <path>|clear>`（`settings.addDirs`）
+  - `/agy mcp-schema-doctor <on|off|status>`（`settings.mcpSchemaDoctor`）
+  - `/agy mcp-always-load-max-bytes <0..1000000|status>`（`settings.mcpAlwaysLoadMaxBytes`）
+  - `/agy respect-external-signin <on|off|status>`（`settings.respectExternalSignIn`）
+  - `/agy show-orchestration <on|off|status>`（`settings.showOrchestration`）
+  - `/agy schedule-release <0..600|default|status>`（`settings.scheduleReleaseSeconds`）
+- **保留 Pi 端专项修复**：
+  - 将进程级 `AcpSessionPool` 注册表（`src/features/acp/pool.ts`）与上游新的异步 `StraySweeper` / `ActiveWorkGuard` 融合；保留 GUI `node` PATH 注入（`src/features/acp/spawn.ts`）；清理 155 个已迁移至 `test/<domain>/` 的旧顶层重复测试文件。
+
 ## 1.6.0 (2026-11-25)
 
 ### English

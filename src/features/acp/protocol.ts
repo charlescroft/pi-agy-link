@@ -77,6 +77,57 @@ export function isAcpTerminalStatus(rawStatus: string | undefined): boolean {
   return ACP_TERMINAL_STATUSES.has(rawStatus)
 }
 
+/** Character budget for one ACP tool-content block rendered into text. */
+const ACP_CONTENT_MAX_CHARS = 20_000
+
+function clipContent(text: string): string {
+  const trimmed = text.replace(/\s+$/, '')
+  return trimmed.length > ACP_CONTENT_MAX_CHARS ? trimmed.slice(0, ACP_CONTENT_MAX_CHARS) + '\n…' : trimmed
+}
+
+/** Render one ACP `tool_call.content` entry (text/diff/terminal/resource_link). */
+function renderAcpContentBlock(item: unknown): string {
+  const it = asObj(item)
+  if (!it) return typeof item === 'string' ? item : ''
+  const type = typeof it.type === 'string' ? it.type : ''
+  // `{type:'content', content:{type:'text', text}}` — the shape agy uses for
+  // tool output blocks. Unwrap before dispatching on the inner type.
+  if (type === 'content') {
+    const inner = asObj(it.content)
+    if (inner) return renderAcpContentBlock(inner)
+  }
+  if (type === 'text' && typeof it.text === 'string') return it.text
+  if (type === 'diff') {
+    // ACP diff blocks carry the whole edit. A unified-ish rendering keeps it
+    // readable for both the card and the model without inventing line numbers.
+    const path = typeof it.path === 'string' ? it.path : ''
+    const oldText = typeof it.oldText === 'string' ? it.oldText : ''
+    const newText = typeof it.newText === 'string' ? it.newText : ''
+    const lines: string[] = [path === '' ? '--- diff ---' : '--- ' + path + ' ---']
+    if (oldText !== '') lines.push(...oldText.split('\n').map((l) => '-' + l))
+    if (newText !== '') lines.push(...newText.split('\n').map((l) => '+' + l))
+    return lines.join('\n')
+  }
+  if (type === 'terminal') {
+    const output = typeof it.output === 'string' ? it.output : ''
+    const exit = num(it.exitCode)
+    const head = exit !== undefined && exit !== 0 ? `[exit code ${exit}]\n` : ''
+    return head + output
+  }
+  if (type === 'resource_link' || type === 'resource') {
+    const name = typeof it.name === 'string' ? it.name : (typeof it.title === 'string' ? it.title : '')
+    const uri = typeof it.uri === 'string' ? it.uri : ''
+    return '[' + (name === '' ? 'resource' : name) + ']' + (uri === '' ? '' : ' ' + uri)
+  }
+  if (type === 'image') return '[image]'
+  // Unknown (or untyped) block: keep any text it carries rather than dropping
+  // it. agy has shipped `{content:{text}}` without a `type` marker.
+  const nested = asObj(it.content)
+  if (nested !== null && typeof nested.text === 'string') return nested.text
+  if (typeof it.text === 'string') return it.text
+  return ''
+}
+
 export function extractAcpToolOutput(update: Record<string, unknown>): string | undefined {
   const rawOutput = update.rawOutput
   if (typeof rawOutput === 'string') return rawOutput
@@ -90,10 +141,8 @@ export function extractAcpToolOutput(update: Record<string, unknown>): string | 
   if (Array.isArray(content)) {
     const parts: string[] = []
     for (const item of content) {
-      const it = asObj(item)
-      const inner = asObj(it?.content)
-      if (typeof inner?.text === 'string') parts.push(inner.text)
-      else if (typeof it?.text === 'string') parts.push(it.text)
+      const rendered = renderAcpContentBlock(item)
+      if (rendered !== '') parts.push(clipContent(rendered))
     }
     if (parts.length > 0) return parts.join('\n')
   }
@@ -307,11 +356,36 @@ export function acpPromptResultToAgyEvent(
   }
 }
 
-/** Choose an optionId for ACP `session/request_permission` honoring `PermissionMode`. */
-export function pickPermissionOption(
+export type AcpPermissionOutcome = { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' }
+
+/** Extract tool name, optional callId, and human-readable reason from an ACP `session/request_permission` payload. */
+export function describePermissionRequest(params: Record<string, unknown>): { toolName: string; callId?: string; reason?: string } {
+  const tc = asObj(params.toolCall)
+  const rawTitle = typeof tc?.title === 'string' && tc.title.trim() !== '' ? tc.title.trim() : ''
+  const rawName = typeof tc?.name === 'string' && tc.name.trim() !== '' ? tc.name.trim() : ''
+  const rawKind = typeof tc?.kind === 'string' && tc.kind.trim() !== '' ? tc.kind.trim() : ''
+  const toolName = rawName || rawTitle || rawKind || 'agy_permission'
+  const callId = [tc?.toolCallId, tc?.callId, tc?.id]
+    .find((v): v is string => typeof v === 'string' && v.trim() !== '')
+    ?.trim()
+  const inputSummary = tc?.rawInput !== undefined ? JSON.stringify(tc.rawInput).slice(0, 320) : ''
+  const reasonParts = [
+    rawTitle && rawTitle !== toolName ? rawTitle : '',
+    inputSummary && inputSummary !== '{}' ? inputSummary : '',
+  ].filter(Boolean)
+  return {
+    toolName,
+    ...(callId ? { callId } : {}),
+    ...(reasonParts.length > 0 ? { reason: reasonParts.join(' — ') } : {}),
+  }
+}
+
+/** Map a host/user approval decision onto an ACP permission optionId. */
+export function resolvePermissionOutcome(
   params: Record<string, unknown>,
-  mode: PermissionMode,
-): { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } {
+  decision: 'allow' | 'allow-always' | 'deny' | 'cancel',
+): AcpPermissionOutcome {
+  if (decision === 'cancel') return { outcome: 'cancelled' }
   const options = Array.isArray(params.options) ? params.options : []
   const parsed = options
     .map((x) => asObj(x))
@@ -324,17 +398,22 @@ export function pickPermissionOption(
     }
     return undefined
   }
-  if (mode === 'plan') {
+  if (decision === 'deny') {
     const deny = findKind('reject_once', 'reject_always', 'deny')
     return deny ? { outcome: 'selected', optionId: String(deny.optionId) } : { outcome: 'cancelled' }
   }
-  if (mode === 'skip' || mode === 'auto') {
-    const allow = findKind('allow_always', 'allow_once', 'allow')
-    if (allow) return { outcome: 'selected', optionId: String(allow.optionId) }
-  }
-  const allowOnce = findKind('allow_once', 'allow_always', 'allow')
-  if (mode === 'accept-edits' && allowOnce) {
-    return { outcome: 'selected', optionId: String(allowOnce.optionId) }
-  }
-  return allowOnce ? { outcome: 'selected', optionId: String(allowOnce.optionId) } : { outcome: 'cancelled' }
+  const allow = decision === 'allow-always'
+    ? findKind('allow_always', 'allow_once', 'allow')
+    : findKind('allow_once', 'allow_always', 'allow')
+  return allow ? { outcome: 'selected', optionId: String(allow.optionId) } : { outcome: 'cancelled' }
+}
+
+/** Choose an optionId for ACP `session/request_permission` honoring `PermissionMode`. */
+export function pickPermissionOption(
+  params: Record<string, unknown>,
+  mode: PermissionMode,
+): AcpPermissionOutcome {
+  if (mode === 'plan') return resolvePermissionOutcome(params, 'deny')
+  if (mode === 'skip' || mode === 'auto') return resolvePermissionOutcome(params, 'allow-always')
+  return resolvePermissionOutcome(params, 'allow')
 }

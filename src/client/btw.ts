@@ -14,8 +14,12 @@ const PLUGIN_BTW = '/plugins/agy-link/btw'
 interface SessionBtwRecord {
   view: BtwSessionView
   listeners: Set<(view: BtwSessionView) => void>
-  es: { close(): void } | null
+  es: { close(): void; readyState?: number } | null
   pollTimer: ReturnType<typeof setInterval> | null
+  reconnectTimer: ReturnType<typeof setTimeout> | null
+  sseFailures: number
+  retiredEpochs: Set<string>
+  dismissedAt: { epoch: string | undefined; revision: number } | null
 }
 
 const sessionStore = new Map<string, SessionBtwRecord>()
@@ -27,7 +31,16 @@ function emptyView(sessionId: string): BtwSessionView {
 function getRecord(sessionId: string): SessionBtwRecord {
   let rec = sessionStore.get(sessionId)
   if (!rec) {
-    rec = { view: emptyView(sessionId), listeners: new Set(), es: null, pollTimer: null }
+    rec = {
+      view: emptyView(sessionId),
+      listeners: new Set(),
+      es: null,
+      pollTimer: null,
+      reconnectTimer: null,
+      sseFailures: 0,
+      retiredEpochs: new Set(),
+      dismissedAt: null,
+    }
     sessionStore.set(sessionId, rec)
   }
   return rec
@@ -37,17 +50,37 @@ export function btwStateOf(sessionId: string): BtwSessionView {
   return sessionStore.get(sessionId)?.view ?? emptyView(sessionId)
 }
 
-export function publishBtwView(view: BtwSessionView): void {
-  const rec = getRecord(view.sessionId)
-  if (view.revision < rec.view.revision) return
-  rec.view = view
+function emitRecord(rec: SessionBtwRecord): void {
   for (const fn of [...rec.listeners]) {
     try {
-      fn(view)
+      fn(rec.view)
     } catch {
       // contained
     }
   }
+}
+
+export function publishBtwView(view: BtwSessionView): void {
+  const rec = getRecord(view.sessionId)
+  if (view.epoch !== undefined && rec.retiredEpochs.has(view.epoch)) return
+
+  const epochChanged =
+    rec.view.epoch !== undefined && view.epoch !== undefined && view.epoch !== rec.view.epoch
+  if (epochChanged) {
+    rec.retiredEpochs.add(rec.view.epoch!)
+    rec.dismissedAt = null
+    rec.sseFailures = 0
+    closeTransport(rec)
+  } else {
+    if (rec.view.epoch === view.epoch && view.revision < rec.view.revision) return
+    if (rec.dismissedAt !== null && rec.dismissedAt.epoch === view.epoch) {
+      if (view.revision <= rec.dismissedAt.revision && view.open) return
+      if (view.revision > rec.dismissedAt.revision || !view.open) rec.dismissedAt = null
+    }
+  }
+
+  rec.view = view
+  emitRecord(rec)
   syncConnection(view.sessionId, rec)
 }
 
@@ -60,7 +93,14 @@ function closeTransport(rec: SessionBtwRecord): void {
     clearInterval(rec.pollTimer)
     rec.pollTimer = null
   }
+  if (rec.reconnectTimer !== null) {
+    clearTimeout(rec.reconnectTimer)
+    rec.reconnectTimer = null
+  }
 }
+
+const MAX_SSE_RECONNECTS = 3
+const SSE_RECONNECT_MS = 15_000
 
 function syncConnection(sessionId: string, rec: SessionBtwRecord): void {
   const active = rec.listeners.size > 0 && (rec.view.open || rec.view.entries.some((e) => e.status === 'running'))
@@ -68,10 +108,14 @@ function syncConnection(sessionId: string, rec: SessionBtwRecord): void {
     closeTransport(rec)
     return
   }
+  if (rec.es !== null && rec.es.readyState === 2) {
+    closeTransport(rec)
+  }
   if (rec.es !== null || rec.pollTimer !== null) return
 
   const EventSourceCtor = (globalThis as unknown as {
     EventSource?: new (url: string) => {
+      readyState?: number
       addEventListener(type: string, cb: (ev: { data?: string }) => void): void
       onerror: (() => void) | null
       close(): void
@@ -82,6 +126,7 @@ function syncConnection(sessionId: string, rec: SessionBtwRecord): void {
     try {
       const es = new EventSourceCtor(`${base}${PLUGIN_BTW}/stream?session=${encodeURIComponent(sessionId)}`)
       es.addEventListener('state', (ev) => {
+        rec.sseFailures = 0
         if (typeof ev.data !== 'string') return
         try {
           const next = JSON.parse(ev.data) as BtwSessionView
@@ -91,9 +136,19 @@ function syncConnection(sessionId: string, rec: SessionBtwRecord): void {
         }
       })
       es.onerror = () => {
-        // Fall back to short polling while open/running if SSE fails
+        // Fall back to short polling while open/running if SSE fails, with bounded SSE recovery.
         closeTransport(rec)
         startPollFallback(sessionId, rec)
+        if (rec.sseFailures < MAX_SSE_RECONNECTS && rec.listeners.size > 0) {
+          rec.sseFailures += 1
+          rec.reconnectTimer = setTimeout(() => {
+            rec.reconnectTimer = null
+            if (rec.listeners.size === 0) return
+            closeTransport(rec)
+            syncConnection(sessionId, rec)
+          }, SSE_RECONNECT_MS)
+          ;(rec.reconnectTimer as unknown as { unref?: () => void }).unref?.()
+        }
       }
       rec.es = es
       return
@@ -125,15 +180,39 @@ export async function refreshBtwState(sessionId: string): Promise<BtwSessionView
 export async function wakeBtwSession(sessionId: string): Promise<void> {
   if (sessionId === '') return
   const rec = getRecord(sessionId)
-  // Optimistically mark open when /btw command just executed so SSE attaches immediately.
-  if (!rec.view.open) {
-    rec.view = { ...rec.view, open: true }
-    for (const fn of [...rec.listeners]) {
-      try { fn(rec.view) } catch { /* ignore */ }
-    }
-  }
-  syncConnection(sessionId, rec)
+  rec.dismissedAt = null
   await refreshBtwState(sessionId)
+}
+
+export async function dismissBtw(sessionId: string): Promise<void> {
+  if (sessionId === '') return
+  const rec = getRecord(sessionId)
+  rec.dismissedAt = { epoch: rec.view.epoch, revision: rec.view.revision }
+  rec.view = { ...rec.view, open: false }
+  emitRecord(rec)
+  closeTransport(rec)
+  await postBtw('dismiss', { sessionId, open: false })
+}
+
+export async function cancelBtw(sessionId: string): Promise<void> {
+  if (sessionId === '') return
+  const rec = getRecord(sessionId)
+  const res = await postJson(`${PLUGIN_BTW}/cancel`, { sessionId })
+  if (res?.ok && res.state) {
+    publishBtwView(res.state as BtwSessionView)
+    return
+  }
+  let changed = false
+  const entries = rec.view.entries.map((entry) => {
+    if (entry.status !== 'running') return entry
+    changed = true
+    return { ...entry, status: 'aborted' as const }
+  })
+  if (changed) {
+    rec.view = { ...rec.view, entries }
+    emitRecord(rec)
+    syncConnection(sessionId, rec)
+  }
 }
 
 export function subscribeBtwState(sessionId: string, listener: (view: BtwSessionView) => void): () => void {
@@ -194,8 +273,8 @@ export function BtwDock(props?: Record<string, unknown>): unknown {
       if (!cur.open) return
       const active = cur.entries[cur.activeIndex]
       ev.preventDefault?.()
-      if (active?.status === 'running') void postBtw('cancel', { sessionId })
-      else void postBtw('dismiss', { sessionId, open: false })
+      if (active?.status === 'running') void cancelBtw(sessionId)
+      else void dismissBtw(sessionId)
     }
     doc.addEventListener('keydown', onKeyDown)
     return () => { doc.removeEventListener?.('keydown', onKeyDown) }
@@ -206,11 +285,15 @@ export function BtwDock(props?: Record<string, unknown>): unknown {
     view,
     ...(t !== undefined ? { t } : {}),
     onAsk: (question: string, opts: { followUp: boolean; newThread: boolean }) => {
+      getRecord(sessionId).dismissedAt = null
       void postBtw('ask', { sessionId, question, followUp: opts.followUp, newThread: opts.newThread })
     },
-    onCancel: () => { void postBtw('cancel', { sessionId }) },
-    onDismiss: () => { void postBtw('dismiss', { sessionId, open: false }) },
-    onNavigate: (index: number) => { void postBtw('dismiss', { sessionId, open: true, activeIndex: index }) },
+    onCancel: () => { void cancelBtw(sessionId) },
+    onDismiss: () => { void dismissBtw(sessionId) },
+    onNavigate: (index: number) => {
+      getRecord(sessionId).dismissedAt = null
+      void postBtw('dismiss', { sessionId, open: true, activeIndex: index })
+    },
   })
 }
 

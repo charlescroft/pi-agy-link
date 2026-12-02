@@ -23,7 +23,8 @@ import { AgyAdapter, type AgyAdapterDeps } from '../../../src/host/adapter.ts'
 import { ModelCatalog } from '../../../src/host/models.ts'
 import { AccountPoolManager } from '../../../src/host/pool.ts'
 import { defineAgyMirrorTool, parseMirrorInvocation } from '../../../src/host/mirror-tool.ts'
-import { RunRecording, RunRegistry } from '../../../src/host/recording.ts'
+import { RunRecording } from '../../../src/host/recording.ts'
+import { RunRegistry } from '../../../src/host/run-registry.ts'
 import { SessionStore } from '../../../src/host/sessions.ts'
 import { runAgyOnce } from '../../../src/host/oneshot.ts'
 import { EventMapper } from '../../../src/provider/mapper/event-mapper.ts'
@@ -783,12 +784,12 @@ rl.on('close', () => process.exit(0));
       const rec1 = await runAcpAttempt(acpPool, deps, baseInput('sess-b-1'), slot)
       assert.ok(rec1)
       const span0: StreamChunk[] = []
-      for await (const ch of driveSpan({ runs }, rec1, 0, true, false, undefined, undefined, undefined, undefined, undefined, true, 'sess-b-1')) span0.push(ch)
+      for await (const ch of driveSpan({ runs }, rec1, 0, true, false, undefined, undefined, undefined, undefined, true, 'sess-b-1')) span0.push(ch)
       const finish0 = span0[span0.length - 1] as { type: string; reason: { kind: string } }
       assert.equal(finish0.reason.kind, 'tool-calls')
 
       const span1: StreamChunk[] = []
-      for await (const ch of driveSpan({ runs }, rec1, 3, true, false, undefined, undefined, undefined, undefined, undefined, true, 'sess-b-1')) span1.push(ch)
+      for await (const ch of driveSpan({ runs }, rec1, 3, true, false, undefined, undefined, undefined, undefined, true, 'sess-b-1')) span1.push(ch)
       const finish1 = span1[span1.length - 1] as { type: string; reason: { kind: string; failure?: { code: string } } }
       assert.equal(finish1.reason.kind, 'error')
       assert.equal(finish1.reason.failure?.code, Err.RATE_LIMIT)

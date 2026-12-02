@@ -14,7 +14,16 @@ import {
 import { findBrainDir } from '../../runtime/agy/db/paths.ts'
 import { TaskActivityTracker } from './task-activity.ts'
 import { ParentQuotaMonitor, type SubagentQuotaExhaustedInfo } from './parent-quota.ts'
-import { attachSubagentTracker, detachSubagentTracker, SUBAGENT_LIVE_WINDOW_MS, type SubagentSnapshot, type SubagentSnapshotItem } from './live.ts'
+import {
+  attachSubagentTracker,
+  detachSubagentTracker,
+  hasBackgroundTaskWidgetSink,
+  notifyBackgroundTasksChanged,
+  SUBAGENT_LIVE_WINDOW_MS,
+  type BackgroundTaskSnapshot,
+  type SubagentSnapshot,
+  type SubagentSnapshotItem,
+} from './live.ts'
 import { createTranscriptCursor, fileSizeOrZero, readTranscriptDelta, type TranscriptCursor } from './transcript-cursor.ts'
 
 export type { SubagentQuotaExhaustedInfo }
@@ -296,9 +305,16 @@ export class SubagentTracker {
         this.emitSubagentEvent(key, '[主对话] 连续触发配额限流，正在中断重试...\n', hit)
         this.opts.onQuotaExhausted?.(hit)
       })
+      let sawBgActivity = false
       this.taskActivity.poll(this.brainDir, (ev) => {
+        sawBgActivity = true
+        if (hasBackgroundTaskWidgetSink()) {
+          this.opts.noteActivity?.()
+          return
+        }
         this.emitSubagentEvent(ev.stepKey, ev.text, ev.raw)
       })
+      if (sawBgActivity) notifyBackgroundTasksChanged()
 
       // Collect directories to inspect for subagents
       const convsToScan = [this.conversationId, ...Array.from(this.trackedSubagents.keys())]
@@ -529,6 +545,28 @@ export class SubagentTracker {
 
   activeBackgroundTasks(now = Date.now()) {
     return this.taskActivity.activeTasks(now, SUBAGENT_LIVE_WINDOW_MS)
+  }
+
+  backgroundTasks(): BackgroundTaskSnapshot[] {
+    const now = Date.now()
+    const items = this.taskActivity.snapshotItems(now, SUBAGENT_LIVE_WINDOW_MS)
+    return items.map((item) => {
+      const logPath = this.brainDir
+        ? join(this.brainDir, '.system_generated', 'tasks', `${item.conversationId}.log`)
+        : undefined
+      return {
+        id: item.conversationId,
+        kind: 'background_task',
+        label: item.role || item.conversationId,
+        state: item.running ? 'running' : 'complete',
+        source: 'agy',
+        ...(item.lastAction ? { progressText: item.lastAction } : {}),
+        outputTail: item.lastAction ?? '',
+        ...(logPath && existsSync(logPath) ? { logPath } : {}),
+        startedAt: item.startedAt,
+        ...(!item.running ? { endedAt: item.lastAt } : {}),
+      }
+    })
   }
 
   snapshot(): SubagentSnapshot {

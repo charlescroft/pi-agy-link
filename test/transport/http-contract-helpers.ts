@@ -62,11 +62,16 @@ export const EXPECTED_ROUTES: ReadonlyArray<readonly [kind: string, path: string
   ['exact', '/plugins/agy-link/btw/ask'],
   ['exact', '/plugins/agy-link/btw/cancel'],
   ['exact', '/plugins/agy-link/btw/dismiss'],
+  ['exact', '/plugins/agy-link/orchestration'],
+  ['exact', '/plugins/agy-link/tool-seats'],
   ['exact', '/plugins/agy-link/btw/clear'],
   ['exact', '/plugins/agy-link/lease'],
   ['exact', '/plugins/agy-link/lease/acquire'],
   ['exact', '/plugins/agy-link/lease/renew'],
   ['exact', '/plugins/agy-link/lease/release'],
+  ['exact', '/plugins/agy-link/conversations/list'],
+  ['exact', '/plugins/agy-link/conversations/clean'],
+  ['exact', '/plugins/agy-link/conversations/compact'],
   ['prefix', '/plugins/agy-link/assets'],
 ]
 
@@ -101,6 +106,8 @@ export const POST_ONLY_ROUTES = [
   '/plugins/agy-link/btw/cancel',
   '/plugins/agy-link/btw/dismiss',
   '/plugins/agy-link/btw/clear',
+  '/plugins/agy-link/conversations/clean',
+  '/plugins/agy-link/conversations/compact',
 ] as const
 
 export type FakeWebServer = {
@@ -156,6 +163,8 @@ export const BASE_CONFIG: Record<string, unknown> = {
   translateTargetLanguage: 'zh',
   showHeaderBadge: true,
   showTranslateAction: true,
+  showOrchestration: true,
+  nativeSubagents: true,
   poolWideCatalog: false,
   imageModel: '',
   imageEffort: '',

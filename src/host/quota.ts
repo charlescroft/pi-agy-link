@@ -10,17 +10,20 @@
 //
 // I/O bodies live in features/quota/http.ts + features/quota/token.ts; this
 // class keeps the public methods and the overridable seams as thin delegates.
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
-import {
-  type FamilyQuotaInfo,
-  type ManagedAccount,
-  type ModelFamily,
-} from '../common/pool-types.ts'
+import { type AccountPlanTier, type FamilyQuotaInfo, type ManagedAccount, type ModelFamily } from '../common/pool-types.ts'
 import type { AccountPoolManager } from './pool.ts'
-import { readPrimaryCredential, parseCredentialDoc, credentialFingerprint, writePrimaryCredential, credentialSlotMutex } from './credential-slot.ts'
+import {
+  acquireCrossProcessSlotLock,
+  credentialFingerprint,
+  credentialSlotMutex,
+  parseCredentialDoc,
+  readPrimaryCredential,
+  writePrimaryCredential,
+} from './credential-slot.ts'
 import { readAgyUsage, usageGroupsToFamilies, type AgyUsageGroup } from './agy-usage.ts'
+import { probeCliPlanTierWithGate } from './agy-acp-tier.ts'
+import { createPlanTierReverify, type PlanTierReverify } from './plan-tier-reverify.ts'
 import { supportsSshIsolation } from '../runtime/agy/env.ts'
 import { buildAgyEnvWithProxy, pickProxy } from '../runtime/net/account-env.ts'
 import { CLI_USAGE_TIMEOUT_RETRY_MS } from '../common/timeouts.ts'
@@ -38,6 +41,7 @@ import {
 } from '../domain/quota/parse.ts'
 import { refreshAccountQuotaPipeline, type QuotaRefreshDeps } from '../features/quota/refresh.ts'
 import {
+  detectEmailFromAgyLogs,
   reverifyFlaggedAccounts,
   sweepPoolQuotas,
   type PoolSweepDeps,
@@ -93,38 +97,7 @@ export {
 // Quota backend response shapes live in the pure parse module; keep the two
 // historically public types re-exported from here.
 export type { UserQuotaBucket, UserQuotaResponse } from '../domain/quota/parse.ts'
-
-export function detectEmailFromAgyLogs(homeDir: string): string | undefined {
-  const logDir = join(homeDir, '.gemini', 'antigravity-cli', 'log')
-  if (!existsSync(logDir)) return undefined
-  try {
-    const files = readdirSync(logDir)
-      .filter((f) => f.startsWith('cli-') && f.endsWith('.log'))
-      .map((f) => ({ name: f, time: statSync(join(logDir, f)).mtimeMs }))
-      .sort((a, b) => b.time - a.time)
-      .slice(0, 5)
-
-    for (const file of files) {
-      try {
-        const content = readFileSync(join(logDir, file.name), 'utf8')
-        // Logs are append-ordered: the LAST email match is the most recent
-        // login. Taking the first match returned a superseded account after
-        // an external re-login (observed in the wild), mislabeling the slot.
-        const re = /(?:authenticated successfully as|applyAuthResult:\s*email=|"email"\s*:\s*"|User:\s*)\s*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi
-        let last: string | undefined
-        for (let m = re.exec(content); m !== null; m = re.exec(content)) {
-          if (m[1]) last = m[1]
-        }
-        if (last) return last
-      } catch {
-        // ignore unreadable log
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return undefined
-}
+export { detectEmailFromAgyLogs } from '../features/quota/pool-sweep.ts'
 
 export class QuotaService {
   private preferredEndpointIndex = 0
@@ -137,12 +110,17 @@ export class QuotaService {
   private readonly endpointHealth = new EndpointHealth()
   /** accountId -> refusal behind the last empty summary (drives quotaUnavailable). */
   private readonly summaryFailures = new Map<string, QuotaSummaryFailure | null>()
-  /** accountIds with a refresh in flight, so the console can show real progress. */
-  private readonly refreshingIds = new Set<string>()
+  /** accountIds with a refresh in flight (refcounted across single & queued pool sweeps). */
+  private readonly refreshingCounts = new Map<string, number>()
+  /** Active full-pool manual refresh depth so single-card sync never toggles header "Refreshing...". */
+  private refreshAllDepth = 0
   /** Last raw CLI `/usage` groups per accountId (used for planTier inference). */
   private readonly lastCliUsageGroups = new Map<string, readonly AgyUsageGroup[]>()
   /** accountId -> don't spawn `agy /usage` again before this time (it timed out). */
   private readonly cliUsageSkipUntil = new Map<string, number>()
+  /** accountId -> don't spawn `agy acp` tier probe again before this time. */
+  private readonly acpTierSkipUntil = new Map<string, number>()
+  private readonly planTierReverify: PlanTierReverify = createPlanTierReverify() // ACP-verified tiers: when last verified (issue #250)
 
   /**
    * @param globalProxy resolves the plugin-wide proxy URL; used when the
@@ -175,6 +153,8 @@ export class QuotaService {
        * write the real machine slot.
        */
       syncSlot?: (account: ManagedAccount) => boolean
+      /** Preserve external standalone sign-ins when the host enables `respectExternalSignIn` (issue #232). */
+      respectExternalSignIn?: () => boolean
       /** Diagnostic sink for the decisions below (the class is otherwise silent). */
       log?: (msg: string) => void
     } = {},
@@ -211,6 +191,9 @@ export class QuotaService {
       readPrimaryCredential: (baseDir) => readPrimaryCredential(baseDir),
       writePrimaryCredential: (cred, baseDir) => writePrimaryCredential(cred, baseDir),
       parseCredentialDoc: (raw) => parseCredentialDoc(raw),
+      ...(this.cliDeps.respectExternalSignIn === undefined
+        ? {}
+        : { respectExternalSignIn: this.cliDeps.respectExternalSignIn() }),
     }
   }
 
@@ -272,35 +255,22 @@ export class QuotaService {
     }
 
     let releaseMutex: (() => void) | null = null
+    let releaseFileLock: (() => void) | null = null
     if (process.platform === 'win32') {
       try {
-        releaseMutex = await credentialSlotMutex.acquire({
-          timeoutMs: 4_000,
-          pollMs: 500,
-          shouldProceed: () => true,
-        })
+        releaseMutex = await credentialSlotMutex.acquire({ timeoutMs: 4_000, pollMs: 500, shouldProceed: () => true })
+        releaseFileLock = await acquireCrossProcessSlotLock(this.pool.dir, { timeoutMs: 4_000, holder: 'quota-cli' })
       } catch {
+        releaseMutex?.()
         return null
       }
     }
 
     try {
-      if (!(await this.cliSlotHoldsAccount(account))) {
-        return null
-      }
-      if (!(await this.prepareCliToken(account))) {
-        return null
-      }
-      const env = buildAgyEnvWithProxy({
-        account,
-        proxy: pickProxy(account.proxyUrl, this.globalProxy()),
-      })
-      const groups = await readAgyUsage({
-        bin,
-        env,
-        timeoutMs: 20_000,
-        preemptAutoUpdate: this.cliDeps.preemptAutoUpdate?.(),
-      })
+      if (!(await this.cliSlotHoldsAccount(account))) return null
+      if (!(await this.prepareCliToken(account))) return null
+      const env = buildAgyEnvWithProxy({ account, proxy: pickProxy(account.proxyUrl, this.globalProxy()) })
+      const groups = await readAgyUsage({ bin, env, timeoutMs: 20_000, preemptAutoUpdate: this.cliDeps.preemptAutoUpdate?.() })
       if (groups === null) {
         this.cliUsageSkipUntil.set(account.id, Date.now() + CLI_USAGE_TIMEOUT_RETRY_MS)
         return null
@@ -309,8 +279,29 @@ export class QuotaService {
       this.lastCliUsageGroups.set(account.id, groups)
       return usageGroupsToFamilies(groups)
     } finally {
+      try { releaseFileLock?.() } catch { /* ignore */ }
       releaseMutex?.()
     }
+  }
+
+  /** Probe authoritative plan tier via `agy acp` under the same slot/SSH gates. */
+  private readCliPlanTier(account: ManagedAccount): Promise<AccountPlanTier | null> {
+    // Only a real answer restarts the re-verify window: a failed probe is
+    // retried by the gate's own back-off, never counted as a fresh verification.
+    return probeCliPlanTierWithGate({
+      account,
+      bin: this.cliDeps.bin?.(),
+      agyVersion: this.agyVersion(),
+      env: buildAgyEnvWithProxy({ account, proxy: pickProxy(account.proxyUrl, this.globalProxy()) }),
+      preemptAutoUpdate: this.cliDeps.preemptAutoUpdate?.() !== false,
+      skipUntil: this.acpTierSkipUntil,
+      poolDir: this.pool.dir,
+      cliSlotHoldsAccount: (a) => this.cliSlotHoldsAccount(a),
+      prepareCliToken: (a, sync) => this.prepareCliToken(a, sync),
+    }).then((tier) => {
+      if (tier !== null) this.planTierReverify.markVerified(account.id)
+      return tier
+    })
   }
 
   /** Same safety-window prep for an SSH-isolated account run elsewhere (external lease): it reads only its own token file, so the slot is never written. */
@@ -498,19 +489,34 @@ export class QuotaService {
    * wires QuotaService's I/O seams (which tests may override) into it, so the
    * public signature and every override point stay unchanged.
    */
+  private addRefreshing(accountId: string): void {
+    this.refreshingCounts.set(accountId, (this.refreshingCounts.get(accountId) ?? 0) + 1)
+  }
+
+  private removeRefreshing(accountId: string): void {
+    const prev = this.refreshingCounts.get(accountId) ?? 0
+    if (prev <= 1) this.refreshingCounts.delete(accountId)
+    else this.refreshingCounts.set(accountId, prev - 1)
+  }
+
   async refreshAccountQuota(account: ManagedAccount, force = false): Promise<Partial<Record<ModelFamily, FamilyQuotaInfo>> | null> {
-    if (force) this.refreshingIds.add(account.id)
+    if (force) this.addRefreshing(account.id)
     this.summaryFailures.delete(account.id)
     try {
       return await this.runQuotaPipeline(account, force)
     } finally {
-      if (force) this.refreshingIds.delete(account.id)
+      if (force) this.removeRefreshing(account.id)
     }
   }
 
   /** Account ids with a quota refresh in flight (the console renders "同步中" from this). */
   refreshingAccounts(): string[] {
-    return [...this.refreshingIds]
+    return [...this.refreshingCounts.keys()]
+  }
+
+  /** True only while a pool-wide manual refresh sweep is active. */
+  isRefreshingAll(): boolean {
+    return this.refreshAllDepth > 0
   }
 
   private async runQuotaPipeline(account: ManagedAccount, force: boolean): Promise<Partial<Record<ModelFamily, FamilyQuotaInfo>> | null> {
@@ -532,6 +538,8 @@ export class QuotaService {
       credentialFingerprint: (raw) => credentialFingerprint(raw),
       summaryFailure: () => this.summaryFailures.get(account.id) ?? null,
       lastCliUsageGroups: () => this.lastCliUsageGroups.get(account.id),
+      readCliPlanTier: (a) => this.readCliPlanTier(a),
+      planTierReverifyDue: (a) => this.planTierReverify(a.id),
     }
     return refreshAccountQuotaPipeline(deps, account, force)
   }
@@ -542,7 +550,12 @@ export class QuotaService {
    * this method only supplies the I/O seams.
    */
   async refreshAllQuotas(force = false): Promise<void> {
-    await sweepPoolQuotas(this.sweepDeps(), force)
+    if (force) this.refreshAllDepth++
+    try {
+      await sweepPoolQuotas(this.sweepDeps(force), force)
+    } finally {
+      if (force) this.refreshAllDepth = Math.max(0, this.refreshAllDepth - 1)
+    }
   }
 
   /**
@@ -554,7 +567,8 @@ export class QuotaService {
   }
 
   /** I/O seams for the pool-wide passes. */
-  private sweepDeps(): PoolSweepDeps {
+  private sweepDeps(trackForceProgress = false): PoolSweepDeps {
+    const pendingSweep = new Set<string>()
     return {
       pool: this.pool,
       refreshAccountQuota: (account, force) => this.refreshAccountQuota(account, force),
@@ -564,6 +578,21 @@ export class QuotaService {
       systemHome: () => homedir(),
       ...(this.cliDeps.forceStaggerMs === undefined ? {} : { forceStaggerMs: this.cliDeps.forceStaggerMs }),
       ...(this.cliDeps.forceConcurrency === undefined ? {} : { forceConcurrency: this.cliDeps.forceConcurrency }),
+      ...(trackForceProgress ? {
+        onSweepStart: (accounts) => {
+          for (const acc of accounts) {
+            if (!pendingSweep.has(acc.id)) {
+              pendingSweep.add(acc.id)
+              this.addRefreshing(acc.id)
+            }
+          }
+        },
+        onAccountDone: (acc) => {
+          if (pendingSweep.delete(acc.id)) {
+            this.removeRefreshing(acc.id)
+          }
+        },
+      } : {}),
     }
   }
 }

@@ -9,15 +9,11 @@
 // it never calls DSH's external host tools directly. Without this bridge,
 // agy would report "Goal achieved" and exit, but DSH would consider the goal
 // still active and drive Round 2, Round 3... in an infinite loop.
-import type { Message, StreamChunk, ToolCallId } from '@deepseek-ai/dsh-llm'
-import * as dshLlm from '@deepseek-ai/dsh-llm'
+import type { Message, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { bridgeCall, nextBridgeCallId, type ExcludeUnavailable } from './host-tools.ts'
+export { resolveHostToolAccess, sdkDeclaresTool, toToolCallId, type HostToolAccess, type HostToolSupport } from './host-tools.ts'
 import { toolCallIdOf } from '../provider/continuation.ts'
 import { isSyntheticHarnessMessage, isToolResultMessage, textOf } from '../provider/prompt-text.ts'
-
-export const toToolCallId: (id: string) => ToolCallId =
-  (dshLlm as { ToolCallId?: (id: string) => ToolCallId; CallId?: (id: string) => ToolCallId }).ToolCallId ??
-  (dshLlm as { ToolCallId?: (id: string) => ToolCallId; CallId?: (id: string) => ToolCallId }).CallId ??
-  ((id: string) => id as unknown as ToolCallId)
 
 export interface GoalContext {
   goalId?: string
@@ -145,7 +141,7 @@ export function resolveGoalContext(
 }
 
 /** Find the newest non-harness-metadata message in the trailing span. */
-function trailingNonSyntheticMessage(messages: readonly Message[]): Message | undefined {
+export function trailingNonSyntheticMessage(messages: readonly Message[]): Message | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
     if (!m) continue
@@ -223,6 +219,13 @@ export function isGoalToolContinuation(messages: readonly Message[]): boolean {
     if (src && typeof src === 'object' && src.kind === 'tool-goal') {
       return true
     }
+    // A `<goal_round>` AFTER the previous completion starts a new goal (a
+    // second /goal with no chat message in between): scanning past it matched
+    // the previous goal's completion and short-circuited the new goal's first
+    // rounds as empty turns (issue #233).
+    if (src && typeof src === 'object' && src.kind === 'goal') {
+      return false
+    }
     const text = textOf(m)
     // Only a user-role message can be DSH's deferred notice; a tool result or an
     // assistant transcript merely *quoting* the marker must not short-circuit.
@@ -263,21 +266,17 @@ export function isPlanToolContinuation(messages: readonly Message[]): boolean {
   return classifyPlanToolContinuation(messages) !== 'none'
 }
 
-// Monotonic per-process counter used together with Date.now() to keep every
-// synthetic bridge call id unique (avoids `400 Duplicate 'call_id'`).
-let bridgeCallSeq = 0
-
-function nextBridgeCallId(prefix: string): ToolCallId {
-  bridgeCallSeq += 1
-  return toToolCallId(`${prefix}-${Date.now().toString(36)}-${bridgeCallSeq.toString(36)}`)
-}
-
 /**
  * Build the synthetic `update_goal` tool-call chunk that marks the goal complete on DSH.
  */
-export function buildGoalCompleteToolCallBlock(goalContext: GoalContext, blockIdx: number): StreamChunk[] {
+export function buildGoalCompleteToolCallBlock(
+  goalContext: GoalContext,
+  blockIdx: number,
+  access: ExcludeUnavailable = 'direct',
+): StreamChunk[] {
   const goalId = goalContext.goalId || 'active-goal'
   const revision = goalContext.revision ?? 1
+  const args = { goal_id: goalId, revision, action: 'complete' }
   return [
     { type: 'block-start', index: blockIdx, blockType: 'tool-call' },
     {
@@ -285,13 +284,9 @@ export function buildGoalCompleteToolCallBlock(goalContext: GoalContext, blockId
       index: blockIdx,
       block: {
         type: 'tool-call',
+        // The prefix is the continuation scan's key in BOTH shapes.
         id: nextBridgeCallId(`agytc-bridge-goal-${goalId}-${revision}`),
-        name: 'update_goal',
-        arguments: JSON.stringify({
-          goal_id: goalId,
-          revision,
-          action: 'complete',
-        }),
+        ...bridgeCall('update_goal', args, access, `complete goal ${goalId}`),
       },
     },
   ]
@@ -301,7 +296,11 @@ export function buildGoalCompleteToolCallBlock(goalContext: GoalContext, blockId
  * Build the synthetic `exit_plan_mode` tool-call chunk that presents the generated plan to DSH.
  * DSH's `exit_plan_mode` requires markdown starting with a `#` heading (`/^#\s+\S/`).
  */
-export function buildPlanExitToolCallBlock(planMarkdown: string, blockIdx: number): StreamChunk[] {
+export function buildPlanExitToolCallBlock(
+  planMarkdown: string,
+  blockIdx: number,
+  access: ExcludeUnavailable = 'direct',
+): StreamChunk[] {
   const trimmed = planMarkdown.trim()
   const plan = trimmed === ''
     ? '# Plan Completed\n\nPlan generated and ready for review.'
@@ -316,8 +315,7 @@ export function buildPlanExitToolCallBlock(planMarkdown: string, blockIdx: numbe
       block: {
         type: 'tool-call',
         id: nextBridgeCallId('agytc-bridge-plan'),
-        name: 'exit_plan_mode',
-        arguments: JSON.stringify({ plan }),
+        ...bridgeCall('exit_plan_mode', { plan }, access, 'present the plan for review'),
       },
     },
   ]

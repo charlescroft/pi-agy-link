@@ -3,13 +3,17 @@
 // (src/host/external-lease.ts), so a run reported by an external process moves
 // the pool exactly the way the same failure inside this plugin would.
 import {
+  extractAgyFailureBanner,
   extractQuotaErrorModel,
   isHardQuotaResultError,
   isNonConsumableResultError,
   isTransientBurstRateLimit,
+  isTransientUpstreamBanner,
+  isTransportFailure,
   looksLikeAuthFailure,
   looksLikeEligibilityFailure,
   looksLikeHardRateLimit,
+  looksLikeNetworkError,
   isModelScopedQuotaFailure,
   looksLikeTosViolation,
   parseResetDurationMs,
@@ -23,7 +27,7 @@ import type { SlotUnavailableError } from './credential-slot.ts'
 export type SettlementPool = Pick<
   AccountPoolManager,
   'markAuthRequired' | 'recordFailure' | 'advanceAccount' | 'noteAuthFailure'
-> & Partial<Pick<AccountPoolManager, 'markModelUnsupported'>>
+> & Partial<Pick<AccountPoolManager, 'markModelUnsupported' | 'recordModelFailure'>>
 
 export interface RunFailureFacts {
   /** Every error signal of the run joined: envelope error, last result error, stderr tail, failed response. */
@@ -47,6 +51,7 @@ export type RunFailure =
   | { kind: 'model_unsupported'; error: string }
   | { kind: 'eligibility'; error: string }
   | { kind: 'auth'; error: string }
+  | { kind: 'transient'; error: string }
   | { kind: 'non_consumable'; error: string }
 
 export const NOT_SIGNED_IN_ERROR = 'agy is not signed in — run /agy auth'
@@ -84,9 +89,15 @@ export function settleRunFailure(
     const resetMs = parseResetDurationMs(rawErr)
     const resetIso = resetMs && resetMs > 0 ? new Date(Date.now() + resetMs).toISOString() : undefined
     if (pool && account) {
-      if (modelScopedQuota) pool.advanceAccount(account.id, targetFam, model)
-      else pool.recordFailure(account.id, targetFam, rawErr || 'quota exhausted', resetIso)
-      if (targetFam !== family) pool.advanceAccount(account.id, family, model)
+      if (modelScopedQuota) {
+        const bucketModel = errModel || model
+        if (bucketModel && typeof pool.recordModelFailure === 'function') {
+          pool.recordModelFailure(account.id, bucketModel, rawErr || 'model quota exhausted', resetIso)
+        }
+      } else {
+        pool.recordFailure(account.id, targetFam, rawErr || 'quota exhausted', resetIso)
+        if (targetFam !== family) pool.advanceAccount(account.id, family, model)
+      }
     }
     return { kind: 'quota', error: rawErr || 'Antigravity quota / rate limit reached' }
   }
@@ -100,7 +111,8 @@ export function settleRunFailure(
     }
   }
 
-  const nonConsumable = resultOk === false && isNonConsumableResultError(false, resultError, resultText)
+  const trailingBanner = extractAgyFailureBanner(resultText) ?? extractAgyFailureBanner(text)
+  const nonConsumable = isNonConsumableResultError(resultOk !== false, resultError, resultText) || trailingBanner !== undefined
   if (nonConsumable || text === '') {
     if (looksLikeEligibilityFailure(rawErr)) {
       if (pool && account) pool.advanceAccount(account.id, family, model)
@@ -113,7 +125,24 @@ export function settleRunFailure(
       }
       return { kind: 'auth', error: NOT_SIGNED_IN_ERROR }
     }
-    if (nonConsumable) return { kind: 'non_consumable', error: rawErr || resultText }
+    if (
+      isTransportFailure({
+        rawErrText: rawErr,
+        authFailureText: '',
+        stderrTail: rawErr,
+        stdoutHead: '',
+        runLogText: '',
+      })
+      || looksLikeNetworkError(rawErr)
+    ) {
+      return { kind: 'transient', error: rawErr || resultError || resultText || 'network/transport error' }
+    }
+    if (nonConsumable) {
+      const msg = trailingBanner ?? (rawErr || resultText)
+      return isTransientUpstreamBanner(msg)
+        ? { kind: 'transient', error: msg }
+        : { kind: 'non_consumable', error: msg }
+    }
   }
   return null
 }

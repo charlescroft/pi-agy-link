@@ -8,7 +8,7 @@ import { defaultConfig, Err, type PluginConfig } from '../../src/common/types.ts
 import { AgyAdapter, type AgyAdapterDeps } from '../../src/host/adapter.ts'
 import { ModelCatalog } from '../../src/host/models.ts'
 import { AccountPoolManager } from '../../src/host/pool.ts'
-import { RunRegistry } from '../../src/host/recording.ts'
+import { RunRegistry } from '../../src/host/run-registry.ts'
 import { SessionStore } from '../../src/host/sessions.ts'
 import {
   AGY_PROMPT_SAFE_BYTES,
@@ -221,6 +221,12 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
       const resumedHits: unknown[] = []
       resumed.poll(root, (h) => resumedHits.push(h))
       assert.equal(resumedHits.length, 0)
+
+      // Fresh turn without baseline catches pre-existing errors already flushed before poll #1
+      const fresh = new ParentQuotaMonitor()
+      const freshHits: unknown[] = []
+      fresh.poll(root, (h) => freshHits.push(h))
+      assert.equal(freshHits.length, 1)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -298,7 +304,7 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
       const future = new Date(Date.now() + 3600_000).toISOString()
       const now = Date.now()
       // NeonA supports gemini-4-neon (and orchestrator-neon via backing evidence), currently cooling down;
-      // FlashB supports gemini-3.8-flash only.
+      // FlashB supports gemini-4-hydrogen only.
       pool.updateAccountQuotas(accA.id, {
         google: {
           remainingFraction: 0.8,
@@ -306,7 +312,7 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
           updatedAt: now,
           models: [
             { modelId: 'gemini-4-neon', remainingFraction: 0.8, resetTime: future },
-            { modelId: 'gemini-3.8-flash', remainingFraction: 0.8, resetTime: future },
+            { modelId: 'gemini-4-hydrogen', remainingFraction: 0.8, resetTime: future },
           ],
         },
       })
@@ -315,7 +321,7 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
           remainingFraction: 0.8,
           resetTime: future,
           updatedAt: now,
-          models: [{ modelId: 'gemini-3.8-flash', remainingFraction: 0.8, resetTime: future }],
+          models: [{ modelId: 'gemini-4-hydrogen', remainingFraction: 0.8, resetTime: future }],
         },
       })
       pool.recordFailure(accA.id, 'google', '429 cooldown')
@@ -335,7 +341,7 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
         /All Antigravity accounts are unavailable/,
       )
 
-      // Aux with allowAuxModelFallback picks FlashB + gemini-3.8-flash
+      // Aux with allowAuxModelFallback picks FlashB + gemini-4-hydrogen
       const auxSel = await selectSessionAccount({
         deps: { pool, store },
         cfg,
@@ -345,7 +351,7 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
         allowAuxModelFallback: true,
       })
       assert.equal(auxSel.account?.id, accB.id)
-      assert.equal(auxSel.activeModel, 'gemini-3.8-flash')
+      assert.equal(auxSel.activeModel, 'gemini-4-hydrogen')
 
       // Live compaction via adapter: honors sessionPendingModel ('gemini-4-neon' over stale 'gemini-pro-orchestrator-neon')
       pool.clearCooldown()
@@ -362,7 +368,7 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
           remainingFraction: 0.8,
           resetTime: future,
           updatedAt: now,
-          models: [{ modelId: 'gemini-3.8-flash', remainingFraction: 0.8, resetTime: future }],
+          models: [{ modelId: 'gemini-4-hydrogen', remainingFraction: 0.8, resetTime: future }],
         },
       })
       const argsFile = join(root, 'args.json')
@@ -385,9 +391,9 @@ describe('compaction deadlock & parent 429 loop resilience', () => {
         })),
       )
       const finish = chunks[chunks.length - 1] as { type: string; reason: { kind: string } }
-      assert.equal(finish.reason.kind, 'stop', 'compaction cooled NeonA on gemini-4-neon and fell back to FlashB on gemini-3.8-flash')
+      assert.equal(finish.reason.kind, 'stop', 'compaction cooled NeonA on gemini-4-neon and fell back to FlashB on gemini-4-hydrogen')
       const finalArgs = JSON.parse(readFileSync(argsFile, 'utf8')) as string[]
-      assert.equal(finalArgs[finalArgs.indexOf('--model') + 1], 'gemini-3.8-flash')
+      assert.equal(finalArgs[finalArgs.indexOf('--model') + 1], 'gemini-4-hydrogen')
       assert.equal(syncedModel, false, 'aux compaction fallback must never overwrite session model picker')
 
       // streamWithEffortRetry refuses to cross-model retry on TOS_VIOLATION

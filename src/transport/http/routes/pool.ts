@@ -1,5 +1,7 @@
 import type { HostServices } from '../../../host/services.ts'
+import type { ManagedAccount } from '../../../common/pool-types.ts'
 import { isTerminalAuthError } from '../../../common/pool-types.ts'
+import { maskPoolProxyCredentials, maskProxyUrl, validateProxyUrl } from '../../../common/proxy-validate.ts'
 import { normalizeModelFamily } from '../../../common/quota-bench.ts'
 import { runRoute, sendJson, readBody, methodOf, type RawRes, type RouteRegistrar } from '../respond.ts'
 import { QUOTA_REFRESH_DEDUP_MS } from '../../../common/timeouts.ts'
@@ -7,9 +9,17 @@ import { detectSystemProxy } from '../../../host/wincred.ts'
 import { isolatedHomeEnv, openAccountTerminal } from '../../../host/runner.ts'
 import { agyMcpConfigPath, registerBridgeMcpConfig } from '../../../host/mcp-bridge.ts'
 
+function safePoolSnapshot(pool: HostServices['pool'], fallbackProxy?: string) {
+  return maskPoolProxyCredentials(fallbackProxy === undefined ? pool.getPoolData() : pool.getPoolData(fallbackProxy))
+}
+
+function safeAccountSnapshot(acc: ManagedAccount): ManagedAccount {
+  return acc.proxyUrl ? { ...acc, proxyUrl: maskProxyUrl(acc.proxyUrl) } : acc
+}
+
 function handlePoolList(services: HostServices, req: unknown, res: unknown): void {
   const { getConfig, pool } = services
-      sendJson(res as RawRes, 200, pool.getPoolData(getConfig().proxyUrl.trim() || undefined))
+      sendJson(res as RawRes, 200, safePoolSnapshot(pool, getConfig().proxyUrl.trim() || undefined))
 }
 
 function handlePoolBeginAdd(services: HostServices, req: unknown, res: unknown): void {
@@ -23,13 +33,19 @@ function handlePoolBeginAdd(services: HostServices, req: unknown, res: unknown):
         const accountId = typeof body.accountId === 'string' && body.accountId.trim() !== '' ? body.accountId.trim() : undefined
         const cfgProxy = getConfig().proxyUrl.trim()
         const bodyProxy = typeof body.proxyUrl === 'string' && body.proxyUrl.trim() !== '' ? body.proxyUrl.trim() : ''
+        const proxyErr = validateProxyUrl(bodyProxy)
+        if (proxyErr) {
+          sendJson(res as RawRes, 400, { ok: false, phase: 'failed', code: 'invalid_proxy', error: proxyErr })
+          return
+        }
         if (accountId !== undefined) {
           const acc = pool.getAccount(accountId)
           if (!acc) {
             sendJson(res as RawRes, 404, { ok: false, phase: 'failed', code: 'request_failed', error: 'account not found' })
             return
           }
-          const effectiveProxy = bodyProxy || acc.proxyUrl || cfgProxy || detectSystemProxy() || undefined
+          const resolvedBodyProxy = bodyProxy && acc.proxyUrl && bodyProxy === maskProxyUrl(acc.proxyUrl) ? acc.proxyUrl : bodyProxy
+          const effectiveProxy = resolvedBodyProxy || acc.proxyUrl || cfgProxy || detectSystemProxy() || undefined
           const st = acc.systemHome || acc.id === 'acc_primary'
             ? await poolAuth.beginPrimary(effectiveProxy)
             : await poolAuth.beginAccount(acc.id, effectiveProxy)
@@ -61,7 +77,7 @@ function handlePoolCompleteAdd(services: HostServices, req: unknown, res: unknow
           ok: st.ok,
           phase: st.phase,
           code: st.code,
-          pool: pool.getPoolData(),
+          pool: safePoolSnapshot(pool),
         })
       })
 }
@@ -75,7 +91,7 @@ function handlePoolCancelAdd(services: HostServices, req: unknown, res: unknown)
         }
         await readBody(req)
         await poolAuth.cancel()
-        sendJson(res as RawRes, 200, { ok: true, pool: pool.getPoolData() })
+        sendJson(res as RawRes, 200, { ok: true, pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -93,7 +109,7 @@ function handlePoolAdd(services: HostServices, req: unknown, res: unknown): void
           const cfg = getConfig()
           if (cfg.mcpConfigScope === 'global' || cfg.mcpConfigScope === 'both') {
             const accTarget = agyMcpConfigPath('', isolatedHomeEnv(acc.dir))
-            registerBridgeMcpConfig(bridgeState, accTarget)
+            registerBridgeMcpConfig(bridgeState, accTarget, cfg.mcpSchemaDoctor)
           }
         }
         // Quarantine until the terminal login completes (same contract as
@@ -104,7 +120,7 @@ function handlePoolAdd(services: HostServices, req: unknown, res: unknown): void
         if (autoOpen && acc.dir) {
           openAccountTerminal(acc.dir)
         }
-        sendJson(res as RawRes, 200, { ok: true, account: acc, pool: pool.getPoolData() })
+        sendJson(res as RawRes, 200, { ok: true, account: safeAccountSnapshot(acc), pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -141,7 +157,7 @@ function handlePoolRemove(services: HostServices, req: unknown, res: unknown): v
         }
         // Deleting the active/primary account changes the effective account.
         notifyPicker()
-        sendJson(res as RawRes, 200, { ok: true, pool: pool.getPoolData() })
+        sendJson(res as RawRes, 200, { ok: true, pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -158,7 +174,7 @@ function handlePoolEnable(services: HostServices, req: unknown, res: unknown): v
         const ok = pool.setAccountEnabled(id, enabled)
         // Enabling/disabling the active account changes which models are live.
         if (ok) notifyPicker()
-        sendJson(res as RawRes, ok ? 200 : 400, { ok, pool: pool.getPoolData() })
+        sendJson(res as RawRes, ok ? 200 : 400, { ok, pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -171,9 +187,17 @@ function handlePoolProxy(services: HostServices, req: unknown, res: unknown): vo
         }
         const body = await readBody(req)
         const id = typeof body.id === 'string' ? body.id : ''
-        const proxyUrl = typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined
-        pool.setAccountProxy(id, proxyUrl)
-        sendJson(res as RawRes, 200, { ok: true, pool: pool.getPoolData() })
+        const rawProxy = typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined
+        const proxyErr = validateProxyUrl(rawProxy)
+        if (proxyErr) {
+          sendJson(res as RawRes, 400, { ok: false, error: proxyErr })
+          return
+        }
+        const existing = id && typeof pool.getAccount === 'function' ? pool.getAccount(id)?.proxyUrl : undefined
+        // Preserve stored credentials when the client resubmits the masked display value unchanged.
+        const nextProxy = rawProxy !== undefined && existing && rawProxy.trim() === maskProxyUrl(existing) ? existing : rawProxy
+        pool.setAccountProxy(id, nextProxy)
+        sendJson(res as RawRes, 200, { ok: true, pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -208,7 +232,7 @@ function handlePoolAlias(services: HostServices, req: unknown, res: unknown): vo
           sendJson(res as RawRes, 404, { ok: false, error: 'account not found' })
           return
         }
-        sendJson(res as RawRes, 200, { ok: true, pool: pool.getPoolData() })
+        sendJson(res as RawRes, 200, { ok: true, pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -229,7 +253,7 @@ function handlePoolPrimary(services: HostServices, req: unknown, res: unknown): 
             void catalog.forceRefreshAndNotify(id).catch(() => undefined)
           }
         }
-        sendJson(res as RawRes, 200, { ok: true, pool: pool.getPoolData() })
+        sendJson(res as RawRes, 200, { ok: true, pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -240,10 +264,10 @@ function handlePoolMode(services: HostServices, req: unknown, res: unknown): voi
           sendJson(res as RawRes, 405, { error: 'POST only' })
           return
         }
-        const body = await readBody(req)
-        const mode = body.mode === 'round-robin' ? 'round-robin' : 'sequential'
-        pool.setMode(mode)
-        sendJson(res as RawRes, 200, { ok: true, pool: pool.getPoolData() })
+        await readBody(req)
+        // Round-robin is permanently disabled per anti-ban risk control policy; always enforce sequential drain.
+        pool.setMode('sequential')
+        sendJson(res as RawRes, 200, { ok: true, pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -322,7 +346,7 @@ function handlePoolRefreshQuota(services: HostServices, req: unknown, res: unkno
         // Answer IMMEDIATELY. The console polls /status every 3s, so the new
         // quota numbers appear on their own — no HTTP request needs to stay
         // open for the whole network cascade.
-        sendJson(res as RawRes, 200, { ok: true, pending: true, alreadyRunning, pool: pool.getPoolData() })
+        sendJson(res as RawRes, 200, { ok: true, pending: true, alreadyRunning, pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -417,7 +441,7 @@ function handlePoolWarmup(services: HostServices, req: unknown, res: unknown): v
           launchWarmupJob(services, { key, id, force, model, ignoreFailureBackoff })
         }
         const warmupState = typeof warmup?.status === 'function' ? warmup.status() : null
-        sendJson(res as RawRes, 200, { ok: true, pending: true, alreadyRunning, warmupState, pool: pool.getPoolData() })
+        sendJson(res as RawRes, 200, { ok: true, pending: true, alreadyRunning, warmupState, pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -433,7 +457,7 @@ function handlePoolClearCooldown(services: HostServices, req: unknown, res: unkn
         const family = typeof body.family === 'string' ? body.family : undefined
         pool.clearCooldown(id, family as never, true)
         notifyPicker()
-        sendJson(res as RawRes, 200, { ok: true, pool: pool.getPoolData() })
+        sendJson(res as RawRes, 200, { ok: true, pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -449,7 +473,7 @@ function handlePoolSetActive(services: HostServices, req: unknown, res: unknown)
         const rawFamily = typeof body.family === 'string' ? body.family : undefined
         const family = rawFamily ? normalizeModelFamily(rawFamily) : 'google'
         if (rawFamily && !family) {
-          sendJson(res as RawRes, 400, { ok: false, error: 'invalid family', pool: pool.getPoolData() })
+          sendJson(res as RawRes, 400, { ok: false, error: 'invalid family', pool: safePoolSnapshot(pool) })
           return
         }
         const targetFamily = family ?? 'google'
@@ -466,7 +490,7 @@ function handlePoolSetActive(services: HostServices, req: unknown, res: unknown)
             }
           }
         }
-        sendJson(res as RawRes, ok ? 200 : 400, { ok, pool: pool.getPoolData() })
+        sendJson(res as RawRes, ok ? 200 : 400, { ok, pool: safePoolSnapshot(pool) })
       })
 }
 
@@ -492,12 +516,12 @@ function handlePoolReorder(services: HostServices, req: unknown, res: unknown): 
             }
           }
         }
-        sendJson(res as RawRes, 200, { ok: true, pool: pool.getPoolData() })
+        sendJson(res as RawRes, 200, { ok: true, pool: safePoolSnapshot(pool) })
       })
 }
 
 function handlePoolImport(services: HostServices, req: unknown, res: unknown): void {
-  const { poolAuth, pool, notifyPicker } = services
+  const { getConfig, poolAuth, pool, notifyPicker } = services
   runRoute(res, async () => {
     if (methodOf(req) !== 'POST') {
       sendJson(res as RawRes, 405, { error: 'POST only' })
@@ -506,7 +530,16 @@ function handlePoolImport(services: HostServices, req: unknown, res: unknown): v
     const body = await readBody(req)
     const token = typeof body.token === 'string' ? body.token.trim() : ''
     const alias = typeof body.alias === 'string' ? body.alias.trim() : undefined
-    const proxyUrl = typeof body.proxyUrl === 'string' ? body.proxyUrl.trim() : undefined
+    const bodyProxy = typeof body.proxyUrl === 'string' && body.proxyUrl.trim() !== '' ? body.proxyUrl.trim() : ''
+    const proxyErr = validateProxyUrl(bodyProxy)
+    if (proxyErr) {
+      sendJson(res as RawRes, 400, { ok: false, error: proxyErr, code: 'invalid_proxy' })
+      return
+    }
+    // 导入凭据也要走配置的代理：请求体没填 proxyUrl 时回落到 config.proxyUrl，
+    // 否则只剩 detectSystemProxy()（多数宿主进程没有 HTTP(S)_PROXY，会退化成直连），
+    // 而 token 端点在受限网络下直连必然失败。行为与本文件的 begin-add 路由保持一致。
+    const proxyUrl = bodyProxy || getConfig().proxyUrl.trim() || detectSystemProxy() || undefined
     if (!token) {
       sendJson(res as RawRes, 400, { ok: false, error: 'Token is required' })
       return
@@ -516,10 +549,10 @@ function handlePoolImport(services: HostServices, req: unknown, res: unknown): v
       notifyPicker()
       sendJson(res as RawRes, 200, {
         ok: true,
-        account: result.account,
+        account: result.account ? safeAccountSnapshot(result.account) : result.account,
         isNew: result.isNew,
         email: result.email,
-        pool: pool.getPoolData(),
+        pool: safePoolSnapshot(pool),
       })
     } else {
       sendJson(res as RawRes, 400, {

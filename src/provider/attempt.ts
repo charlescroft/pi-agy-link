@@ -15,12 +15,15 @@ import type { BackgroundTurnObserver } from '../common/background-types.ts'
 import type { AgyEvent, AgyTransportMode, PluginConfig } from '../common/types.ts'
 import type { AgyGenerateOptions } from '../common/protocol.ts'
 import { createToolWatchdog, type ToolWatchdog } from './tool-watchdog.ts'
-import { Err, looksLikeTosViolation } from '../common/types.ts'
+import { Err, isNonConsumableResultError, looksLikeTosViolation } from '../common/types.ts'
 import type { ManagedAccount, ModelFamily } from '../common/pool-types.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
+import type { PromptPlan } from './prompt.ts'
+import { confirmedPrefix, type SystemWatermarks } from './system-budget.ts'
 import type { SessionBinding, SessionStore } from '../host/sessions.ts'
 import { conversationsDirFor, diffConversations, snapshotConversations, type DirSnapshot } from '../host/discovery.ts'
-import type { RunRecording, RunRegistry } from '../host/recording.ts'
+import type { RunRecording } from '../host/recording.ts'
+import type { RunRegistry } from '../host/run-registry.ts'
 import { StreamJsonParser } from '../host/parser.ts'
 import type { RunningProcess } from '../host/runner.ts'
 import {
@@ -40,6 +43,7 @@ import { buildOrchestratorSettingsObject, isOrchestratorModel, mergeOrchestrator
 import { resolveModelSlug } from '../host/models.ts'
 import { warnWatermarkDrop, type RunTelemetry } from './finalize.ts'
 import { SubagentTracker } from '../features/subagent/tracker.ts'
+import { appendConversationEvent } from '../features/subagent/task-activity.ts'
 import {
   createLiveQuotaController,
   reportDirectToolQuota,
@@ -84,8 +88,12 @@ export interface AttemptDeps {
   spawnLimiter?: SpawnLimiter
   /** Optional persistent ACP attempt driver injected by host. */
   runAcp?: (deps: AttemptDeps, input: AttemptInput, slot: AttemptSlot) => Promise<RunRecording | null>
+  /** Feed live model ids advertised by ACP session open responses into ModelCatalog. */
+  onAcpModels?: (modelIds: readonly string[], accountId?: string) => void
   /** Cached `agy --version` string (enables lock-free SSH_CONNECTION isolation on Windows agy >= 1.5). */
   agyVersion?: () => string | null
+  /** On-demand `agy --version` probe when boot probe has not settled yet. */
+  resolveAgyVersion?: () => Promise<string | null>
   /** Cross-turn background wake observer (tracks schedule timers & background tasks). */
   backgroundObserver?: BackgroundTurnObserver
   /**
@@ -108,6 +116,17 @@ export interface AttemptDeps {
    * credential), which turns an identity mismatch into a hard failure.
    */
   reinstallCredentialSlot?: (account: ManagedAccount) => boolean
+  /**
+   * Bridge ACP `session/request_permission` prompts to DSH's user-approval
+   * service when permissionMode is `'auto'` or `'accept-edits'`.
+   */
+  requestApproval?: (req: {
+    sessionKey: string
+    toolName: string
+    callId?: string
+    reason?: string
+    signal?: AbortSignal
+  }) => Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>
 }
 
 /** One user-visible ACP channel notice. */
@@ -123,6 +142,8 @@ export interface AcpSessionNotice {
 
 /** Everything one attempt needs. Values are produced by streamAttempt. */
 export interface AttemptInput {
+  systemWatermarks?: SystemWatermarks
+  freshPromptPlan?: () => Promise<PromptPlan>
   bridgeRoute?: string
   cfg: PluginConfig
   bin: string
@@ -155,6 +176,10 @@ export interface AttemptInput {
   jsonSchema?: string
   sandbox?: boolean
   transport?: AgyTransportMode
+  /** Account id whose token was already pre-refreshed by the caller (avoids double refresh). */
+  tokenRefreshedFor?: string
+  /** Optional system prompt text eligible for ACP `_meta.antigravity.systemPrompt.append`. */
+  systemPromptAppend?: string
 }
 
 function serializeOpt(v: string | Record<string, unknown> | undefined): string | undefined {
@@ -234,6 +259,21 @@ export interface SpawnPlan {
   stdinPayload: string | undefined
 }
 
+/** Strip NULs and tail-trim an over-budget prompt below agy's single-message ceiling. */
+export function sanitizeAndTrimPrompt(
+  rawPrompt: string,
+  cfg: PluginConfig,
+  log: ((msg: string) => void) | undefined,
+): string {
+  let prompt = stripNulBytes(rawPrompt)
+  const budget = promptBudgetBytes(cfg)
+  if (utf8Bytes(prompt) > budget) {
+    log?.('prompt is ' + utf8Bytes(prompt) + ' B (> prompt budget ' + budget + ' B) — trimming the tail')
+    prompt = trimToUtf8Bytes(prompt, budget)
+  }
+  return prompt
+}
+
 /**
  * Sanitize the prompt, build the argv, and pick the transport. NULs are removed
  * before `spawn` can see them; an over-budget prompt is tail-trimmed below
@@ -244,15 +284,13 @@ export function buildSpawnArgs(
   printTimeoutMinutes: number,
   log: ((msg: string) => void) | undefined,
 ): SpawnPlan {
-  let prompt = stripNulBytes(input.prompt)
-  const budget = promptBudgetBytes(input.cfg)
-  if (utf8Bytes(prompt) > budget) {
-    log?.('prompt is ' + utf8Bytes(prompt) + ' B (> prompt budget ' + budget + ' B) — trimming the tail')
-    prompt = trimToUtf8Bytes(prompt, budget)
-  }
+  const prompt = sanitizeAndTrimPrompt(input.prompt, input.cfg, log)
   const activeModelForArgs = input.activeModel === '' ? input.cfg.defaultModel : input.activeModel
   const conversationId = input.persistBinding && input.binding !== undefined ? input.binding.conversationId : undefined
   const effectiveAgySettings = resolveEffectiveAgySettings(input)
+  const mergedAddDirs = Array.from(
+    new Set([...input.addDirs, ...(input.cfg.addDirs ?? [])].map((d) => d.trim()).filter(Boolean)),
+  )
   const base = {
     prompt,
     model: activeModelForArgs,
@@ -262,7 +300,7 @@ export function buildSpawnArgs(
     timeoutMs: input.cfg.timeoutMs,
     printTimeoutMinutes,
     extraArgs: input.cfg.extraArgs,
-    addDirs: input.addDirs,
+    addDirs: mergedAddDirs,
     disableSlashCommands: input.cfg.slimPromptRules,
     sandbox: input.sandbox ?? input.cfg.sandbox,
     ...((input.agent ?? input.cfg.agent).trim() !== '' ? { agent: (input.agent ?? input.cfg.agent).trim() } : {}),
@@ -349,7 +387,9 @@ function resolveFallbackConversationId(
   const outcome = diffConversations(before, conversationsDir)
   if (outcome.ambiguous && !logged.done) {
     logged.done = true
-    log?.(`[discovery] multiple new conversation dbs detected; picked newest ${outcome.conversationId ?? 'none'}`)
+    // Several conversations appeared at once (concurrent runs on one HOME): the
+    // newest-by-mtime guess bound sessions to a neighbour's db (issue #215).
+    log?.('[discovery] multiple new conversation dbs detected; refusing to guess which one is this run')
   }
   return outcome.conversationId
 }
@@ -394,7 +434,7 @@ export function createAttemptRecorder(
         resumed: Boolean(initialConversationId),
         accountHome: rec.accountHome,
         log: deps.log,
-        onEvent: (ev) => rec.append(ev),
+        onEvent: (ev) => appendConversationEvent(rec, ev),
         ...(quotaCtrl ? { onQuotaExhausted: (info) => quotaCtrl.handleQuotaExhausted(info) } : {}),
         noteActivity: () => watchdog.markEvent(),
       })
@@ -515,6 +555,7 @@ export function persistBindingOnResult(
     ev.kind !== 'result' ||
     !ev.ok ||
     looksLikeTosViolation(ev.response) ||
+    isNonConsumableResultError(ev.ok, ev.error, ev.response) ||
     !input.persistBinding ||
     input.sessionAccountKey === '' ||
     deps.isSuperseded(input.sessionKey, recorder.rec)
@@ -548,6 +589,8 @@ export function persistBindingOnResult(
     lastMessageCount: input.messages.length,
     updatedAt: Date.now(),
     model: input.activeModel,
+    ...confirmedPrefix(input.binding, finalId),
+    lastInputTokens: input.binding?.conversationId === finalId ? input.binding.lastInputTokens : undefined,
     ...(mergedImages && mergedImages.length > 0 ? { sentImageIds: mergedImages } : {}),
     ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
   })

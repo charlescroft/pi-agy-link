@@ -12,3 +12,9 @@ research/
 Microsoft/
 
 HANDOFF.md
+# scratch: asar extraction / one-off probes
+tmp-asar-out/
+tmp-*.cjs
+tmp-*.ts
+
+tmp-*.mjs

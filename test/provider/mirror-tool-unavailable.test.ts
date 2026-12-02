@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Message, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { isMirrorToolNotFoundText, MIRROR_TOOL_RELOAD_NOTICE } from '../../src/common/mirror-error.ts'
-import { RunRegistry } from '../../src/host/recording.ts'
+import { RunRegistry } from '../../src/host/run-registry.ts'
 import { driveSpan } from '../../src/provider/span.ts'
 import { buildDigest } from '../../src/provider/prompt-text.ts'
 import { presentMirrorResult } from '../../src/provider/mirror/present.ts'
@@ -54,8 +54,7 @@ test('driveSpan skips agy_tool cut when mirror becomes unavailable mid-span and 
       true,
       false,
       null,
-      false,
-      false,
+      undefined,
       undefined,
       undefined,
       true,
@@ -117,8 +116,7 @@ test('driveSpan emits retryable error instead of agy_tool cut when plugin dispos
       true,
       false,
       null,
-      false,
-      false,
+      undefined,
       undefined,
       undefined,
       true,

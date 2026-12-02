@@ -22,7 +22,7 @@ Each invariant below is enforced in code AND covered by a regression test.
   and `teardownBridgeState()` runs/clears all registered restores once. (test: `test/transport/http-contract-*.test.ts`)
 - **4x Schema & Budget Hardening (`src/host/mcp-schema.ts`, `src/host/bridge.mjs`)**:
   - Every exported tool carries `_meta: { 'antigravity/alwaysLoad': true }` so `agy` never hides large MCP tools behind on-demand discovery.
-  - Tool definitions are budgeted under `AGY_MCP_SAFE_TOKEN_BUDGET` (18,000 tokens, safely below `agy`'s 20,000-token hard drop ceiling) by stripping metadata and progressively trimming verbose descriptions without dropping any tool.
+  - Tool definitions are budgeted under `AGY_MCP_SAFE_TOKEN_BUDGET` (18,000 tokens, safely below `agy`'s 20,000-token hard drop ceiling) by stripping metadata and progressively trimming verbose descriptions without dropping any tool. Stage order (issue #215): ① strip `title` → ② `stripNestedDescriptions`：剥离所有**嵌套**节点的 `description`/`title`，保留工具自身描述与顶层 schema 描述，参数的 name/type/enum/`required`/`default` 全部保留——一个 194 工具的 SDK 绝大多数字节都是属性级散文，这一步能找回的预算远多于把所有描述截成残句，且不丢任何工具 → ③ 渐进截断描述（320→32）。锚点：`test/host/mcp-schema.test.ts`。
   - Regex `pattern` constraints are converted from JS `\uXXXX` / surrogate pairs to Go RE2 `\x{...}`; RE2-incompatible lookarounds/backreferences are downgraded into `description` notes so `agy` never crashes in `"building toolbox"`.
   - `$ref` (with cycle guard), `allOf`, nullable `anyOf`/`oneOf`, `const`, empty `enum`, and item-less arrays are flattened; MCP tool results returning images are forwarded as native MCP `image` + `text` content blocks. (test: `test/host/mcp-schema.test.ts`)
   - **`items` 后置不变式（`enforceArrayItems`）**：`prepareMcpTools()` 在清洗之后再走一遍全树，任何 `type: "array"` 缺 `items` 一律补 `{type:"string"}`。原因：Gemini 对 function declaration 的校验是**整轮**失败——`GenerateContentRequest.tools[0].function_declarations[N].parameters.properties[args].items: missing field` 一条就让整个请求 400，而清洗器会因为 `anyOf` 合并、depth 截断、`$ref` 解析失败等路径漏掉节点。`findArraysMissingItems()` 导出为可审计的检查器。
@@ -31,6 +31,7 @@ Each invariant below is enforced in code AND covered by a regression test.
   - `writeMcpConfig()` now wraps every foreign stdio entry so it launches `dist/mcp-sanitize.mjs` (a transparent stdio JSON-RPC proxy) with the original spec carried in `DSH_AGY_MCP_TARGET`; the proxy rewrites only `tools/list` results through the SAME `sanitizeMcpSchema` + `enforceArrayItems` the bridge uses, and forwards every other frame byte for byte. The proxy is spawned with the host binary plus `ELECTRON_RUN_AS_NODE=1` (issue #140 rule) and must strip that flag plus the marker env before starting the real server.
   - Wrapping is idempotent and self-describing: a stale wrapper (upgraded/moved plugin) is re-pointed at the live shim from its own env, `unwrapForeignServers()` restores the original spec, and the registry is unwrapped once the LAST `dsh-tools-*` entry leaves the file — so teardown, a crashed host, or another rewriting host never leaves `agy` pointing at a shim that no longer exists. Entries without `command` (http/sse) and specs over `MAX_WRAPPED_SPEC_CHARS` are left untouched, and a missing shim (build not run) skips wrapping instead of breaking every server.
   - `agy` caches per-tool descriptors at `<home>/.gemini/antigravity-cli/mcp/<server>/<tool>.json` carrying the BROKEN schema, so a wrapped server's cache directory is dropped on rewrite; otherwise the 400 survives until agy happens to refresh it.
+  - **独立开关 `mcpSchemaDoctor`（默认 `true`，`DSH_AGY_MCP_SCHEMA_DOCTOR`）**：即使关闭反向桥接（`mcpBridge: false`），`syncStandaloneSchemaDoctor()`（`src/host/mcp-registry.ts`）仍可独立为第三方 stdio MCP 服务器挂载与卸载 schema doctor 垫片并在插件卸载或关闭开关时自动还原原始配置；`mcpBridge: true` 时通过 `registerBridgeMcpConfig(..., cfg.mcpSchemaDoctor)` 统一控制。
   - Verification anchors: `test/host/mcp-sanitize-doctor.test.ts` (fixes the real godot shapes, end-to-end shim handshake, registry wrap/restore, cache invalidation, missing-shim fallback) plus the live probe that launches each wrapped entry through `D:\dsh\DeepSeek Harness.exe` and asserts `findArraysMissingItems` is empty for all 217 declared tools.
 
 ## One-shot `agy_ask` file inlining (`src/host/oneshot.ts`)
@@ -38,10 +39,14 @@ Each invariant below is enforced in code AND covered by a regression test.
 - `inlineFiles()` confines resolved real paths (`realpath`) to the effective workspace
   `cwd`, refusing arbitrary traversal (`../` or `/etc/...`) and sensitive credential files.
 
-## Plugin HTTP routes (`src/transport/http/respond.ts` + `src/host/read-json-body.ts`)
+## Plugin HTTP routes (`src/transport/http/router.ts`, `src/transport/http/respond.ts`, `src/host/read-json-body.ts`)
 
+- **All dynamic GET & POST routes enforce `authorizePluginRequest(req, services.connection?.())`**: only public static assets (`/assets`, `/mermaid.min.js`) are unauthenticated; `/open`, `/media`, `/embed`, and `/lease*` run their own dedicated authorization gates.
+- `/status` and `/pool` mask embedded proxy credentials (`http://user:***@host`) and redact secret tokens in `agySettings`; resubmitting an unchanged masked proxy on `POST /pool/proxy` preserves the stored password without exposing it to the browser. `POST /pool/{begin-add,import,proxy}` and `POST /auth` validate proxy schemes (`http`/`https`/`socks4`/`socks5`), and `POST /auth` confines `homeDir` to managed pool directories or user home.
+- `POST /config` strictly type- and range-validates every settable key before persisting to `runtime-overrides.json`.
+- `/agy` sets `recordInput: false` so `/agy import <refresh_token>` and `/agy auth-code <code>` are never persisted verbatim in DSH session logs.
 - Every JSON body is read through `readJsonBody()`, capped at **1 MiB**; oversized
-  bodies are discarded (`strict` callers get `__invalidJson`). (test: `test/transport/http-body.test.ts`)
+  bodies are discarded (`strict` callers get `__invalidJson`). (test: `test/transport/http-body.test.ts`, `test/transport/security-hardening-p0.test.ts`)
 
 ## External credential-lease routes (`src/transport/http/routes/lease.ts`)
 
@@ -100,19 +105,28 @@ so they are gated more strictly than the console routes:
   - Rejects cross-origin browser requests (`Origin` header present and not matching
     loopback `127.0.0.1` / `localhost` / `app://` / `file://`); never emits
     `Access-Control-Allow-Origin: *` on `/open` or `/media`.
-- **Root Confinement**:
-  - When `allowedRoots` (`workspaceRoots`) are configured on `/open` and `/media`,
+- **Root Confinement & Pre-Stat Guard**:
+  - When `allowedRoots` (`workspaceRoots`) are configured on `/open`, `/media`, and `/embed`,
     resolved real paths (`realpathSync`) must stay within the allowed workspace,
-    staged `mediaDir`, or `agy` brain artifact directories; sensitive credential
-    files (`.env`, `antigravity-oauth-token`, `primary-credential.json`, `.ssh`,
-    `Keychains`) are unconditionally blocked (`403`).
+    staged `mediaDir`, or `agy` brain artifact directories; explicit empty `workspaceRoots: []`
+    is **fail-closed** (`403`).
+  - Remote UNC paths (`\\host\share` / `//host/share`, excluding local `\\wsl.localhost\`) and
+    out-of-root / sensitive absolute paths are rejected **before** calling `existsSync`
+    (`isDisallowedAbsoluteTarget`), eliminating both outbound Windows SMB/NTLM credential leaks
+    and filesystem existence oracles.
+  - Sensitive credential files across both `SENSITIVE_PATH_RE` and `SECRET_FILE_RE`
+    (`.env`, `.npmrc`, `*.pem`, `*.key`, `antigravity-oauth-token`, `.primary-credential.json`,
+    `.ssh`, `Keychains`, `key4.db`) are unconditionally blocked (`403`).
+  - `/open` checks `DANGEROUS_OPEN_EXTS` against **both** the raw path and `realpathSync(filePath)`
+    so symlinks (`readme.txt -> payload.exe`) cannot bypass executable blocking.
 - **Command-Injection-Free OS Launch (`executeOpenInSystem` & `openAccountTerminal`)**:
   - Windows PowerShell `Start-Process` passes the target path via an environment
     variable (`$env:AGY_OPEN_TARGET`), **never** interpolating user/model paths into
     double-quoted PowerShell strings where `$()` or `` ` `` execute arbitrary commands.
 - **Media MIME Gate & Safe URI Decoding**:
   - `/plugins/agy-link/media` serves `image/*`, `video/*`, `audio/*`, and `.svg` only
-    (with `Content-Security-Policy: default-src 'none'; sandbox` and `X-Content-Type-Options: nosniff`).
+    (with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox`
+    on **both 200 and 206 Partial Content** responses, plus `X-Content-Type-Options: nosniff`).
   - Malformed `file://` percent-escapes return `404` via `safeDecodeUri()`.
 - **Client Toast XSS Safety (`src/client/images/lightbox.ts`)**:
   - `showToast()` writes dynamic filenames/error messages via `textContent`, never `innerHTML`.
@@ -189,6 +203,7 @@ so they are gated more strictly than the console routes:
   - 两个端点必须共用同一路由：只给 `/call` 路由、`/tools` 不路由，会让**注册在 preset 内的工具**（`present`、`todo_write`、`job_*`、`schedule_*`、`office_*`）在列表里完全消失，即使已加入 `mcpToolAllowlist`——调用能成功、列表却看不见，属于最难排查的一类不一致（issue #150）。
   - 仅当宿主未接入步骤解析器（`resolveStep`）时才回落到 `X-DSH-Session` → agent；已接入却无匹配步骤时目录为空，不回落。回落规则只有一处（`resolveSessionAgent()`）：先按原值查（裸子会话 key 不得改写），查不到且未带 `session-` 前缀时再试一次前缀形式。
 - 启用反向桥的 ACP 会话按路由使用独立的进程。步骤结束后，两端停止接受工具请求，直到宿主为该会话绑定新的有效步骤。
+- **步骤工具集的跨版本字段名**：`system-prompt/assemble` 在 DSH 0.2.2 给的是 `toolSet`（`ResolvedToolSet`，带 `view(scope)`），0.2.3 改名为 `toolStep`（`ToolStep`，带 `declarations`）。`BridgeSteps.capture()` 必须两种都认，`tools.execute()` 的载荷也要同时带上 `toolSet` 与 `toolStep`（各自版本读自己那个字段）——只认旧字段时 capture 静默不存、步骤永不绑定、agy 进程拿不到 `DSH_MCP_ROUTE`、`/tools` 永远返回空列表（issue #260）。从 `toolStep` 适配出的 `view(scope)` 必须继续拒绝非本 agent 的 scope，不得因为改名而放宽准入边界。测试：`test/host/mcp-bridge-toolstep.test.ts`。
 - 测试见 `test/host/mcp-bridge-registry-and-agent.test.ts` 与 `test/features/acp/acp-pool-idle.test.ts`。
 
 ## `--mode auto`、`--sandbox` 与斜杠命令写入边界
@@ -198,9 +213,9 @@ so they are gated more strictly than the console routes:
 
 ## Generative UI 沙箱化 HTML 微件投递（`/plugins/agy-link/embed`, `src/host/embed-route.ts`）
 
-- 仅允许 `.html` / `.htm` 正规文件，大小上限 **2 MiB**（超限返回 `413`），跨站 `Origin` 拦截与工作区/staging 根目录限制（`isCrossOriginBlocked` / `isConfinementAllowed`）与 `/media` 完全对齐。
-- 响应强制 `Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff` 及严格 CSP（`default-src 'none'; connect-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; script-src 'unsafe-inline' https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js`）。
-- 注入的 `postMessage` 桥接脚本对 `id` 参数做 `[a-zA-Z0-9_-]{1,64}` 清洗，前端渲染于 `<iframe sandbox="allow-scripts">` 且校验证 `ev.source === frame.contentWindow`。（测试：`test/transport/http-contract-*.test.ts`, `test/client/extended-ui-and-embed.test.ts`）
+- 仅允许 `.html` / `.htm` 正规文件，大小上限 **2 MiB**（超限返回 `413`），经 `authorizePluginRequest(req, connection)` 强制对齐 DSH 鉴权与跨站隔离，并默认不包含 `~/Downloads` 与 `os.tmpdir()`。
+- 响应强制 `Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff` 及严格 CSP（含 `default-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'; sandbox allow-scripts; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; script-src 'unsafe-inline' https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js`），直接顶层访问也处于不透明源隔离态。
+- 注入的 `postMessage` 桥接脚本对 `id` 参数做 `[a-zA-Z0-9_-]{1,64}` 清洗，前端渲染于 `<iframe sandbox="allow-scripts">` 且校验证 `ev.source === frame.contentWindow`。（测试：`test/transport/http-contract-*.test.ts`, `test/transport/security-hardening-p0.test.ts`, `test/client/extended-ui-and-embed.test.ts`）
 
 ## 多账号定制生态白名单同步（`src/features/ecosystem/sync.ts`, `inventory.ts`）
 

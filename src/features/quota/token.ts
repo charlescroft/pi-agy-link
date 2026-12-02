@@ -7,12 +7,14 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { writeFileAtomicSync } from '../../common/atomic-write.ts'
+import { macFileAuthOnly } from '../../common/config.ts'
 import type { ManagedAccount } from '../../common/pool-types.ts'
 import { shouldMarkAuthRequired } from '../../common/types.ts'
 import { normalizeStoredToken, type StoredToken } from '../../domain/quota/identity.ts'
 import { formatLocalIso, refreshTokens } from '../../host/oauth.ts'
 import { readWindowsCredentialRawAsync } from '../../host/wincred.ts'
 import { readAccountCredential, saveCredentialBackup } from '../../domain/credentials/backup.ts'
+import { isExternalDiskSignIn, isNonConsumerCredential } from '../../domain/credentials/docs.ts'
 import { unwrapGoKeyringPayload } from '../../runtime/agy/keychain.ts'
 
 /** Durable primary credential record (mirrors credential-slot.PrimaryCredential). */
@@ -27,6 +29,7 @@ export interface CredentialDocLike {
   accessToken?: string
   refreshToken?: string
   expiryMs?: number
+  email?: string
 }
 
 /** A refreshed access token, as handed to persistRefreshedToken. */
@@ -56,6 +59,8 @@ export interface QuotaTokenDeps {
   readPrimaryCredential(baseDir: string): PrimaryCredentialLike | null
   writePrimaryCredential(cred: PrimaryCredentialLike, baseDir: string): boolean
   parseCredentialDoc(raw: string | null | undefined): CredentialDocLike | null
+  /** Preserve an external file-based sign-in in the Windows primary's WSL disk token (issue #232). */
+  respectExternalSignIn?: boolean
 }
 
 /**
@@ -153,7 +158,7 @@ function macLoginKeychainPath(home: string = homedir()): string | undefined {
  * under service "gemini" / account "antigravity" (base64-encoded JSON).
  */
 export async function readMacKeychainToken(): Promise<StoredToken | null> {
-  if (process.platform !== 'darwin') return null
+  if (process.platform !== 'darwin' || macFileAuthOnly()) return null
   try {
     const targetKc = macLoginKeychainPath()
     const args = ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w']
@@ -228,7 +233,7 @@ export async function readWindowsCredentialToken(): Promise<StoredToken | null> 
   if (process.platform !== 'win32') return null
   try {
     const raw = await readWindowsCredentialRawAsync('gemini:antigravity')
-    if (!raw) return null
+    if (!raw || isNonConsumerCredential(raw)) return null
     return parseGoKeyringPayload(raw)
   } catch {
     return null
@@ -333,7 +338,7 @@ export async function getStoredToken(
 
   if (disk) return disk
 
-  if (account.dir && !account.systemHome && process.platform === 'darwin' && allowKeychainFallback) {
+  if (account.dir && !account.systemHome && process.platform === 'darwin' && allowKeychainFallback && !macFileAuthOnly()) {
     const candidates = [
       join(account.dir, 'Library', 'Keychains', 'login.keychain-db'),
       join(account.dir, 'Library', 'Keychains', 'login.keychain'),
@@ -373,13 +378,45 @@ export function persistRefreshedToken(
   expectedRefreshToken?: string,
 ): void {
   const file = quotaTokenFilePath(account)
+  const isPrimary = Boolean(account.systemHome || !account.dir)
+  const isWinPrimary = process.platform === 'win32' && isPrimary
   try {
-    if (
-      expectedRefreshToken &&
-      existsSync(file) &&
-      deps.parseCredentialDoc(readFileSync(file, 'utf8'))?.refreshToken !== expectedRefreshToken
-    ) {
+    const existingRaw = existsSync(file) ? readFileSync(file, 'utf8') : null
+    const existingRefresh = existingRaw !== null ? deps.parseCredentialDoc(existingRaw)?.refreshToken : undefined
+    const grantMatchesDisk = !expectedRefreshToken || !existingRefresh || existingRefresh === expectedRefreshToken
+    if (!grantMatchesDisk && !isWinPrimary) {
       return
+    }
+    if (!isWinPrimary && isPrimary && isNonConsumerCredential(existingRaw)) {
+      return
+    }
+    if (isWinPrimary && (isNonConsumerCredential(existingRaw) || !grantMatchesDisk)) {
+      // The disk file holds a non-consumer/GCP credential OR another grant while
+      // we refreshed the primary's own. Under WSL UNC `cwd` agy reads that file,
+      // so non-consumer credentials (always) and external standalone sign-ins
+      // (when respectExternalSignIn is enabled) are preserved (issue #232).
+      const stored = deps.readPrimaryCredential(deps.pool.dir)
+      if (
+        isNonConsumerCredential(existingRaw) ||
+        (deps.respectExternalSignIn === true && isExternalDiskSignIn(existingRaw, stored?.raw, deps.pool.dir))
+      ) {
+        const refreshToken = tokens.refresh_token ?? expectedRefreshToken ?? deps.parseCredentialDoc(stored?.raw)?.refreshToken
+        if (refreshToken) {
+          const email = stored?.email ?? deps.parseCredentialDoc(stored?.raw)?.email ?? account.email
+          const doc = {
+            token: {
+              access_token: tokens.access_token,
+              token_type: 'Bearer',
+              refresh_token: refreshToken,
+              ...(tokens.expiryMs ? { expiry: formatLocalIso(tokens.expiryMs) } : {}),
+            },
+            auth_method: 'consumer',
+            ...(email ? { id_token_email: email } : {}),
+          }
+          deps.writePrimaryCredential({ raw: JSON.stringify(doc), email, savedAt: Date.now() }, deps.pool.dir)
+        }
+        return
+      }
     }
     // On macOS/Linux, systemHome (real HOME) primary accounts authenticate via
     // OS Keychain (`service=gemini, account=antigravity`), shared with
@@ -388,7 +425,7 @@ export function persistRefreshedToken(
     // (Windows still re-adopts `.primary-credential.json` below).
     if (
       process.platform !== 'win32' &&
-      (account.systemHome || !account.dir) &&
+      isPrimary &&
       !existsSync(file) &&
       expectedRefreshToken
     ) {
@@ -396,9 +433,9 @@ export function persistRefreshedToken(
     }
     mkdirSync(dirname(file), { recursive: true })
     let existing: Record<string, unknown> = {}
-    if (existsSync(file)) {
+    if (existingRaw !== null && grantMatchesDisk) {
       try {
-        existing = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+        existing = JSON.parse(existingRaw) as Record<string, unknown>
       } catch {
         existing = {}
       }
@@ -411,16 +448,22 @@ export function persistRefreshedToken(
     const refreshToken =
       tokens.refresh_token ??
       (typeof source.refresh_token === 'string' ? source.refresh_token : undefined) ??
-      (typeof source.refreshToken === 'string' ? source.refreshToken : undefined)
+      (typeof source.refreshToken === 'string' ? source.refreshToken : undefined) ??
+      (!grantMatchesDisk ? expectedRefreshToken : undefined)
     const expiryIso = tokens.expiryMs ? formatLocalIso(tokens.expiryMs) : undefined
+    const idTokenEmail =
+      (typeof existing.id_token_email === 'string' && existing.id_token_email.trim() !== '' ? existing.id_token_email.trim() : undefined) ??
+      (typeof source.id_token_email === 'string' && source.id_token_email.trim() !== '' ? source.id_token_email.trim() : undefined) ??
+      (account.email?.trim() ? account.email.trim() : undefined)
     const doc = {
       token: {
         access_token: tokens.access_token,
         token_type: typeof source.token_type === 'string' ? source.token_type : 'Bearer',
         ...(refreshToken ? { refresh_token: refreshToken } : {}),
-        ...(expiryIso ? { expiry: expiryIso } : { expiry: source.expiry }),
+        ...(expiryIso ? { expiry: expiryIso } : source.expiry !== undefined ? { expiry: source.expiry } : {}),
       },
       auth_method: typeof existing.auth_method === 'string' ? existing.auth_method : 'consumer',
+      ...(idTokenEmail ? { id_token_email: idTokenEmail } : {}),
     }
     const raw = JSON.stringify(doc)
     writeFileAtomicSync(file, raw, 0o600)
@@ -429,7 +472,7 @@ export function persistRefreshedToken(
     } catch {
       // Windows: mode bits unsupported — best effort
     }
-    if (account.dir && !account.systemHome) {
+    if ((account.dir && !account.systemHome) || isWinPrimary) {
       saveCredentialBackup(file, raw)
     }
   } catch {
@@ -437,11 +480,10 @@ export function persistRefreshedToken(
   }
 
   // On Windows the primary's authoritative copy is the durable slot store:
-  // agy authenticates from Credential Manager, not from this file. Re-adopt
-  // the canonical file we just wrote, but only when it still carries a
-  // refresh token — the store must never be degraded back to an
-  // unidentifiable document.
-  if (process.platform === 'win32' && (account.systemHome || !account.dir)) {
+  // agy authenticates from Credential Manager (and from this file under WSL UNC
+  // paths). Re-adopt the canonical file we just wrote when it carries a refresh
+  // token — the store must never be degraded back to an unidentifiable doc.
+  if (isWinPrimary) {
     try {
       const fresh = readFileSync(file, 'utf8')
       if (deps.parseCredentialDoc(fresh)?.refreshToken) {
@@ -500,12 +542,16 @@ export async function getValidAccessToken(
   tokenRefreshInFlight: Map<string, Promise<string | null>>,
   minValidityMs?: number,
 ): Promise<string | null> {
-  const existing = tokenRefreshInFlight.get(account.id)
+  // Key by validity tier so a 5-min CLI safety-window refresh never rides on
+  // a concurrent 60s REST refresh that might hand back a nearly-expiring token.
+  const tier = (minValidityMs ?? 60_000) > 60_000 ? `cli:${Math.round((minValidityMs ?? 60_000) / 1000)}` : 'std'
+  const key = `${account.id}::${tier}`
+  const existing = tokenRefreshInFlight.get(key)
   if (existing !== undefined) return existing
   const attempt = getValidAccessTokenUncached(deps, account, minValidityMs).finally(() => {
-    tokenRefreshInFlight.delete(account.id)
+    tokenRefreshInFlight.delete(key)
   })
-  tokenRefreshInFlight.set(account.id, attempt)
+  tokenRefreshInFlight.set(key, attempt)
   return attempt
 }
 
@@ -583,7 +629,7 @@ async function getValidAccessTokenUncached(
     }
   }
 
-  if (tok.refreshToken && typeof tok.expiryMs === 'number' && tok.expiryMs <= Date.now()) {
+  if (typeof tok.expiryMs === 'number' && tok.expiryMs <= Date.now()) {
     return null
   }
   return tok.accessToken || null

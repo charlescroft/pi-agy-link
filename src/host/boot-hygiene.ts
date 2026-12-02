@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { writeFileAtomicSync } from '../common/atomic-write.ts'
+import { macFileAuthOnly } from '../common/config.ts'
 import { detectSystemProxy } from './wincred.ts'
 import { resolveAccountPlanTier } from '../common/plan-tier.ts'
 import { findDuplicateEmailGroups } from '../common/account-duplicates.ts'
@@ -23,7 +24,7 @@ import type { HostServices } from './services.ts'
  * is not falsely quarantined as auth_required.
  */
 export function restoreTokenFromMacKeychain(accDir: string, tokenFile: string, log?: (msg: string) => void): string | null {
-  if (process.platform !== 'darwin') return null
+  if (process.platform !== 'darwin' || macFileAuthOnly()) return null
   const candidates = [
     join(accDir, 'Library', 'Keychains', 'login.keychain-db'),
     join(accDir, 'Library', 'Keychains', 'login.keychain'),
@@ -125,15 +126,17 @@ export function runBootHygiene(services: HostServices): void {
   // the slot is handed back to, and report pool corruption loudly instead of
   // silently reporting the wrong account's quota.
   if (process.platform === 'win32') {
-    void resolvePrimaryCredential(pool, {
-      baseDir: pool.dir,
-      log,
-      proxyUrl: getConfig().proxyUrl || detectSystemProxy(),
-    })
-      .then((cred) => {
-        if (cred) log('primary credential verified' + (cred.email ? ' <' + cred.email + '>' : ''))
+    if (pool.getAccounts().some((a) => a.systemHome || a.id === 'acc_primary')) {
+      void resolvePrimaryCredential(pool, {
+        baseDir: pool.dir,
+        log,
+        proxyUrl: getConfig().proxyUrl || detectSystemProxy(),
       })
-      .catch(() => undefined)
+        .then((cred) => {
+          if (cred) log('primary credential verified' + (cred.email ? ' <' + cred.email + '>' : ''))
+        })
+        .catch(() => undefined)
+    }
     for (const dupe of findDuplicateCredentialIdentities(pool.getAccounts(), homedir())) {
       log(
         'WARNING: accounts share one credential identity (their login was overwritten — sign in again): ' +

@@ -3,6 +3,7 @@
 // translation/image assistants, and low-frequency runtime/ecosystem settings.
 import type { AccountPoolData, ManagedAccount } from '../../common/pool-types.ts';
 import type { QuotaFamily } from '../../common/quota-bench.ts';
+import { isOrchestratorModel } from '../../common/orchestrator.ts';
 import { modelMatches } from '../../common/pool-types.ts';
 import {
 	catalogEfforts,
@@ -13,7 +14,7 @@ import {
 } from '../config-options.ts';
 import type { Translator } from '../hooks/useTranslation.ts';
 import { h } from '../react.ts';
-import type { CatalogModelView, StatusPayload } from '../status.ts';
+import { isUiVisible, type CatalogModelView, type StatusPayload } from '../status.ts';
 import { S } from '../styles.ts';
 import { Button } from '../ui/Button.ts';
 import { Row, rowCaption } from '../ui/Row.ts';
@@ -32,7 +33,7 @@ import {
 	renderImageToolRow,
 	renderSyncCustomizationsRow,
 } from './RuntimeControlsRows.ts';
-import { renderHeaderBadgeRow, renderTranslateVisibilityRows } from './VisibilityRows.ts';
+import { renderHeaderBadgeRow, renderOrchestrationVisibilityRows, renderTranslateVisibilityRows } from './VisibilityRows.ts';
 import { warmupConfigRows } from './WarmupConfigRows.ts';
 import { WarmupStatusBar } from './WarmupStatusBar.ts';
 
@@ -114,17 +115,34 @@ export function renderConsoleTabBar(params: {
 		{ id: 'features', label: t('tab.features') },
 		{ id: 'runtime', label: t('tab.runtime') },
 	];
-	return h('div', { className: 'agy-console-tabs', role: 'tablist', style: S.tabBar },
-		...tabs.map((tab) => {
+	return h('div', { className: 'agy-console-tabs', role: 'tablist', 'aria-label': t('console.title'), style: S.tabBar },
+		...tabs.map((tab, idx) => {
 			const active = activeTab === tab.id;
+			const onKeyDown = (e: { key?: string; preventDefault?: () => void; currentTarget?: unknown }) => {
+				let nextIdx: number | null = null;
+				if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+				else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+				else if (e.key === 'Home') nextIdx = 0;
+				else if (e.key === 'End') nextIdx = tabs.length - 1;
+				if (nextIdx === null) return;
+				e.preventDefault?.();
+				const nextTab = tabs[nextIdx]!;
+				onSelectTab(nextTab.id);
+				const parent = (e.currentTarget as { parentElement?: { querySelector?: (sel: string) => { focus?: () => void } | null } } | null)?.parentElement;
+				parent?.querySelector?.(`[data-tab="${nextTab.id}"]`)?.focus?.();
+			};
 			return h('button', {
 				key: tab.id,
+				id: `agy-tab-${tab.id}`,
 				type: 'button',
 				role: 'tab',
 				'aria-selected': active,
+				'aria-controls': `agy-tabpanel-${tab.id}`,
+				tabIndex: active ? 0 : -1,
 				'data-tab': tab.id,
 				style: active ? S.tabBtnActive : S.tabBtn,
 				onClick: () => onSelectTab(tab.id),
+				onKeyDown,
 			},
 				h('span', null, tab.label),
 				tab.badge !== undefined ? h('span', { style: S.tabCount }, tab.badge) : null,
@@ -161,13 +179,9 @@ function renderAccountsTab(p: ConsoleTabsProps): unknown {
 				left: rowCaption(t('pool.label')),
 				right: segGroup([
 					h(Button, {
-						variant: pool?.mode === 'sequential' || !pool?.mode ? 'segActive' : 'seg',
+						variant: 'segActive',
 						onClick: () => void setMode('sequential'),
 					}, t('pool.sequential')),
-					h(Button, {
-						variant: pool?.mode === 'round-robin' ? 'segActive' : 'seg',
-						onClick: () => void setMode('round-robin'),
-					}, t('pool.roundRobin')),
 				]),
 			}),
 			h(Row, {
@@ -218,19 +232,21 @@ function renderDefaultEffortRow(p: ConsoleTabsProps): unknown {
 
 function renderModelsTab(p: ConsoleTabsProps): unknown {
 	const { t, status, catalogModels, hiddenModelSet, selectedModelSet, loadingAction, setCfg } = p;
+	const showOrch = isUiVisible(status, 'showOrchestration');
+	const visibleCatalog = showOrch ? catalogModels : catalogModels.filter((m) => !isOrchestratorModel(m.id));
 	return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
 		sectionCard('model-catalog', t('section.modelCatalog'), [
 			renderPoolWideCatalogRow({ t, status, loadingAction, setCfg }),
 			h('div', { key: 'div', style: { borderTop: '1px solid var(--agy-border-divider)', paddingTop: '8px' } },
 				h(ModelsPanel, {
-					t, catalogModels, hiddenModelSet, selectedModelSet, loadingAction,
+					t, catalogModels: visibleCatalog, hiddenModelSet, selectedModelSet, loadingAction,
 					setSelectedModels: p.setSelectedModels, setHiddenModels: p.setHiddenModels,
 				}),
 			),
 		]),
 		sectionCard('thinking-orch', t('section.thinkingOrchestrator'), [
 			renderDefaultEffortRow(p),
-			...renderOrchestratorRows(t, status, catalogModels, loadingAction, setCfg, p.effortLabels),
+			...(showOrch ? renderOrchestratorRows(t, status, visibleCatalog, loadingAction, setCfg, p.effortLabels) : []),
 		]),
 	);
 }
@@ -298,6 +314,7 @@ function renderFeaturesTab(p: ConsoleTabsProps): unknown {
 		]),
 		sectionCard('ui-display', t('section.uiDisplay'), [
 			renderHeaderBadgeRow({ t, status, loadingAction, setCfg }),
+			...renderOrchestrationVisibilityRows({ t, status, loadingAction, setCfg }),
 		]),
 	);
 }
@@ -338,5 +355,13 @@ export function renderConsoleTabContent(p: ConsoleTabsProps): unknown {
 			: p.activeTab === 'runtime'
 				? renderRuntimeTab(p)
 				: renderAccountsTab(p);
-	return h('div', { style: { display: 'flex', flexDirection: 'column' } }, bar, body);
+	return h('div', { style: { display: 'flex', flexDirection: 'column' } },
+		bar,
+		h('div', {
+			role: 'tabpanel',
+			id: `agy-tabpanel-${p.activeTab}`,
+			'aria-labelledby': `agy-tab-${p.activeTab}`,
+			tabIndex: 0,
+		}, body),
+	);
 }

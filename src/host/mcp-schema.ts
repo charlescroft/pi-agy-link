@@ -227,19 +227,28 @@ function sanitizeNode(
  * .properties[args].items: missing field`) when a single declaration is
  * malformed, so "one bad tool kills the turn" is the failure mode to prevent.
  */
+/**
+ * JSON Schema keywords whose value is a map of `{ propertyOrDefName -> subschema }`,
+ * NOT a schema node itself. Walking these maps as schema nodes corrupts any tool
+ * defining a parameter literally named `items` (setting `properties.type = 'array'`).
+ */
+const SCHEMA_MAP_KEYS = new Set(['properties', '$defs', 'definitions', 'patternProperties', 'dependentSchemas'])
+
 export function findArraysMissingItems(node: unknown, path = ''): string[] {
   const out: string[] = []
-  const walk = (value: unknown, at: string, depth: number): void => {
+  const walk = (value: unknown, at: string, depth: number, isSchemaMap: boolean): void => {
     if (depth > 40 || value === null || typeof value !== 'object') return
     if (Array.isArray(value)) {
-      value.forEach((item, i) => walk(item, `${at}[${i}]`, depth + 1))
+      value.forEach((item, i) => walk(item, `${at}[${i}]`, depth + 1, false))
       return
     }
     const rec = value as Record<string, unknown>
-    if (rec.type === 'array' && rec.items === undefined) out.push(at === '' ? '(root)' : at)
-    for (const [k, v] of Object.entries(rec)) walk(v, at === '' ? k : `${at}.${k}`, depth + 1)
+    if (!isSchemaMap && rec.type === 'array' && rec.items === undefined) out.push(at === '' ? '(root)' : at)
+    for (const [k, v] of Object.entries(rec)) {
+      walk(v, at === '' ? k : `${at}.${k}`, depth + 1, !isSchemaMap && SCHEMA_MAP_KEYS.has(k))
+    }
   }
-  walk(node, path, 0)
+  walk(node, path, 0, false)
   return out
 }
 
@@ -250,22 +259,26 @@ export function findArraysMissingItems(node: unknown, path = ''): string[] {
  * array escape the bridge.
  */
 export function enforceArrayItems<T>(node: T): T {
-  const walk = (value: unknown, depth: number): void => {
+  const walk = (value: unknown, depth: number, isSchemaMap: boolean): void => {
     if (depth > 40 || value === null || typeof value !== 'object') return
     if (Array.isArray(value)) {
-      for (const item of value) walk(item, depth + 1)
+      for (const item of value) walk(item, depth + 1, false)
       return
     }
     const rec = value as Record<string, unknown>
-    if (rec.items !== undefined) {
-      if (rec.type !== 'array') rec.type = 'array'
-      if (!isPlainObj(rec.items) || Object.keys(rec.items).length === 0) rec.items = { type: 'string' }
-    } else if (rec.type === 'array') {
-      rec.items = { type: 'string' }
+    if (!isSchemaMap) {
+      if (rec.items !== undefined) {
+        if (rec.type !== 'array') rec.type = 'array'
+        if (!isPlainObj(rec.items) || Object.keys(rec.items).length === 0) rec.items = { type: 'string' }
+      } else if (rec.type === 'array') {
+        rec.items = { type: 'string' }
+      }
     }
-    for (const v of Object.values(rec)) walk(v, depth + 1)
+    for (const [k, v] of Object.entries(rec)) {
+      walk(v, depth + 1, !isSchemaMap && SCHEMA_MAP_KEYS.has(k))
+    }
   }
-  walk(node, 0)
+  walk(node, 0, false)
   return node
 }
 
@@ -326,13 +339,66 @@ function trimDescriptions(node: unknown, maxLen: number): unknown {
 }
 
 /**
- * Sanitize every tool's schema, attach `_meta: { 'antigravity/alwaysLoad': true }`,
- * and progressively trim verbose descriptions if the serialized toolbox exceeds
+ * Drop `description`/`title` from every NESTED schema node while keeping the
+ * tool's own description and the top-level schema description (issue #215).
+ *
+ * A 194-tool SDK spends most of its bytes on per-property prose; the model still
+ * gets each parameter's name, type, enum and `required`, plus the tool-level
+ * description, so this stage recovers far more budget than trimming every
+ * description to a stub — and it costs no tool (nothing is ever dropped).
+ */
+export function stripNestedDescriptions(node: unknown, depth = 0): unknown {
+  if (!isPlainObj(node)) return node;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (depth > 0 && (k === 'description' || k === 'title')) continue;
+    if (k === 'properties' && isPlainObj(v)) {
+      const nextProps: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(v)) nextProps[pk] = stripNestedDescriptions(pv, depth + 1);
+      out[k] = nextProps;
+    } else if (isPlainObj(v)) {
+      out[k] = stripNestedDescriptions(v, depth + 1);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+/** Serialized UTF-8 byte length of one tool's name, description and schema as agy caches it. */
+export function estimateToolWireBytes(tool: McpToolDef): number {
+  return Buffer.byteLength(
+    JSON.stringify({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+    }),
+    'utf8',
+  )
+}
+
+function applyAlwaysLoadPolicy(tools: readonly McpToolDef[], alwaysLoadMaxBytes: number): McpToolDef[] {
+  const cap = Number.isFinite(alwaysLoadMaxBytes) && alwaysLoadMaxBytes > 0 ? Math.floor(alwaysLoadMaxBytes) : 0
+  return tools.map((t) => {
+    if (cap === 0 || estimateToolWireBytes(t) <= cap) {
+      return { ...t, _meta: { ...AGY_ALWAYS_LOAD_META, ...(t._meta ?? {}) } }
+    }
+    const { ['antigravity/alwaysLoad']: _dropped, ...restMeta } = t._meta ?? {}
+    const { _meta: _prevMeta, ...restTool } = t
+    return Object.keys(restMeta).length > 0 ? { ...restTool, _meta: restMeta } : restTool
+  })
+}
+
+/**
+ * Sanitize every tool's schema, attach `_meta: { 'antigravity/alwaysLoad': true }`
+ * (optionally omitting it for tools above `alwaysLoadMaxBytes` when > 0), and
+ * progressively trim verbose descriptions if the serialized toolbox exceeds
  * `maxTokens` (default 18,000, safely under agy's 20,000 hard drop ceiling).
  */
 export function prepareMcpTools(
   rawTools: readonly McpToolDef[],
   maxTokens = AGY_MCP_SAFE_TOKEN_BUDGET,
+  alwaysLoadMaxBytes = 0,
 ): McpToolDef[] {
   let tools: McpToolDef[] = rawTools.map((t) => ({
     ...t,
@@ -343,11 +409,17 @@ export function prepareMcpTools(
     _meta: { ...AGY_ALWAYS_LOAD_META, ...(t._meta ?? {}) },
   }))
 
-  if (estimateMcpToolsTokens(tools) <= maxTokens) return tools
+  if (estimateMcpToolsTokens(tools) <= maxTokens) return applyAlwaysLoadPolicy(tools, alwaysLoadMaxBytes)
 
   // Stage 1: strip `title` fields across schemas
   tools = tools.map((t) => ({ ...t, inputSchema: stripTitles(t.inputSchema) as Record<string, unknown> }))
-  if (estimateMcpToolsTokens(tools) <= maxTokens) return tools
+  if (estimateMcpToolsTokens(tools) <= maxTokens) return applyAlwaysLoadPolicy(tools, alwaysLoadMaxBytes)
+
+  // Stage 1b: drop nested property prose, keep the tool + top-level descriptions
+  // (issue #215). Recovers much more than stubbing every description, and the
+  // parameters keep their names, types, enums and `required`.
+  tools = tools.map((t) => ({ ...t, inputSchema: stripNestedDescriptions(t.inputSchema) as Record<string, unknown> }))
+  if (estimateMcpToolsTokens(tools) <= maxTokens) return applyAlwaysLoadPolicy(tools, alwaysLoadMaxBytes)
 
   // Stage 2: progressive description trimming (never drops any tool!)
   const caps = [320, 180, 100, 60, 32]
@@ -357,10 +429,10 @@ export function prepareMcpTools(
       description: t.description.length > cap ? t.description.slice(0, cap - 1).trimEnd() + '…' : t.description,
       inputSchema: trimDescriptions(t.inputSchema, cap) as Record<string, unknown>,
     }))
-    if (estimateMcpToolsTokens(tools) <= maxTokens) return tools
+    if (estimateMcpToolsTokens(tools) <= maxTokens) return applyAlwaysLoadPolicy(tools, alwaysLoadMaxBytes)
   }
 
-  return tools
+  return applyAlwaysLoadPolicy(tools, alwaysLoadMaxBytes)
 }
 
 /** Extract MCP-compatible content blocks (text + image) when a tool returns image blocks. */

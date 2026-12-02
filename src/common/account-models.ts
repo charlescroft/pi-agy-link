@@ -2,7 +2,7 @@
 // Reconciles each account's real discovered catalog (`agy models`) or raw REST
 // quota breakdown into a clean, deduplicated list without effort-tier duplicates
 // or internal `-sonar` / `-image` / bare `-tiered` noise.
-import { argonSharesGoogleGroup, modelFamilyOf, type ManagedAccount, type ModelFamily, type ModelQuotaInfo } from './pool-types.ts'
+import { effectiveFamilyQuota, modelFamilyOf, type ManagedAccount, type ModelFamily, type ModelQuotaInfo } from './pool-types.ts'
 import { normalizeEfforts, splitEffortSuffix } from './reasoning.ts'
 
 export interface AccountModelCatalogItem {
@@ -133,9 +133,7 @@ function projectFromAuthoritativeCatalog(
 
     let stats = pickQuotaStats(matched)
     if (stats.remainingFraction === undefined && !stats.resetTime) {
-      // Family-level fallback reads this model's own family row, or the shared
-      // Gemini group row when the backend explicitly lists Argon inside it.
-      const bucket = acc.quotas?.[family] ?? (family === 'argon' && argonSharesGoogleGroup(acc) ? acc.quotas?.google : undefined)
+      const bucket = effectiveFamilyQuota(acc, family)
       const frac = typeof bucket?.remainingFraction === 'number'
         ? bucket.remainingFraction
         : typeof bucket?.weeklyFraction === 'number'
@@ -226,4 +224,36 @@ export function buildAccountModelRows(
     return projectFromAuthoritativeCatalog(acc, catalogModels)
   }
   return projectFromQuotaFallback(acc)
+}
+
+/**
+ * Whether an account has access to a given secondary quota family
+ * (`anthropic` / `openai`). When the account's own discovered `agy models`
+ * catalog is available, it is authoritative — stale cached quota buckets
+ * (`updateAccountQuotas` only merges), mirrored third-party buckets, or
+ * leftover cooldowns must not override it. Otherwise falls back to cached
+ * quota buckets and active cooldowns.
+ */
+export function accountHasFamilyAccess(
+  acc: ManagedAccount,
+  family: 'anthropic' | 'openai',
+  catalogModels?: readonly Pick<AccountModelCatalogItem, 'id'>[],
+  now = Date.now(),
+): boolean {
+  if (Array.isArray(catalogModels) && catalogModels.length > 0) {
+    return catalogModels.some((m) => modelFamilyOf(m.id) === family)
+  }
+  if (acc.quotas?.[family] !== undefined) return true
+  const cd = acc.cooldowns?.[family]
+  if (cd && cd.cooldownUntil > now) return true
+  // "No access" needs evidence that this account was ever asked: a quota refresh
+  // that stored buckets, a cooldown it once served, or an answer from model
+  // discovery. A freshly added account has none of these — the poll has not run
+  // yet — and hiding the expand entry there would remove the very control a user
+  // opens to look (it comes back on its own once any of them lands).
+  const everAsked =
+    (acc.quotas !== undefined && Object.keys(acc.quotas).length > 0) ||
+    (acc.cooldowns !== undefined && Object.keys(acc.cooldowns).length > 0) ||
+    Array.isArray(catalogModels)
+  return !everAsked
 }

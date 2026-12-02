@@ -43,6 +43,17 @@ export const GLOBAL_CSS = `${MODAL_CSS}
 	--agy-text-btn-primary: #ffffff;
 	--agy-text-window-label: #2563eb;
 
+	/* Account & indicator status tokens */
+	--agy-status-ok: #10b981;
+	--agy-status-warn: #f59e0b;
+	--agy-status-err: #ef4444;
+	--agy-status-muted: #64748b;
+	--agy-status-warm: #f97316;
+	--agy-auth-review-text: #b45309;
+	--agy-auth-review-border: #fcd34d;
+	--agy-auth-review-bg: rgba(245, 158, 11, 0.14);
+	--agy-auth-err-border: #fca5a5;
+
 	--agy-shadow-card: 0 1px 3px rgba(0, 0, 0, 0.05);
 	--agy-shadow-card-hover: 0 4px 12px rgba(0, 0, 0, 0.08);
 	--agy-shadow-card-primary: 0 0 0 1px #3b82f6, 0 4px 14px rgba(37, 99, 235, 0.12);
@@ -164,6 +175,17 @@ body.dark,
 	--agy-text-btn-primary: #ffffff;
 	--agy-text-window-label: #93c5fd;
 
+	/* Account & indicator status tokens */
+	--agy-status-ok: #34d399;
+	--agy-status-warn: #fbbf24;
+	--agy-status-err: #f87171;
+	--agy-status-muted: #94a3b8;
+	--agy-status-warm: #fb923c;
+	--agy-auth-review-text: #fde68a;
+	--agy-auth-review-border: #d97706;
+	--agy-auth-review-bg: rgba(245, 158, 11, 0.18);
+	--agy-auth-err-border: #ef4444;
+
 	--agy-shadow-card: 0 2px 8px rgba(0, 0, 0, 0.3);
 	--agy-shadow-card-hover: 0 6px 16px rgba(0, 0, 0, 0.4);
 	--agy-shadow-card-primary: 0 0 16px rgba(59, 130, 246, 0.25);
@@ -270,9 +292,10 @@ body.dark,
 	border-radius: 50%;
 }
 .agy-card-hover {
+	contain: layout style;
 	transition: border-color 0.12s ease;
 }
-.agy-card-hover:hover {
+html:not(.agy-scrolling) .agy-card-hover:hover {
 	border-color: var(--agy-border-card-primary, #3b82f6) !important;
 }
 

@@ -85,6 +85,22 @@ test('non-consumable failure with partial text, and unclassified output', () => 
   assert.deepEqual(d.calls, [])
   assert.equal(settleRunFailure(d.pool, account, 'google', undefined, facts('boom')), null)
   assert.equal(settleRunFailure(d.pool, account, 'google', undefined, { rawErr: '', resultText: 'ok', resultOk: true, text: 'ok' }), null)
+
+  // ok=true upstream transient banner returns transient without mutating pool
+  const netBanner = '⚠ There was a network issue connecting to the server, please try again.'
+  assert.deepEqual(
+    settleRunFailure(d.pool, account, 'google', undefined, { rawErr: '', resultText: netBanner, resultOk: true, text: netBanner }),
+    { kind: 'transient', error: netBanner },
+  )
+  assert.deepEqual(d.calls, [])
+
+  // ok=true deterministic license banner returns non_consumable without mutating pool
+  const licBanner = '⚠ You do not have a valid license of this product. (#3501)'
+  assert.deepEqual(
+    settleRunFailure(d.pool, account, 'google', undefined, { rawErr: '', resultText: licBanner, resultOk: true, text: licBanner }),
+    { kind: 'non_consumable', error: licBanner },
+  )
+  assert.deepEqual(d.calls, [])
 })
 
 test('settleSlotUnavailable: quarantine, except a primary-reassert failure on a secondary', () => {
@@ -94,4 +110,13 @@ test('settleSlotUnavailable: quarantine, except a primary-reassert failure on a 
   const primary = { id: 'acc_primary', dir: '', systemHome: true } as unknown as ManagedAccount
   settleSlotUnavailable(d.pool, primary, 'google', undefined, new SlotUnavailableError('z', 'primary'))
   assert.deepEqual(d.names(), ['markAuthRequired', 'advanceAccount', 'markAuthRequired'])
+})
+
+test('settleRunFailure classifies transport/network errors as transient without mutating pool', () => {
+  const d = poolDouble()
+  const out1 = settleRunFailure(d.pool, account, 'google', undefined, facts('fetch failed: ECONNRESET socket hang up'))
+  assert.equal(out1?.kind, 'transient')
+  const out2 = settleRunFailure(d.pool, account, 'google', undefined, facts('upstream error: 502 Bad Gateway'))
+  assert.equal(out2?.kind, 'transient')
+  assert.deepEqual(d.calls, [])
 })

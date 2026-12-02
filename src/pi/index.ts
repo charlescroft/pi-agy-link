@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
 import { createHostServices } from '../host/services.ts'
@@ -255,6 +256,15 @@ function buildWidgetState(services: ReturnType<typeof createHostServices>): AgyW
       modelApiMaxRetries: Number(cfg.modelApiMaxRetries ?? 3),
       slimPromptRules: cfg.slimPromptRules !== false,
       promptMaxBytes: Number(cfg.promptMaxBytes ?? 150000),
+      nativeSubagents: cfg.nativeSubagents !== false,
+      macFileAuthOnly: Boolean(cfg.macFileAuthOnly),
+      poolResetWaitMs: Number(cfg.poolResetWaitMs ?? 900000),
+      addDirs: Array.isArray(cfg.addDirs) ? [...cfg.addDirs] : [],
+      mcpSchemaDoctor: cfg.mcpSchemaDoctor !== false,
+      mcpAlwaysLoadMaxBytes: Number(cfg.mcpAlwaysLoadMaxBytes ?? 0),
+      respectExternalSignIn: cfg.respectExternalSignIn !== false,
+      showOrchestration: cfg.showOrchestration !== false,
+      scheduleReleaseSeconds: Number(cfg.scheduleReleaseSeconds ?? 10),
       transport: cfg.transport || 'acp',
       acpActiveProcesses: Number(acpSt.activeProcesses ?? 0),
       acpSessions: Number(acpSt.sessions ?? 0),
@@ -1193,12 +1203,17 @@ export default function (pi: ExtensionAPI): void {
       if (sub === 'mode' && rest[0]) {
         const mode = rest[0].toLowerCase()
         if (mode !== 'sequential' && mode !== 'round-robin') {
-          emitOutput(ctx, 'Usage: /agy mode <sequential|round-robin>', 'error')
+          emitOutput(ctx, 'Usage: /agy mode <sequential>', 'error')
           return
         }
-        services.pool.setMode(mode)
+        services.pool.setMode('sequential')
         publishAgyUi(ctx, services)
-        emitOutput(ctx, `Pool rotation mode set to ${mode}`)
+        emitOutput(
+          ctx,
+          mode === 'round-robin'
+            ? 'Pool rotation mode set to sequential (round-robin retired in favor of strict single-account lock)'
+            : 'Pool rotation mode set to sequential',
+        )
         return
       }
       if (sub === 'proxy-global') {
@@ -1342,6 +1357,209 @@ export default function (pi: ExtensionAPI): void {
         services.setOverride('promptMaxBytes', bytes)
         publishAgyUi(ctx, services)
         emitOutput(ctx, `promptMaxBytes set to ${bytes} bytes`)
+        return
+      }
+      if (sub === 'native-subagents' || sub === 'subagents') {
+        const val = (rest[0] || '').trim().toLowerCase()
+        if (!val || val === 'status' || val === 'show') {
+          emitOutput(ctx, `Native subagents: ${services.getConfig().nativeSubagents ? 'on' : 'off'} (usage: /agy native-subagents <on|off>)`)
+          return
+        }
+        if (val !== 'on' && val !== 'off' && val !== 'true' && val !== 'false') {
+          emitOutput(ctx, 'Usage: /agy native-subagents <on|off|status>', 'error')
+          return
+        }
+        const on = val === 'on' || val === 'true'
+        services.setOverride('nativeSubagents', on)
+        publishAgyUi(ctx, services)
+        emitOutput(ctx, `Native subagents ${on ? 'enabled' : 'disabled'}`)
+        return
+      }
+      if (sub === 'mac-file-auth') {
+        const val = (rest[0] || '').trim().toLowerCase()
+        if (!val || val === 'status' || val === 'show') {
+          emitOutput(ctx, `macFileAuthOnly: ${services.getConfig().macFileAuthOnly ? 'on' : 'off'} (usage: /agy mac-file-auth <on|off>)`)
+          return
+        }
+        if (val !== 'on' && val !== 'off' && val !== 'true' && val !== 'false') {
+          emitOutput(ctx, 'Usage: /agy mac-file-auth <on|off|status>', 'error')
+          return
+        }
+        const on = val === 'on' || val === 'true'
+        services.setOverride('macFileAuthOnly', on)
+        publishAgyUi(ctx, services)
+        emitOutput(ctx, `macFileAuthOnly ${on ? 'enabled' : 'disabled'}`)
+        return
+      }
+      if (sub === 'pool-reset-wait') {
+        const rawVal = (rest[0] || '').trim().toLowerCase()
+        if (!rawVal || rawVal === 'status' || rawVal === 'show') {
+          const cur = Number(services.getConfig().poolResetWaitMs ?? 900000)
+          emitOutput(ctx, `poolResetWaitMs: ${cur === 0 ? '0 (disabled)' : `${cur}ms (${Math.round(cur / 60000)}m)`} (usage: /agy pool-reset-wait <ms|15m|0|default>)`)
+          return
+        }
+        if (rawVal === 'default' || rawVal === 'reset') {
+          services.setOverride('poolResetWaitMs', 15 * 60_000)
+          publishAgyUi(ctx, services)
+          emitOutput(ctx, 'poolResetWaitMs reset to default (900000ms / 15m)')
+          return
+        }
+        if (rawVal === 'off' || rawVal === '0') {
+          services.setOverride('poolResetWaitMs', 0)
+          publishAgyUi(ctx, services)
+          emitOutput(ctx, 'poolResetWaitMs disabled (0)')
+          return
+        }
+        const m = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/i.exec(rawVal)
+        if (!m) {
+          emitOutput(ctx, 'Usage: /agy pool-reset-wait <ms|30s|15m|1h|0|default>', 'error')
+          return
+        }
+        const base = Number(m[1])
+        const unit = (m[2] || 'ms').toLowerCase()
+        const ms = Math.round(
+          unit === 'h' ? base * 3_600_000 : unit === 'm' ? base * 60_000 : unit === 's' ? base * 1_000 : base,
+        )
+        if (!Number.isFinite(ms) || ms < 0 || ms > 3_600_000) {
+          emitOutput(ctx, 'poolResetWaitMs must be between 0 and 3600000ms (1h)', 'error')
+          return
+        }
+        services.setOverride('poolResetWaitMs', ms)
+        publishAgyUi(ctx, services)
+        emitOutput(ctx, `poolResetWaitMs set to ${ms}ms`)
+        return
+      }
+      if (sub === 'add-dir' || sub === 'add-dirs') {
+        const action = (rest[0] || 'list').trim().toLowerCase()
+        const current = [...(services.getConfig().addDirs ?? [])]
+        if (action === 'list' || action === 'status' || action === 'show') {
+          emitOutput(ctx, current.length === 0 ? 'addDirs: (none)' : `addDirs:\n${current.map((d) => `- ${d}`).join('\n')}`)
+          return
+        }
+        if (action === 'clear' || action === 'reset') {
+          services.setOverride('addDirs', [])
+          publishAgyUi(ctx, services)
+          emitOutput(ctx, 'Cleared all addDirs')
+          return
+        }
+        if (action === 'add') {
+          const target = rest.slice(1).join(' ').replace(/^(['"])(.*)\1$/, '$2').trim()
+          if (!target || !isAbsolute(target) || /[\r\n\0]/.test(target)) {
+            emitOutput(ctx, 'Usage: /agy add-dir add <absolute-path>', 'error')
+            return
+          }
+          if (!current.includes(target)) {
+            services.setOverride('addDirs', [...current, target])
+            publishAgyUi(ctx, services)
+          }
+          emitOutput(ctx, `Added directory to addDirs: ${target}`)
+          return
+        }
+        if (action === 'remove' || action === 'rm' || action === 'del') {
+          const target = rest.slice(1).join(' ').replace(/^(['"])(.*)\1$/, '$2').trim()
+          if (!target) {
+            emitOutput(ctx, 'Usage: /agy add-dir remove <path>', 'error')
+            return
+          }
+          const next = current.filter((d) => d !== target)
+          if (next.length === current.length) {
+            emitOutput(ctx, `Directory not found in addDirs: ${target}`, 'error')
+            return
+          }
+          services.setOverride('addDirs', next)
+          publishAgyUi(ctx, services)
+          emitOutput(ctx, `Removed directory from addDirs: ${target}`)
+          return
+        }
+        emitOutput(ctx, 'Usage: /agy add-dir <list|add <absPath>|remove <path>|clear>', 'error')
+        return
+      }
+      if (sub === 'mcp-schema-doctor') {
+        const val = (rest[0] || '').trim().toLowerCase()
+        if (!val || val === 'status' || val === 'show') {
+          emitOutput(ctx, `mcpSchemaDoctor: ${services.getConfig().mcpSchemaDoctor ? 'on' : 'off'} (usage: /agy mcp-schema-doctor <on|off>)`)
+          return
+        }
+        if (val !== 'on' && val !== 'off' && val !== 'true' && val !== 'false') {
+          emitOutput(ctx, 'Usage: /agy mcp-schema-doctor <on|off|status>', 'error')
+          return
+        }
+        const on = val === 'on' || val === 'true'
+        services.setOverride('mcpSchemaDoctor', on)
+        publishAgyUi(ctx, services)
+        emitOutput(ctx, `mcpSchemaDoctor ${on ? 'enabled' : 'disabled'}`)
+        return
+      }
+      if (sub === 'mcp-always-load-max-bytes') {
+        const rawVal = (rest[0] || '').trim().toLowerCase()
+        if (!rawVal || rawVal === 'status' || rawVal === 'show') {
+          const cur = Number(services.getConfig().mcpAlwaysLoadMaxBytes ?? 0)
+          emitOutput(ctx, `mcpAlwaysLoadMaxBytes: ${cur === 0 ? '0 (unlimited)' : `${cur} bytes`} (usage: /agy mcp-always-load-max-bytes <bytes|0>)`)
+          return
+        }
+        const n = rawVal === 'off' || rawVal === 'unlimited' || rawVal === 'default' ? 0 : Number(rawVal)
+        if (!Number.isInteger(n) || n < 0 || n > 1_000_000) {
+          emitOutput(ctx, 'Usage: /agy mcp-always-load-max-bytes <0..1000000>', 'error')
+          return
+        }
+        services.setOverride('mcpAlwaysLoadMaxBytes', n)
+        publishAgyUi(ctx, services)
+        emitOutput(ctx, n === 0 ? 'mcpAlwaysLoadMaxBytes disabled (0)' : `mcpAlwaysLoadMaxBytes set to ${n} bytes`)
+        return
+      }
+      if (sub === 'respect-external-signin') {
+        const val = (rest[0] || '').trim().toLowerCase()
+        if (!val || val === 'status' || val === 'show') {
+          emitOutput(ctx, `respectExternalSignIn: ${services.getConfig().respectExternalSignIn ? 'on' : 'off'} (usage: /agy respect-external-signin <on|off>)`)
+          return
+        }
+        if (val !== 'on' && val !== 'off' && val !== 'true' && val !== 'false') {
+          emitOutput(ctx, 'Usage: /agy respect-external-signin <on|off|status>', 'error')
+          return
+        }
+        const on = val === 'on' || val === 'true'
+        services.setOverride('respectExternalSignIn', on)
+        publishAgyUi(ctx, services)
+        emitOutput(ctx, `respectExternalSignIn ${on ? 'enabled' : 'disabled'}`)
+        return
+      }
+      if (sub === 'show-orchestration') {
+        const val = (rest[0] || '').trim().toLowerCase()
+        if (!val || val === 'status' || val === 'show') {
+          emitOutput(ctx, `showOrchestration: ${services.getConfig().showOrchestration ? 'on' : 'off'} (usage: /agy show-orchestration <on|off>)`)
+          return
+        }
+        if (val !== 'on' && val !== 'off' && val !== 'true' && val !== 'false') {
+          emitOutput(ctx, 'Usage: /agy show-orchestration <on|off|status>', 'error')
+          return
+        }
+        const on = val === 'on' || val === 'true'
+        services.setOverride('showOrchestration', on)
+        publishAgyUi(ctx, services)
+        emitOutput(ctx, `showOrchestration ${on ? 'enabled' : 'disabled'}`)
+        return
+      }
+      if (sub === 'schedule-release') {
+        const rawVal = (rest[0] || '').trim().toLowerCase()
+        if (!rawVal || rawVal === 'status' || rawVal === 'show') {
+          const cur = Number(services.getConfig().scheduleReleaseSeconds ?? 10)
+          emitOutput(ctx, `scheduleReleaseSeconds: ${cur}s (usage: /agy schedule-release <seconds|0|default>)`)
+          return
+        }
+        if (rawVal === 'default' || rawVal === 'reset') {
+          services.setOverride('scheduleReleaseSeconds', 10)
+          publishAgyUi(ctx, services)
+          emitOutput(ctx, 'scheduleReleaseSeconds reset to default (10s)')
+          return
+        }
+        const n = rawVal === 'off' ? 0 : Number(rawVal)
+        if (!Number.isInteger(n) || n < 0 || n > 600) {
+          emitOutput(ctx, 'Usage: /agy schedule-release <0..600|default>', 'error')
+          return
+        }
+        services.setOverride('scheduleReleaseSeconds', n)
+        publishAgyUi(ctx, services)
+        emitOutput(ctx, `scheduleReleaseSeconds set to ${n}s`)
         return
       }
       if (sub === 'plugin' && rest[0] && rest[1]) {

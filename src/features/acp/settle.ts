@@ -4,7 +4,16 @@
 // Split out of ./run-attempt.ts to keep that file inside the size budget; the
 // semantics are unchanged.
 import type { ManagedAccount, ModelFamily } from '../../common/pool-types.ts'
-import { Err } from '../../common/types.ts'
+import {
+  Err,
+  extractAgyFailureBanner,
+  failureBannerAfter,
+  isAgyFailureBanner,
+  isTransientUpstreamBanner,
+  sleepWithAbort,
+  TrailingBannerTracker,
+  transientRetryDelayMs,
+} from '../../common/types.ts'
 import type { RunRecording } from '../../host/recording.ts'
 import type { RunOutcome } from '../../host/runner.ts'
 import { createAttemptRecorder, type AttemptDeps, type AttemptInput, type AttemptSlot } from '../../provider/attempt.ts'
@@ -12,11 +21,19 @@ import type { AttemptFailure } from '../../provider/failure.ts'
 import { finalizeAttempt } from '../../provider/finalize.ts'
 import type { LiveQuotaFailoverState } from '../../provider/quota-failover.ts'
 import type { AcpProcess } from './client.ts'
+import type { AcpSessionPool } from './pool.ts'
 import type { acpPromptResultToAgyEvent } from './protocol.ts'
+import { firstLine } from './turn-format.ts'
+
+export { extractAgyFailureBanner, failureBannerAfter, isAgyFailureBanner, isTransientUpstreamBanner, sleepWithAbort, TrailingBannerTracker }
 
 const INVALID_OUTPUT_RE = /model produced invalid output/i
-const AGY_INFRA_BANNER =
-  /(failed to construct executor|plan model not specified|failed to fetch user info|proxyconnect|failed to construct (?:the )?executor)/i
+export interface AcpPromptFlags {
+  sawText: boolean
+  sawThinking: boolean
+  sawTools: boolean
+  sawRealOutput: boolean
+}
 
 /**
  * True when an ACP prompt ended with either an empty thinking-only turn (no
@@ -33,12 +50,63 @@ export function shouldSelfHealAcpResult(
   return resEv.ok && !flags.sawText && flags.sawThinking && resEv.response.trim() === ''
 }
 
-/** Recognise agy's own 1-2 line infrastructure banners sent as end_turn text. */
-export function isAgyFailureBanner(text: string): boolean {
-  const body = text.trim()
-  if (body === '') return false
-  const lines = body.split('\n').filter((l) => l.trim() !== '')
-  return lines.length <= 2 && AGY_INFRA_BANNER.test(body)
+export const MAX_ACP_MID_TURN_TRANSIENT_RETRIES = 2
+
+/** Delay (ms) before retrying a mid-turn transient upstream banner on the same ACP session. */
+export const transientAcpRetryDelayMs = transientRetryDelayMs
+
+/** Inspect both streamed trailing banner and result envelope for a failure banner. */
+export function extractTrailingAcpBanner(
+  streamBanner: string | null,
+  resEv: ReturnType<typeof acpPromptResultToAgyEvent>,
+): string | null {
+  if (streamBanner !== null) return streamBanner
+  if (resEv.kind !== 'result') return null
+  const fromResp = extractAgyFailureBanner(resEv.response)
+  if (fromResp !== undefined) return fromResp
+  if (resEv.error && isAgyFailureBanner(resEv.error)) return resEv.error
+  return null
+}
+
+/**
+ * Bounded same-session recovery for empty thinking-only turns, invalid output,
+ * and mid-turn transient upstream banners after real progress has already run.
+ */
+export async function recoverAcpPromptResult(opts: {
+  deps: AttemptDeps
+  input: AttemptInput
+  sid: string
+  initialResEv: ReturnType<typeof acpPromptResultToAgyEvent>
+  banners: TrailingBannerTracker
+  flags: AcpPromptFlags | (() => AcpPromptFlags)
+  canRetryTurn: () => boolean
+  nudgeAndRefresh: () => Promise<ReturnType<typeof acpPromptResultToAgyEvent>>
+}): Promise<{ resEv: ReturnType<typeof acpPromptResultToAgyEvent>; selfHealed: boolean; danglingBanner: string | null }> {
+  const readFlags = () => (typeof opts.flags === 'function' ? opts.flags() : opts.flags)
+  let resEv = opts.initialResEv
+  let selfHealed = false
+  if (opts.canRetryTurn() && shouldSelfHealAcpResult(resEv, readFlags())) {
+    selfHealed = true
+    opts.deps.log?.(`acp self-heal: retrying empty/invalid model output on same session ${opts.sid}`)
+    resEv = await opts.nudgeAndRefresh()
+  }
+  let transientRetries = 0
+  let danglingBanner = extractTrailingAcpBanner(opts.banners.current, resEv)
+  while (
+    transientRetries < MAX_ACP_MID_TURN_TRANSIENT_RETRIES &&
+    readFlags().sawRealOutput &&
+    danglingBanner !== null &&
+    isTransientUpstreamBanner(danglingBanner) &&
+    opts.canRetryTurn()
+  ) {
+    transientRetries += 1
+    opts.deps.log?.(`acp mid-turn transient retry (${transientRetries}/${MAX_ACP_MID_TURN_TRANSIENT_RETRIES}): ${firstLine(danglingBanner)}`)
+    await sleepWithAbort(transientAcpRetryDelayMs(transientRetries), opts.input.signal)
+    if (!opts.canRetryTurn()) break
+    resEv = await opts.nudgeAndRefresh()
+    danglingBanner = extractTrailingAcpBanner(opts.banners.current, resEv)
+  }
+  return { resEv, selfHealed, danglingBanner }
 }
 
 export interface AcpPromptOutcome {
@@ -130,6 +198,8 @@ export async function settleAcpOutcome(opts: {
     model: input.model,
     activeModel: input.activeModel,
     superseded: deps.isSuperseded(input.sessionKey, rec),
+    systemWatermarks: input.systemWatermarks,
+    acpResultUsage: true,
     newlySentImageIds: input.newlySentImageIds,
     rawErrText,
     runLogText,
@@ -148,6 +218,7 @@ export async function settleAcpOutcome(opts: {
 
 /** Settle the attempt and release everything the ACP path borrowed. */
 export async function finishAcpAttempt(opts: {
+  pool?: AcpSessionPool
   deps: AttemptDeps
   input: AttemptInput
   recorder: ReturnType<typeof createAttemptRecorder>
@@ -156,7 +227,7 @@ export async function finishAcpAttempt(opts: {
   sid: string
   result: AcpPromptOutcome
 }): Promise<void> {
-  const { deps, input, recorder, slot, proc, sid, result } = opts
+  const { pool, deps, input, recorder, slot, proc, sid, result } = opts
   const { sessionKey } = input
   try {
     await settleAcpOutcome({
@@ -188,6 +259,10 @@ export async function finishAcpAttempt(opts: {
       void proc.closeSession(sid)
     }
     if (!input.isAux && sessionKey !== '') {
+      const superseded = deps.isSuperseded(sessionKey, recorder.rec)
+      if (!superseded) {
+        pool?.noteAttemptSettled(sid, sessionKey, recorder.rec, recorder.rec.accountHome)
+      }
       deps.backgroundObserver?.onAttemptSettled?.({
         sessionKey,
         conversationId: sid,
@@ -195,7 +270,7 @@ export async function finishAcpAttempt(opts: {
         transport: 'acp',
         recording: recorder.rec,
         failure: result.failure,
-        superseded: deps.isSuperseded(sessionKey, recorder.rec),
+        superseded,
         acpProcess: proc,
         acpSessionId: sid,
       })

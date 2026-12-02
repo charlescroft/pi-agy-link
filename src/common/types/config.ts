@@ -1,6 +1,6 @@
 // Plugin identity, the user-facing config shape, and its defaults.
 
-import { DEFAULT_FALLBACK_MODELS, PREFERRED_CLAUDE, PREFERRED_GEMINI_FLASH, type FallbackModelDef } from '../model-lineup.ts'
+import { DEFAULT_FALLBACK_MODELS, PREFERRED_CLAUDE, PREFERRED_GEMINI_HYDROGEN, type FallbackModelDef } from '../model-lineup.ts'
 
 export const PROVIDER_ID = 'antigravity'
 export const PLUGIN_ID = 'agy-link'
@@ -88,8 +88,14 @@ export interface PluginConfig {
    * kill them on exit). Only processes whose parent is already dead are killed.
    */
   reapOrphanMcp: boolean
-  /** Preserve a newer external standalone AGY sign-in in the Windows credential slot instead of overwriting it (#145). */
+  /** Preserve a newer external standalone AGY sign-in in the Windows credential slot instead of overwriting it (#145, default: true). */
   respectExternalSignIn: boolean
+  /**
+   * macOS opt-in: use file-based isolated pool credentials exclusively and skip
+   * all macOS `security` Keychain calls so SecurityAgent never prompts for the
+   * login keychain password. Disables system-HOME primary account login/activation.
+   */
+  macFileAuthOnly: boolean
   maxConcurrent: number
   contextWindowDefault: number
   maxTokensDefault: number
@@ -165,6 +171,8 @@ export interface PluginConfig {
   compactionMaxChars: number
   /** Lock the working directory for agy spawns; empty string = process.cwd(). */
   workspaceRoot: string
+  /** Extra directories always granted to agy (`--add-dir` / ACP `additionalDirectories`). */
+  addDirs: readonly string[]
   fallbackModels: readonly FallbackModelDef[]
   /**
    * Model ids hidden from the DSH model picker (deny-list: anything not
@@ -191,6 +199,8 @@ export interface PluginConfig {
   mediaMaxImages: number
   /** Experimental: expose DSH tools to agy over a local MCP bridge. */
   mcpBridge: boolean
+  /** Protect third-party MCP servers by auto-wrapping invalid array JSON Schemas (independent of mcpBridge, default: true). */
+  mcpSchemaDoctor: boolean
   mcpBridgeScope: 'all' | 'host-only'
   /** Where the bridge publishes its MCP entry. `agy` 1.4+ only reads the global registry. */
   mcpConfigScope: 'global' | 'workspace' | 'both'
@@ -198,6 +208,12 @@ export interface PluginConfig {
   mcpConfigPath: string
   /** Comma-separated tool-name allowlist for the MCP bridge (empty = all non-internal). */
   mcpToolAllowlist: string
+  /**
+   * Opt-in per-tool wire-byte cap for `antigravity/alwaysLoad` (0 = disabled, default).
+   * When > 0, bridged tools whose serialized definition exceeds this cap omit
+   * `antigravity/alwaysLoad` so agy keeps them lazy instead of dropping them.
+   */
+  mcpAlwaysLoadMaxBytes: number
   /** Maximum requests allowed per minute across all sessions (0 = disabled). */
   rateLimitPerMinute: number
   /** Automatically fallback to available lower-tier model if active model is exhausted. */
@@ -208,6 +224,13 @@ export interface PluginConfig {
   disableTelemetry: boolean
   /** Background quota polling interval in ms (default 60 min; clamped >= 60s). Lower = more risk-control exposure. */
   quotaPollIntervalMs: number
+  /**
+   * Upper bound (ms) on waiting for a temporarily drained pool's next reset
+   * (quota window or cooldown) before an account is picked again. A reset
+   * further away than this still fails the call, reporting the real state and
+   * the earliest-reset time. 0 restores the legacy fail-fast path.
+   */
+  poolResetWaitMs: number
   /**
    * Fetch quota statistics via official `agy -p /usage` CLI execution instead
    * of direct Node.js REST calls to Google internal endpoints (default: true).
@@ -309,6 +332,18 @@ export interface PluginConfig {
    */
   showTranslateAction: boolean
   /**
+   * Show multi-agent Orchestration UI & orchestrator models/controls (default: true).
+   * Set false to hide the header 编排 button, right sidebar Orchestration tab,
+   * orchestrator model settings, and `gemini-pro-orchestrator*` picker entries (#258).
+   */
+  showOrchestration: boolean
+  /**
+   * Allow AGY's native subagent tools and header counter (default: true).
+   * Set false to prohibit native subagents (`invoke_subagent`, `define_subagent`,
+   * `manage_subagents`, `browser_subagent`) and hide the header subagent pill (#258).
+   */
+  nativeSubagents: boolean
+  /**
    * Show the union of models supported by every enabled pool account in the
    * picker (default: false = strict single-account isolation). Opt-in so a
    * multi-account user can pick a model owned by another account and let
@@ -357,6 +392,13 @@ export interface PluginConfig {
   backgroundWakeupTtlMinutes: number
   /** Max automatic background wakeups per session between real human turns (default 12). */
   backgroundWakeupMaxPerSession: number
+  /**
+   * Release an ACP turn that is only waiting on a one-shot agy `schedule` timer
+   * after this many quiet seconds, so the DSH turn ends and the host wakes the
+   * session itself instead of holding it open until the timer fires (issue #225).
+   * Only active with `backgroundWakeup`; `0` keeps the turn open (old behaviour).
+   */
+  scheduleReleaseSeconds: number
   /**
    * Always preview local media inside DSH (right sidebar / lightbox) and hide
    * host OS "Open"/"Reveal" actions even on desktop/localhost. Remote browsers
@@ -422,7 +464,8 @@ export function defaultConfig(): PluginConfig {
      */
     parallelSameAccount: true,
     reapOrphanMcp: true,
-    respectExternalSignIn: false,
+    respectExternalSignIn: true,
+    macFileAuthOnly: false,
     /**
      * Cross-session cap on concurrent agy request streams. 0 = UNLIMITED
      * (default): native agy concurrency — agy is a stateless CLI and runs
@@ -449,6 +492,7 @@ export function defaultConfig(): PluginConfig {
     allowAuxiliary: true,
     compactionMaxChars: 800_000,
     workspaceRoot: '',
+    addDirs: [],
     fallbackModels: DEFAULT_FALLBACK_MODELS,
     hiddenModels: [],
     // Empty = no allow-list: every model the account supports stays visible.
@@ -459,15 +503,23 @@ export function defaultConfig(): PluginConfig {
     mediaMaxBytes: 10 * 1024 * 1024,
     mediaMaxImages: 8,
     mcpBridge: false,
+    mcpSchemaDoctor: true,
     mcpBridgeScope: 'all',
     mcpConfigScope: 'global',
     mcpConfigPath: '',
     mcpToolAllowlist: '',
+    mcpAlwaysLoadMaxBytes: 0,
     rateLimitPerMinute: 0,
     autoFallbackModel: false,
     logRetentionDays: 7,
     disableTelemetry: true,
     quotaPollIntervalMs: 60 * 60_000,
+    // A 5h quota window that is nearly drained gets benched by the low-quota
+    // guard well before its reset (LOW_QUOTA_5H), and the old 20s cap failed
+    // the whole turn while the reset was still minutes away (2026-11-27: 665s).
+    // Waiting is bounded, abort-aware and announced in the transcript; a reset
+    // beyond the cap still fails fast.
+    poolResetWaitMs: 15 * 60_000,
     quotaViaCli: true,
     proxyUrl: '',
     // Windows is where agy's `--bg-updater` grandchild flashes a console
@@ -477,7 +529,7 @@ export function defaultConfig(): PluginConfig {
     // endpoints, so it must never start probing on upgrade. Users enable it
     // explicitly with `autoWarmup: true` / DSH_AGY_AUTO_WARMUP=1.
     autoWarmup: false,
-    warmupModels: [PREFERRED_GEMINI_FLASH, PREFERRED_CLAUDE],
+    warmupModels: [PREFERRED_GEMINI_HYDROGEN, PREFERRED_CLAUDE],
     warmupWindows: 'weekly',
     warmupDailyTime: '',
     warmupTimezone: '',
@@ -488,7 +540,7 @@ export function defaultConfig(): PluginConfig {
     // turn, so the default must never silently start billing a user.
     autoTranslate: false,
     translateDisplay: 'card',
-    translateModel: PREFERRED_GEMINI_FLASH,
+    translateModel: PREFERRED_GEMINI_HYDROGEN,
     // Default to 'low': real agy measurements give ~12s cold / ~4-9s warm at low
     // vs ~33s at medium and ~45s at high, and plain-language rewriting needs
     // conversational clarity rather than multi-step chain-of-thought reasoning.
@@ -503,6 +555,8 @@ export function defaultConfig(): PluginConfig {
     translateMinIntervalMs: 3_000,
     showHeaderBadge: true,
     showTranslateAction: true,
+    showOrchestration: true,
+    nativeSubagents: true,
     poolWideCatalog: false,
     imageModel: '',
     imageEffort: 'medium',
@@ -518,6 +572,7 @@ export function defaultConfig(): PluginConfig {
     backgroundWakeup: false,
     backgroundWakeupTtlMinutes: 30,
     backgroundWakeupMaxPerSession: 12,
+    scheduleReleaseSeconds: 10,
     builtInMediaPreviewOnly: false,
   }
 }

@@ -11,7 +11,8 @@ import type { ModelCatalog } from '../host/models.ts'
 import type { SessionStore } from '../host/sessions.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
 import type { ModelFamily } from '../common/pool-types.ts'
-import type { RunRecording, RunRegistry } from '../host/recording.ts'
+import type { RunRecording } from '../host/recording.ts'
+import type { RunRegistry } from '../host/run-registry.ts'
 import type { StreamJsonParser } from '../host/parser.ts'
 import type { ImageRefLike } from '../host/media.ts'
 import type { AcpSessionNotice, AttemptDeps, AttemptInput, AttemptSlot } from './attempt.ts'
@@ -106,6 +107,8 @@ export interface AgyAdapterDeps {
   runAcp?: (deps: AttemptDeps, input: AttemptInput, slot: AttemptSlot) => Promise<RunRecording | null>
   /** Cached `agy --version` string (used to gate SSH_CONNECTION credential-slot bypass on agy >= 1.5). */
   agyVersion?: () => string | null
+  /** On-demand `agy --version` probe when boot probe has not settled yet. */
+  resolveAgyVersion?: () => Promise<string | null>
   /** Cross-turn background wake observer (tracks schedule timers & background tasks). */
   backgroundObserver?: BackgroundTurnObserver
   /**

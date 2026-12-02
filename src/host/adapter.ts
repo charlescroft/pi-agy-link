@@ -9,17 +9,18 @@ import type { AgyGenerateOptions, BridgeLease } from '../common/protocol.ts'
 import { resolveCallContext, effectivePermissionMode } from '../provider/call-context.ts'
 import { purposePolicy } from '../provider/purpose-policy.ts'
 import { driveSpan as driveSpanImpl } from '../provider/span.ts'
-import { EffortPolicy } from '../provider/effort-policy.ts'
+import { EffortPolicy, resolveAttemptEffort } from '../provider/effort-policy.ts'
 import { FailoverBudget } from '../provider/failover-budget.ts'
 import { SpawnLimiter } from '../provider/spawn-limiter.ts'
 import { listAvailableModels, resolveModelInfo, type ModelResolutionDeps } from '../provider/model-resolution.ts'
 import { providerRetryPolicyFor, streamWithEffortRetry, isRevivableFailure } from '../provider/retry-policy.ts'
 import { deliverContext } from '../provider/context-delivery.ts'
 export { calcPromptTokens, mergeSentImageIds } from '../provider/finalize.ts'
-import { selectSessionAccount } from '../provider/account-selection.ts'
+import { selectSessionAccountWithWait } from '../provider/session-selection.ts'
+import { plannedWatermarks } from '../provider/system-budget.ts'
 import { buildPromptPlan } from '../provider/prompt.ts'
-import { extractLeadingAgySlash, formatWithLeadingAgySlash } from '../provider/leading-slash.ts'
-import { INTERRUPTION_NOTICE, hasNewHumanTask, promptIdentity } from '../provider/prompt-identity.ts'
+import { promptBudgetBytes } from '../provider/prompt-budget.ts'
+import { INTERRUPTION_NOTICE, hasNewHumanTask, promptIdentity, withInterruptionNotice } from '../provider/prompt-identity.ts'
 import { logOnce } from '../provider/log-once.ts'
 export { hasNewHumanTask } from '../provider/prompt-identity.ts'
 import { buildAgyArgs, resolveAttemptOverrides, waitForRunSettle, type AttemptDeps, type AttemptInput } from '../provider/attempt.ts'
@@ -30,9 +31,11 @@ import { Err, accountsShareSingleEgress, PROVIDER_ID, type PluginConfig } from '
 import { isAgyLinkNoticeSource } from '../common/agy-link-source.ts'
 import { ActiveRunTracker, type LiveSessionAccount } from './active-runs.ts'
 import type { RunRecording } from './recording.ts'
-import { defaultEffortFor, findEntry, resolveModelSlug } from './models.ts'
+import { findEntry, resolveModelSlug } from './models.ts'
 import { detectSystemProxy } from './wincred.ts'
 import { classifyPlanToolContinuation, isGoalToolContinuation, isPlanMode, resolveGoalContext } from './dsh-goal.ts'
+import { classifyAskToolContinuation } from './dsh-ask.ts'
+import { resolveBridgeToolSupport } from './host-tools.ts'
 
 import type { AgyAdapterDeps } from '../provider/adapter-contract.ts'
 export type { AgyAdapterDeps } from '../provider/adapter-contract.ts'
@@ -233,7 +236,7 @@ export class AgyAdapter extends LlmAdapter {
       ...(this.deps.sessionCwd === undefined ? {} : { sessionCwd: (id: string) => this.deps.sessionCwd?.(id) }),
       warnOnce: (key: string, message: string) => this.warnOnce(key, message),
     })
-    const { bin, isReview, isTitle, isCompaction, isTranslate, isImage, isAux } = ctx
+    const { bin, isReview, isTitle, isCompaction, isTranslate, isImage, isAux, isCustomAux } = ctx
     const { permissionMode, sessionKey, workspaceRoot, isCodeMode, hasToolSupport } = ctx
     if (!isAux) this.bridgeDiagnostic = diagnoseBridge(cfg, options.tools, (key, msg, level) =>
       logOnce(this.warnedKeys, key, () => this.deps.log?.(msg, level)))
@@ -242,7 +245,12 @@ export class AgyAdapter extends LlmAdapter {
     const isTranslateSession = translateSession !== null
     // DSH synthetic lifecycle continuations: short-circuit on goal completion
     // or dismissed plan review; approved/keep-planning must run agy next.
-    if (isGoalToolContinuation(options.messages) || classifyPlanToolContinuation(options.messages) === 'dismissed') {
+    // A host-declared auxiliary call carries the main session history as its
+    // message prefix (dsh-timeline level 0), so those synthetic turns belong to
+    // the main conversation and must not decide this background call's outcome
+    // (issue #262).
+    if (!isCustomAux && (isGoalToolContinuation(options.messages) || classifyPlanToolContinuation(options.messages) === 'dismissed'
+      || classifyAskToolContinuation(options.messages) === 'pending')) {
       yield { type: 'finish', reason: { kind: 'stop' } }
       return
     }
@@ -255,12 +263,14 @@ export class AgyAdapter extends LlmAdapter {
     // (2026-11-07 incident).
     const liveGoal = sessionKey !== '' && this.deps.sessionGoal ? this.deps.sessionGoal(sessionKey) : undefined
     const goalContext = resolveGoalContext(options.messages, liveGoal)
-    const supportsGoalUpdate = Boolean(options.tools?.some((t) => t.name === 'update_goal'))
     const livePlanMode = sessionKey !== '' && this.deps.sessionPlanMode ? this.deps.sessionPlanMode(sessionKey) : undefined
-    const supportsPlanExit = Boolean(options.tools?.some((t) => t.name === 'exit_plan_mode'))
-      && isPlanMode(options.messages, options.system, livePlanMode)
+    // Which host tools this hop may call for agy, and how (PTC exposes only run_code
+    // directly — issue #233): the goal completion, the plan exit, the question card.
+    const bridgeTools = resolveBridgeToolSupport(options.tools, options.system, { planActive: isPlanMode(options.messages, options.system, livePlanMode), aux: isAux })
     // Native tool mirroring continuation spans (v0.3): resume live RunRecording without re-running prompt assembly.
-    const continuation = detectContinuation(options.messages)
+    // Same reason: resuming a main-session recording from a background report's
+    // borrowed history would replay the wrong turn (issue #262).
+    const continuation = isCustomAux ? null : detectContinuation(options.messages)
     if (continuation !== null) {
       const rec = this.deps.runs.get(continuation.runId)
       // Do not re-drive a settled recording that failed account-scoped or lacks finishable events:
@@ -271,7 +281,7 @@ export class AgyAdapter extends LlmAdapter {
       const deadRevivable = deadFailure !== null && isRevivableFailure(deadFailure.code)
       if (rec !== undefined && !deadNoResult && !deadRevivable && !(deadFailure !== null && this.claimFailover(sessionKey, deadFailure.code))) {
         lease?.resume()
-        yield* driveSpanImpl(this.deps, rec, continuation.eventIndex + 1, policy.mirrorTools && hasToolSupport, isCodeMode, goalContext, supportsGoalUpdate, supportsPlanExit, options.signal, undefined, false, sessionKey)
+        yield* driveSpanImpl(this.deps, rec, continuation.eventIndex + 1, policy.mirrorTools && hasToolSupport, isCodeMode, goalContext, bridgeTools, options.signal, undefined, false, sessionKey)
         return
       }
       if (rec !== undefined) {
@@ -292,36 +302,20 @@ export class AgyAdapter extends LlmAdapter {
     }
     // Session ownership: steer preemption + duplicate debounce AFTER prompt assembly.
     const forcedPlan = !isAux && sessionKey !== '' && (this.deps.consumeForcedPlanMode?.(sessionKey) ?? false)
-    const agyPermissionMode = effectivePermissionMode(permissionMode, supportsPlanExit || forcedPlan, isAux)
+    const agyPermissionMode = effectivePermissionMode(permissionMode, Boolean(bridgeTools.planExit) || forcedPlan, isAux)
     const catalog = this.deps.catalog.get()
     const rawModel = options.model
     const model = resolveModelSlug(rawModel)
     const entry = findEntry(catalog, model)
-    const isGemini = (model === '' ? cfg.defaultModel : model).toLowerCase().startsWith('gemini')
-    // The catalog is advisory (the fallback list may be stale): accept unknown
-    // ids, but validate explicit reasoning efforts against known entries.
-    let effort: string | undefined
-    if (isGemini && !suppressEffort) {
-      if (this.isEffortUnsupported(model)) {
-        // agy told us this model takes no --effort (issue #67). Asking again
-        // would fail the whole invocation, so the flag is dropped silently —
-        // the requested level is simply not selectable on this agy build.
-        effort = undefined
-      } else if (policy.pinLowEffort) {
-        effort = 'low'
-      } else if (options.reasoningEffort !== undefined) {
-        const wanted = String(options.reasoningEffort)
-        if (entry && entry.efforts === null) {
-          throw new LlmError('model ' + model + ' has no selectable reasoning efforts', Err.UNSUPPORTED_REASONING_EFFORT)
-        }
-        if (entry && entry.efforts && !entry.efforts.includes(wanted)) {
-          throw new LlmError('reasoning effort ' + wanted + ' is not supported by ' + model, Err.UNSUPPORTED_REASONING_EFFORT)
-        }
-        effort = wanted
-      } else if (entry && entry.efforts) {
-        effort = defaultEffortFor(entry, cfg)
-      }
-    }
+    const effort = resolveAttemptEffort({
+      model,
+      cfg,
+      entry,
+      requestedEffort: options.reasoningEffort,
+      suppressEffort,
+      pinLowEffort: policy.pinLowEffort,
+      isEffortUnsupported: (m) => this.isEffortUnsupported(m),
+    })
 
     const messages = options.messages
 
@@ -344,22 +338,18 @@ export class AgyAdapter extends LlmAdapter {
       }
     }
 
-    const selection = await selectSessionAccount({
-      deps: {
-        ...(this.deps.pool === undefined ? {} : { pool: this.deps.pool }),
-        store: this.deps.store,
-        ...(this.deps.syncSessionModel === undefined ? {}
-          : { syncSessionModel: (id: string, m: string, effort?: string) => this.deps.syncSessionModel?.(id, m, effort) }),
-        ...(this.deps.refreshQuota === undefined ? {} : { refreshQuota: this.deps.refreshQuota }),  // #125 heal
-      },
+    // A drained pool can park this selection for up to `poolResetWaitMs`; the
+    // provider wrapper keeps that wait from looking like a freeze.
+    const selection = yield* selectSessionAccountWithWait({
+      deps: this.deps,
       cfg,
+      options,
       model,
       isAux,
-      allowAuxModelFallback: isCompaction || isTitle,
+      isCompaction,
+      isTitle,
       sessionKey,
-      ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: String(options.reasoningEffort) }),
-      ...(options.agyQuotaModel === undefined ? {} : { quotaModel: options.agyQuotaModel }),
-      ...(options.agyAvoidAccountIds === undefined ? {} : { avoidAccountIds: options.agyAvoidAccountIds }),
+      warnOnce: (key: string, message: string) => this.warnOnce(key, message),
     })
     const account = selection.account
     let family = selection.family
@@ -379,7 +369,7 @@ export class AgyAdapter extends LlmAdapter {
       }
     }
 
-    const plan = await buildPromptPlan({
+    const planPrompt = (fresh = false) => buildPromptPlan({
       bridgeServer: lease?.serverName,
       options,
       cfg,
@@ -396,16 +386,14 @@ export class AgyAdapter extends LlmAdapter {
         deliverContext: (digest: string, key: string, extraAddDirs: string[], opts?: import('../provider/context-delivery.ts').DeliverContextOptions) =>
           deliverContext(digest, key, extraAddDirs, cfg, opts),
       },
-    })
+    }, fresh)
+    const plan = await planPrompt()
     let prompt = plan.prompt
     let binding = plan.binding
     const bindingKey = plan.bindingKey
     const persistBinding = plan.persistBinding
     const sessionAccountKey = plan.sessionAccountKey
-    const currentModel = plan.currentModel
     const compactionNotice = plan.compactionNotice
-    const newlySentImageIds = plan.newlySentImageIds
-    const lastAssistantIdx = plan.lastAssistantIdx
 
     // Session ownership: steer preemption + duplicate-submission debounce.
     //
@@ -447,7 +435,7 @@ export class AgyAdapter extends LlmAdapter {
           )
           this.activeSessionPrompts.set(sessionKey, { prompt: identity, startedAt: now, inFlight: true })
           lease?.resume()
-          yield* driveSpanImpl(this.deps, liveRun, rescueFrom, policy.mirrorTools && hasToolSupport, isCodeMode, goalContext, supportsGoalUpdate, supportsPlanExit, options.signal, undefined, false, sessionKey)
+          yield* driveSpanImpl(this.deps, liveRun, rescueFrom, policy.mirrorTools && hasToolSupport, isCodeMode, goalContext, bridgeTools, options.signal, undefined, false, sessionKey)
           return
         }
         throw new LlmError(
@@ -493,9 +481,9 @@ export class AgyAdapter extends LlmAdapter {
             ) {
               binding = {
                 conversationId: liveCid,
-                lastMessageCount: Math.max(0, lastAssistantIdx + 1),
+                lastMessageCount: Math.max(0, plan.lastAssistantIdx + 1),
                 updatedAt: Date.now(),
-                model: currentModel,
+                model: plan.currentModel,
                 interrupted: true,
               }
             } else if (binding !== undefined) {
@@ -512,8 +500,7 @@ export class AgyAdapter extends LlmAdapter {
             )
           }
           if (!wasConsumable && !prompt.includes(INTERRUPTION_NOTICE)) {
-            const slash = extractLeadingAgySlash(prompt)
-            prompt = slash ? formatWithLeadingAgySlash(slash, INTERRUPTION_NOTICE) : `${INTERRUPTION_NOTICE}\n\n${prompt}`
+            prompt = withInterruptionNotice(prompt, promptBudgetBytes(cfg))
           }
         }
       }
@@ -550,6 +537,7 @@ export class AgyAdapter extends LlmAdapter {
       spawnLimiter: this.spawnLimiter,
       ...(this.deps.runAcp === undefined ? {} : { runAcp: this.deps.runAcp }),
       ...(this.deps.agyVersion === undefined ? {} : { agyVersion: this.deps.agyVersion }),
+      ...(this.deps.resolveAgyVersion === undefined ? {} : { resolveAgyVersion: this.deps.resolveAgyVersion }),
       ...(this.deps.backgroundObserver === undefined ? {} : { backgroundObserver: this.deps.backgroundObserver }),
       ...(this.deps.appendAcpNotice === undefined ? {} : { appendAcpNotice: this.deps.appendAcpNotice }),
       ...(this.deps.noteAcpReport === undefined ? {} : { noteAcpReport: this.deps.noteAcpReport }),
@@ -573,7 +561,8 @@ export class AgyAdapter extends LlmAdapter {
       persistBinding,
       binding,
       messages,
-      newlySentImageIds,
+      newlySentImageIds: plan.newlySentImageIds, systemWatermarks: plannedWatermarks(plan),
+      freshPromptPlan: cfg.forwardSystemPrompt ? () => planPrompt(true) : undefined,
       ...(plan.stagedImages.length > 0 ? { stagedImages: plan.stagedImages } : {}),
       sessionAccountKey,
       family,
@@ -591,7 +580,7 @@ export class AgyAdapter extends LlmAdapter {
 
       // First span of the run: stream recorded events until the first
       // completed tool step cuts it (or the result finishes it).
-      yield* driveSpanImpl(this.deps, rec, 0, policy.mirrorTools && hasToolSupport, isCodeMode, goalContext, supportsGoalUpdate, supportsPlanExit, options.signal, compactionNotice, false, sessionKey)
+      yield* driveSpanImpl(this.deps, rec, 0, policy.mirrorTools && hasToolSupport, isCodeMode, goalContext, bridgeTools, options.signal, compactionNotice, false, sessionKey)
     } finally {
       if (pendingToken !== undefined) this.activeRuns.clearPending(sessionKey, pendingToken)
     }

@@ -10,8 +10,15 @@
 // LOOK, not the job ledger: no notices, no cap, no cross-session leakage.
 import { h, useEffect, useRef, useState } from '../react.ts';
 import { win } from '../api.ts';
+import { isUiVisible, useAgyStatus } from '../status.ts';
 import { Button } from '../ui/Button.ts';
 import { portalToBody } from '../ui/Modal.ts';
+import { canOpenOrchestrationTab, openOrchestrationTab } from '../orchestration/tab.ts';
+
+/** Background tasks share the status snapshot transport (`task:*` / `Background Task`) but must not appear as native subagents (#258). */
+export function isRealSubagentItem(item: Pick<SubagentItem, 'conversationId' | 'typeName'>): boolean {
+	return item.typeName !== 'Background Task' && !item.conversationId.startsWith('task:');
+}
 
 export interface SubagentItem {
 	conversationId: string
@@ -133,6 +140,7 @@ export function SubagentControl(props: {
 	items: readonly SubagentItem[]
 }): unknown {
 	const { t, items } = props
+	const { status } = useAgyStatus()
 	const [open, setOpen] = useState(false)
 	const [, setTick] = useState(0)
 	const triggerRef = useRef<HTMLElement | null>(null)
@@ -143,9 +151,11 @@ export function SubagentControl(props: {
 		const timer = setInterval(() => setTick((n) => n + 1), 1000)
 		const onKey = (e: unknown): void => { if ((e as { key?: string } | null)?.key === 'Escape') setOpen(false) }
 		const onDown = (e: unknown): void => {
-			const target = (e as { target?: unknown } | null)?.target as { contains?: (n: unknown) => boolean } | null
-			const insidePanel = panelRef.current !== null && target?.contains?.(panelRef.current) === true
-			const insideTrigger = triggerRef.current !== null && target?.contains?.(triggerRef.current) === true
+			const target = (e as { target?: unknown } | null)?.target
+			const panelNode = panelRef.current as { contains?: (n: unknown) => boolean } | null
+			const triggerNode = triggerRef.current as { contains?: (n: unknown) => boolean } | null
+			const insidePanel = panelNode !== null && panelNode.contains?.(target) === true
+			const insideTrigger = triggerNode !== null && triggerNode.contains?.(target) === true
 			if (!insidePanel && !insideTrigger) setOpen(false)
 		}
 		const doc = (win as unknown as {
@@ -163,9 +173,18 @@ export function SubagentControl(props: {
 		}
 	}, [open])
 
+	if (!isUiVisible(status, 'nativeSubagents')) return null
+
+	// One door per header: on a host that can open the 编排 page, that page's own
+	// chip already carries the live count (`OrchestrationButton`), so this pill
+	// would only be a second button leading to the same place (v0.6.107 showed
+	// both). The popover stays for hosts without a right Sidebar.
+	if (canOpenOrchestrationTab(status)) return null
+
 	// Idle sessions must not show a count pill at all: agy's descriptor files
 	// outlive the run, so "finished" history is not a reason to occupy the header.
-	const runningItems = items.filter((i) => i.running)
+	// Background Task rows are excluded here so only real native subagents count (#258).
+	const runningItems = items.filter((i) => i.running && isRealSubagentItem(i))
 	if (runningItems.length === 0) return null
 	const runningCount = runningItems.length
 	const tint = '#8b5cf6'
@@ -176,7 +195,12 @@ export function SubagentControl(props: {
 		className: 'agy-btn agy-subagent-chain',
 		style: { padding: '2px 8px', fontSize: '11px', gap: '4px' },
 		...(open ? {} : {}),
-		onClick: () => setOpen((v) => !v),
+		// Merged into the 编排 page: the popover only remains for hosts without a right
+	// Sidebar, where there is nowhere else to show the list.
+	onClick: () => {
+		if (openOrchestrationTab()) return
+		setOpen((v) => !v)
+	},
 	},
 		h('span', { style: { color: tint, fontSize: '11px' } }, '●'),
 		h('span', { style: { color: tint, fontWeight: 700, fontSize: '10.5px' } }, String(runningCount)),

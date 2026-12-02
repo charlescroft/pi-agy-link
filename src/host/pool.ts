@@ -7,7 +7,7 @@
 // keeping every public method signature unchanged.
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { stateDir } from '../common/config.ts'
+import { macFileAuthOnly, stateDir } from '../common/config.ts'
 import {
   accountHasArgon,
   argonSharesGoogleGroup,
@@ -15,6 +15,7 @@ import {
   resolveFamilyPinnedId,
   sharedArgonPeerFamily,
   type AccountPlanTier,
+  type AccountPlanTierSource,
   type AccountPoolData,
   type FamilyQuotaInfo,
   type ManagedAccount,
@@ -27,6 +28,7 @@ import { PoolAdmin } from '../domain/accounts/admin.ts'
 import { earliestAvailableCountdown, earliestResetCountdown, sweepOldAgyLogs } from '../domain/accounts/countdown.ts'
 import { PoolStore } from '../domain/accounts/store.ts'
 import { reconcileCooldownsFromQuota } from '../domain/accounts/cooldown-reconcile.ts'
+import { freshlyExhaustedFamilies } from '../domain/accounts/quota-exhaustion.ts'
 import {
   LOW_QUOTA_5H,
   LOW_QUOTA_WEEKLY,
@@ -74,6 +76,10 @@ export class AccountPoolManager {
   recoveredFromLastGood = false
   /** Callback fired whenever the active/primary account changes. */
   onAccountSwitch?: (accountId: string, family?: ModelFamily) => void
+  /** Callback fired whenever an account is deleted from the pool. */
+  onAccountRemoved?: (accountId: string) => void
+  /** Callback fired after an account's quota snapshot is persisted. */
+  onQuotaUpdated?: (account: ManagedAccount) => void
 
   setCatalog(catalog: {
     get(accountId?: string): { models?: readonly { id: string }[]; source?: string }
@@ -88,7 +94,7 @@ export class AccountPoolManager {
     const loaded = this.store.load()
     this.data = loaded.data
     this.recoveredFromLastGood = loaded.recoveredFromLastGood
-    this.data = this.store.bootstrapDefaultAccount(this.data, detectSystemProxy)
+    this.data = this.store.bootstrapDefaultAccount(this.data, detectSystemProxy, { firstRun: loaded.firstRun })
     this.data = this.store.normalizeLegacyPrimary(this.data)
     this.store.snapshot(this.data)
     for (const acc of this.data.accounts) this.store.markKnown(acc.id)
@@ -102,6 +108,11 @@ export class AccountPoolManager {
       pool: this,
       selectAccount: (family, model) => this.selectAccount(family, model),
     })
+    if (macFileAuthOnly()) {
+      for (const account of this.data.accounts) {
+        if (account.systemHome && account.enabled) this.admin.setAccountEnabled(account.id, false)
+      }
+    }
     this.admin.dropModelScopedCooldowns()
   }
 
@@ -199,11 +210,19 @@ export class AccountPoolManager {
   deleteAccount(id: string): boolean {
     const wasActive = this.data.activeAccountIds?.google === id || this.data.lastActiveAccountId === id
     const ok = this.admin.deleteAccount(id)
-    if (ok && wasActive) {
-      const next = this.data.accounts.find((a) => a.enabled && !a.authRequired)?.id
+    if (ok) {
+      this.onAccountRemoved?.(id)
+      const next = wasActive ? this.data.accounts.find((a) => a.enabled && !a.authRequired)?.id : undefined
       if (next) this.onAccountSwitch?.(next)
     }
     return ok
+  }
+
+  /** Explicit sign-in after a deliberate delete: the only way the primary row comes back. */
+  ensurePrimaryAccount(proxyUrl?: string, alias?: string): ManagedAccount {
+    // A freshly created slot carries the system proxy, as the first-install
+    // seed does; an existing row keeps whatever it already had.
+    return this.admin.ensurePrimaryAccount(proxyUrl || detectSystemProxy(), alias)
   }
 
   setAccountProxy(id: string, proxyUrl?: string): boolean {
@@ -214,11 +233,12 @@ export class AccountPoolManager {
     return this.admin.setAccountAlias(id, alias)
   }
 
-  setAccountPlanTier(id: string, tier: AccountPlanTier | undefined): boolean { return this.admin.setAccountPlanTier(id, tier) }
+  setAccountPlanTier(id: string, tier: AccountPlanTier | undefined, source?: AccountPlanTierSource): boolean { return this.admin.setAccountPlanTier(id, tier, source) }
 
   setPlanTierOverride(id: string, tier: AccountPlanTier | undefined): boolean { return this.admin.setPlanTierOverride(id, tier) }
 
   setAccountEnabled(id: string, enabled: boolean): boolean {
+    if (enabled && macFileAuthOnly() && this.getAccount(id)?.systemHome) return false
     const wasActive = this.data.activeAccountIds?.google === id || this.data.lastActiveAccountId === id
     const ok = this.admin.setAccountEnabled(id, enabled)
     if (ok && (!enabled ? wasActive : !this.data.lastActiveAccountId)) {
@@ -284,6 +304,7 @@ export class AccountPoolManager {
   }
 
   setPrimaryAccount(id: string): boolean {
+    if (macFileAuthOnly() && this.getAccount(id)?.systemHome) return false
     const prev = this.data.primaryAccountId
     const ok = this.admin.setPrimaryAccount(id)
     if (ok && id !== prev) {
@@ -304,8 +325,8 @@ export class AccountPoolManager {
     return ok
   }
 
-  setMode(mode: 'sequential' | 'round-robin'): void {
-    this.admin.setMode(mode)
+  setMode(_mode: 'sequential' = 'sequential'): void {
+    this.admin.setMode('sequential')
   }
 
   /** Determine whether a managed account has confirmed access to Gemini 4 Argon. */
@@ -377,43 +398,31 @@ export class AccountPoolManager {
     acc.quotas = { ...acc.quotas, ...quotas }
     if (email) acc.email = email
 
-    // Heal a PERSISTED tier that the fresh evidence contradicts: an account
-    // whose quota now shows a 5-hour window is not Free, and one with no Argon
-    // evidence at all is not Ultra. resolveAccountPlanTier() only overrides a
-    // stored tier whose defining marker is missing, so a legit Ultra detected
-    // from richer CLI groups is never downgraded here.
+    // Heal a stored tier contradicted by fresh evidence while preserving ACP-verified tier source.
     const healed = resolveAccountPlanTier(acc)
-    if (healed !== undefined && acc.planTier !== healed) acc.planTier = healed
+    if (healed !== undefined && acc.planTier !== healed) {
+      acc.planTier = healed
+      if (acc.planTierSource !== 'acp') delete acc.planTierSource
+    }
 
-    // Reconcile superseded cooldowns and proactively advance exhausted families.
+    // Reconcile superseded cooldowns and proactively advance exhausted families
+    // (a snapshot the user already overrode never rotates the pool).
     const now = Date.now()
     reconcileCooldownsFromQuota(acc, prevQuotas, quotas, now)
-    for (const [famKey, info] of Object.entries(quotas) as [ModelFamily, FamilyQuotaInfo][]) {
-      if (!info) continue
-      const isExhausted5h = typeof info.remainingFraction === 'number' && info.remainingFraction <= LOW_QUOTA_5H &&
-        (!info.resetTime || Number.isNaN(Date.parse(info.resetTime)) || Date.parse(info.resetTime) > now)
-      const isExhaustedWeekly = typeof info.weeklyFraction === 'number' && info.weeklyFraction <= LOW_QUOTA_WEEKLY &&
-        (!info.weeklyResetTime || Number.isNaN(Date.parse(info.weeklyResetTime)) || Date.parse(info.weeklyResetTime) > now)
-      if (isExhausted5h || isExhaustedWeekly) {
-        // A snapshot the user already overrode must not rotate the pool: the
-        // override is only meant to bridge the gap until fresher data arrives.
-        const clearedAt = acc.quotaGateClearedAt?.[famKey]
-        const gateCleared = clearedAt !== undefined && (info.updatedAt ?? 0) <= clearedAt
-        const famPinned = this.data.activeAccountIds?.[famKey]
-        const ownsFamily = famPinned === id || (famPinned === undefined && this.data.lastActiveAccountId === id)
-        if (!gateCleared && ownsFamily) {
-          this.advanceAccount(id, famKey)
-        }
-        // Folded/shared Argon pool rides the Gemini bucket when no dedicated argon row exists.
-        const argonPinned = this.data.activeAccountIds?.argon
-        const ownsArgon = argonPinned === id || (argonPinned === undefined && this.data.lastActiveAccountId === id)
-        if (!gateCleared && famKey === 'google' && argonSharesGoogleGroup(acc) && ownsArgon) {
-          this.advanceAccount(id, 'argon')
-        }
+    for (const famKey of freshlyExhaustedFamilies(acc, quotas, now)) {
+      const famPinned = this.data.activeAccountIds?.[famKey]
+      if (famPinned === id || (famPinned === undefined && this.data.lastActiveAccountId === id)) {
+        this.advanceAccount(id, famKey)
+      }
+      // Folded/shared Argon pool rides the Gemini bucket when no dedicated argon row exists.
+      const argonPinned = this.data.activeAccountIds?.argon
+      if (famKey === 'google' && argonSharesGoogleGroup(acc) && (argonPinned === id || (argonPinned === undefined && this.data.lastActiveAccountId === id))) {
+        this.advanceAccount(id, 'argon')
       }
     }
 
     this.persist()
+    this.onQuotaUpdated?.(acc)
   }
 
   /**
@@ -552,11 +561,6 @@ export class AccountPoolManager {
         (quotaModel === undefined || quotaModel === '' || isModelQuotaClear(acc, family, quotaModel, now)),
     )
     if (candidates.length === 0) return null
-    if (this.data.mode === 'round-robin' && candidates.length > 1) {
-      const picked = candidates.slice().sort((a, b) => (a.lastUsedAt ?? 0) - (b.lastUsedAt ?? 0))[0] ?? null
-      if (picked) this.commitSelectedAccount(picked, family, this.data.activeAccountIds?.[family])
-      return picked
-    }
     const activeId = resolveFamilyPinnedId(this.data.accounts, this.data.activeAccountIds, family)
     const activeCandidate = findPinnedCandidate(candidates, this.data.activeAccountIds, family)
     if (activeCandidate) {

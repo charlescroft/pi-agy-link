@@ -1,4 +1,10 @@
-// Small pure formatting constants for one ACP turn.
+// Small pure formatting and staging helpers for one ACP turn.
+import { readFile } from 'node:fs/promises'
+import { formatRestrictedSubagentWarning, isRestrictedNativeSubagentTool } from '../../common/subagent-policy.ts'
+import type { AttemptDeps, AttemptInput } from '../../provider/attempt.ts'
+import type { RunRecording } from '../../host/recording.ts'
+import type { AcpProcess } from './client.ts'
+import { describePermissionRequest, resolvePermissionOutcome } from './protocol.ts'
 
 /**
  * How long we watch a fresh ACP turn for its first event before handing the
@@ -12,4 +18,142 @@ export const FIRST_OUTPUT_GATE_MS = 20_000
 export function firstLine(text: string): string {
   const line = text.split('\n').find((l) => l.trim() !== '')
   return (line ?? text).trim().slice(0, 240)
+}
+
+/** Merge trimmed, non-empty `--add-dir` / ACP `additionalDirectories` lists without duplicates. */
+export function mergeAddDirs(...lists: ReadonlyArray<readonly string[] | undefined>): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const list of lists) {
+    if (!list) continue
+    for (const raw of list) {
+      const s = raw.trim()
+      if (s === '' || seen.has(s)) continue
+      seen.add(s)
+      out.push(s)
+    }
+  }
+  return out
+}
+
+/**
+ * Wire ACP `session/request_permission` callbacks into DSH's user-approval
+ * service when running in interactive modes (`auto` / `accept-edits`), and
+ * enforce restricted-tool denial across all modes when `nativeSubagents` is off.
+ * Returns a cleanup callback to detach the handlers once the turn ends.
+ */
+export function bindAcpPermissionBridge(
+  proc: AcpProcess,
+  sid: string,
+  input: Pick<AttemptInput, 'permissionMode' | 'sessionKey' | 'signal' | 'isAux'> & { cfg?: Pick<AttemptInput['cfg'], 'nativeSubagents'> },
+  deps: Pick<AttemptDeps, 'requestApproval' | 'log'>,
+): () => void {
+  const cleanups: Array<() => void> = []
+  if (!input.isAux && input.cfg?.nativeSubagents === false && typeof proc.setPermissionDenier === 'function') {
+    cleanups.push(proc.setPermissionDenier(sid, (toolName) => isRestrictedNativeSubagentTool(toolName)))
+  }
+  if (
+    !input.isAux
+    && deps.requestApproval
+    && (input.permissionMode === 'auto' || input.permissionMode === 'accept-edits')
+    && input.sessionKey !== ''
+  ) {
+    const requestApproval = deps.requestApproval
+    cleanups.push(proc.setPermissionHandler(sid, async (params) => {
+      const desc = describePermissionRequest(params)
+      try {
+        const outcome = await requestApproval({
+          sessionKey: input.sessionKey,
+          toolName: desc.toolName,
+          ...(desc.callId ? { callId: desc.callId } : {}),
+          ...(desc.reason ? { reason: desc.reason } : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
+        })
+        if (outcome === 'allowed-once') return resolvePermissionOutcome(params, 'allow')
+        if (outcome === 'rejected') return resolvePermissionOutcome(params, 'deny')
+        if (outcome === 'cancelled') return { outcome: 'cancelled' }
+        // Headless / unavailable: defer to ACP client's synchronous fallback policy.
+        return null
+      } catch (e) {
+        deps.log?.('acp approval bridge error: ' + String(e))
+        return resolvePermissionOutcome(params, 'deny')
+      }
+    }))
+  }
+  return () => {
+    for (const fn of cleanups) fn()
+  }
+}
+
+/** Record one visible warning if agy emits a restricted native subagent tool call. */
+export function maybeWarnRestrictedSubagent(
+  toolName: string | undefined,
+  rec: Pick<RunRecording, 'append'>,
+  alreadyWarned: boolean,
+  log?: (msg: string) => void,
+): boolean {
+  if (alreadyWarned || !toolName || !isRestrictedNativeSubagentTool(toolName)) return alreadyWarned
+  const text = formatRestrictedSubagentWarning(toolName)
+  rec.append({
+    kind: 'step',
+    stepKey: 'acp-native-subagent-disabled',
+    stepKind: 'subagent',
+    text,
+    state: 'ERROR',
+    raw: { tool: toolName },
+  })
+  log?.(`acp: ${text}`)
+  return true
+}
+
+/** Compute per-turn idle, long-tool, max-turn, and schedule-release budgets. */
+export function resolveAcpPromptBudgets(
+  cfg: Pick<AttemptInput['cfg'], 'timeoutMs' | 'longToolIdleMinutes' | 'maxTurnMinutes' | 'backgroundWakeup' | 'scheduleReleaseSeconds'>,
+  input: Pick<AttemptInput, 'isAux' | 'isBackgroundAux'>,
+): { idleMs: number; longToolIdleMs: number; maxTurnMs: number; scheduleReleaseMs: number } {
+  // Align ACP's generation idle floor with the CLI watchdog (15m minimum when
+  // configured timeout >= 60s) so large tool-argument generation never trips a
+  // premature 600s idle timeout (#183).
+  const idleMs = !input.isAux && cfg.timeoutMs >= 60_000 ? Math.max(cfg.timeoutMs, 15 * 60_000) : cfg.timeoutMs
+  const longToolIdleMs = input.isBackgroundAux === true ? 0 : (cfg.longToolIdleMinutes > 0 ? cfg.longToolIdleMinutes * 60_000 : 0)
+  const maxTurnMs = input.isBackgroundAux === true
+    ? Math.min(cfg.timeoutMs > 0 ? cfg.timeoutMs : 180_000, 180_000)
+    : (cfg.maxTurnMinutes > 0 ? cfg.maxTurnMinutes * 60_000 : 0)
+  // Issue #225: only release for one-shot schedules when backgroundWakeup is on.
+  const scheduleReleaseMs = !input.isAux && cfg.backgroundWakeup && cfg.scheduleReleaseSeconds > 0
+    ? cfg.scheduleReleaseSeconds * 1000
+    : 0
+  return { idleMs, longToolIdleMs, maxTurnMs, scheduleReleaseMs }
+}
+
+/** Bilingual timeline notice emitted when a turn yields for a one-shot schedule. */
+export function formatScheduleReleaseNotice(delayMs: number): { secs: number; text: string } {
+  const secs = Math.round(delayMs / 1000)
+  return {
+    secs,
+    text:
+      `[定时巡检] 已设置 ${secs}s 后的一次性定时器，本轮提前结束以释放会话（用户消息可立即发送）；到点由后台唤醒自动开启新回合汇报。\n` +
+      `[Schedule release] A one-shot timer (${secs}s) is armed and this turn is released so the session is free; the background wakeup opens a new turn when it fires.\n`,
+  }
+}
+
+/** Read staged image files into ACP inline base64 blocks under `maxBytes`. */
+export async function loadInlineAcpImages(
+  supported: boolean,
+  staged: readonly { path: string; mediaType: string }[] | undefined,
+  maxBytes: number,
+): Promise<Array<{ data: string; mimeType: string }>> {
+  const out: Array<{ data: string; mimeType: string }> = []
+  if (!supported || !staged || staged.length === 0) return out
+  for (const img of staged) {
+    try {
+      const buf = await readFile(img.path)
+      if (buf.length > 0 && buf.length <= maxBytes) {
+        out.push({ data: buf.toString('base64'), mimeType: img.mediaType })
+      }
+    } catch {
+      // keep path-based fallback already in prompt
+    }
+  }
+  return out
 }

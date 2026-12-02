@@ -9,7 +9,7 @@ import { acpUpdateToAgyEvents, createAcpStreamState, extractAvailableCommands } 
 import { agySlashCommandDefinitions, DIRECT_AGY_SLASH_COMMANDS } from '../../src/host/agy-slash-commands.ts'
 import { AgyAdapter } from '../../src/host/adapter.ts'
 import type { CommandDeps, GoalServiceLike } from '../../src/host/commands/shared.ts'
-import { RunRegistry } from '../../src/host/recording.ts'
+import { RunRegistry } from '../../src/host/run-registry.ts'
 import { SessionStore } from '../../src/host/sessions.ts'
 import { createForcedPlanGuard } from '../../src/host/service-helpers.ts'
 import { resolveCallContext } from '../../src/provider/call-context.ts'
@@ -180,6 +180,10 @@ test('agySlashCommandDefinitions registers full a-prefix catalog, validates prov
       signal: new AbortController().signal,
     })
     assert.equal(wrongProv.kind, 'error')
+    assert.match(wrongProv.text, /needs an Antigravity session/)
+    assert.match(wrongProv.text, /Current session provider: `deepseek`/)
+    assert.match(wrongProv.text, /Switch this session's model to Antigravity/)
+    assert.match(wrongProv.text, /The `\/agy \.\.\.` commands work in every session/)
     assert.equal(followups.length, 0)
 
     // 2. /aplan arms read-only plan guard, triggers host planMode if present, and forwards /plan + attachment

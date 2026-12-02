@@ -21,12 +21,20 @@ export class Semaphore {
   private active = 0
   private queue: Array<() => void> = []
   constructor(private readonly max: () => number) {}
+  private makeReleaser(): () => void {
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.releaseOne()
+    }
+  }
   async acquire(signal?: AbortSignal): Promise<() => void> {
     if (signal?.aborted) throw new Error('aborted before semaphore acquisition')
     const limit = this.max()
     if (limit <= 0 || this.active < limit) {
       this.active++
-      return () => this.releaseOne()
+      return this.makeReleaser()
     }
     return new Promise((resolve, reject) => {
       let entry: () => void
@@ -38,14 +46,14 @@ export class Semaphore {
       entry = () => {
         signal?.removeEventListener('abort', onAbort)
         this.active++
-        resolve(() => this.releaseOne())
+        resolve(this.makeReleaser())
       }
       signal?.addEventListener('abort', onAbort, { once: true })
       this.queue.push(entry)
     })
   }
   private releaseOne(): void {
-    this.active--
+    if (this.active > 0) this.active--
     const next = this.queue.shift()
     if (next) next()
   }
@@ -386,6 +394,8 @@ export function createBtwServiceForHost(opts: {
   onEffortUnsupported: (model: string) => void
   sessions: () => { get(id: unknown): unknown } | undefined
   activeRun: CommandDeps['activeRun']
+  agyVersion?: () => string | null
+  resolveAgyVersion?: () => Promise<string | null>
 }): BtwService {
   return new BtwService({
     cfg: opts.cfg,
@@ -400,6 +410,8 @@ export function createBtwServiceForHost(opts: {
       cfg: opts.cfg,
       bin: opts.bin,
       pool: () => opts.pool,
+      ...(opts.agyVersion === undefined ? {} : { agyVersion: opts.agyVersion }),
+      ...(opts.resolveAgyVersion === undefined ? {} : { resolveAgyVersion: opts.resolveAgyVersion }),
       acquire: (sig) => opts.semaphore.acquire(sig),
       log: opts.log,
       effortUnsupported: opts.effortUnsupported,
@@ -416,6 +428,7 @@ const FORCED_PLAN_TTL_MS = 5 * 60_000
 export function createForcedPlanGuard(now: () => number = Date.now): {
   arm: (sessionId: string) => void
   consume: (sessionId: string) => boolean
+  clear: (sessionId: string) => void
 } {
   const armed = new Map<string, number>()
   return {
@@ -428,5 +441,58 @@ export function createForcedPlanGuard(now: () => number = Date.now): {
       armed.delete(sessionId)
       return now() - ts <= FORCED_PLAN_TTL_MS
     },
+    clear: (sessionId: string): void => {
+      if (sessionId !== '') armed.delete(sessionId)
+    },
   }
+}
+
+export async function requestDshApproval(
+  ctx: Context,
+  req: { sessionKey: string; toolName: string; callId?: string; reason?: string; signal?: AbortSignal },
+): Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'> {
+  try {
+    type ApprovalSvc = {
+      request?: (opts: {
+        agent: unknown
+        toolName: string
+        callId?: string
+        reason?: string
+        signal?: AbortSignal
+      }) => Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>
+    }
+    const approval = (ctx.get('approval' as never) as ApprovalSvc | undefined)
+      ?? (ctx as unknown as { approval?: ApprovalSvc }).approval
+    const agents = (ctx.get('agents') as { get(id: unknown): unknown } | undefined)
+      ?? (ctx as unknown as { agents?: { get(id: unknown): unknown } }).agents
+    const agent = agents?.get(req.sessionKey)
+    if (!approval || typeof approval.request !== 'function' || !agent) return 'unavailable'
+    return await approval.request({
+      agent,
+      toolName: req.toolName,
+      ...(req.callId ? { callId: req.callId } : {}),
+      ...(req.reason ? { reason: req.reason } : {}),
+      ...(req.signal ? { signal: req.signal } : {}),
+    })
+  } catch {
+    return 'unavailable'
+  }
+}
+
+/** Collect unique workspace cwds from DSH's active session store. */
+export function collectSessionCwds(sessionsSvc: unknown): string[] {
+  const list: string[] = []
+  try {
+    const svc = sessionsSvc as
+      | { list?: () => Iterable<{ header?: { cwd?: string } }>; values?: () => Iterable<{ header?: { cwd?: string } }> }
+      | undefined
+    const source = typeof svc?.list === 'function' ? svc.list() : typeof svc?.values === 'function' ? svc.values() : []
+    for (const s of source) {
+      const cwd = s?.header?.cwd
+      if (cwd && !list.includes(cwd)) list.push(cwd)
+    }
+  } catch {
+    // ignore
+  }
+  return list
 }

@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { RunRecording, RunRegistry } from '../../src/host/recording.ts'
+import { RunRecording } from '../../src/host/recording.ts'
+import { RunRegistry } from '../../src/host/run-registry.ts'
 import { defineAgyMirrorTool, presentMirrorCall, buildMirrorRunCode, parseMirrorInvocation, toolStepBrief, unwrapMcpTool } from '../../src/host/mirror-tool.ts'
 
 function fakeSignal(): AbortSignal {
@@ -553,4 +554,23 @@ test('unwrapMcpTool unwraps alwaysLoad bridge names (single underscore, issue #2
   const other = unwrapMcpTool('some_other_tool', { a: 1 })
   assert.equal(other.isMcp, false)
   assert.equal(other.tool, 'some_other_tool')
+})
+
+test('presentMirrorCall maps reverse-bridged DSH tool names onto native cards', () => {
+  const shell = presentMirrorCall({
+    tool: 'mcp_dsh-tools-14730_pwsh',
+    input: { command: 'Get-ChildItem', description: 'list files' },
+  })
+  assert.equal(shell?.card, 'terminal')
+  if (shell?.card === 'terminal') assert.equal(shell.title, 'Get-ChildItem')
+
+  const write = presentMirrorCall({
+    tool: 'mcp_dsh-tools-14730_write',
+    input: { file_path: '/tmp/a.txt', content: 'hello' },
+  })
+  assert.equal(write?.card, 'diff')
+
+  const read = presentMirrorCall({ tool: 'mcp_dsh-tools-14730_read', input: { file_path: '/tmp/a.txt' } })
+  assert.equal(read?.card, 'generic')
+  if (read?.card === 'generic') assert.equal(read.title, 'Read /tmp/a.txt')
 })

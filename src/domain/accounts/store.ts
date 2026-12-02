@@ -22,6 +22,162 @@ export interface PoolStoreLoadResult {
   data: AccountPoolData
   /** True when load() had to fall back to pool.json.last-good. */
   recoveredFromLastGood: boolean
+  /**
+   * True only when NO pool file existed at all: a genuinely fresh install.
+   * A pool whose accounts the user deleted still HAS a file, so it is not a
+   * first run (and must not resurrect the primary slot).
+   */
+  firstRun: boolean
+}
+
+function isPrimarySlotAccount(acc: ManagedAccount): boolean {
+  return Boolean(acc.systemHome || acc.id === 'acc_primary')
+}
+
+function applyPrimaryDismissalMerge(
+  baseMerged: AccountPoolData,
+  combinedAccounts: ManagedAccount[],
+): AccountPoolData {
+  const hasNonPrimary = combinedAccounts.some((a) => !isPrimarySlotAccount(a))
+  const droppedIds = new Set(
+    hasNonPrimary ? combinedAccounts.filter(isPrimarySlotAccount).map((a) => a.id) : [],
+  )
+  const accounts = droppedIds.size > 0
+    ? combinedAccounts.filter((a) => !droppedIds.has(a.id))
+    : combinedAccounts
+  let activeAccountIds = baseMerged.activeAccountIds
+  if (activeAccountIds && droppedIds.size > 0) {
+    const nextActive = { ...activeAccountIds }
+    for (const [fam, accId] of Object.entries(nextActive)) {
+      if (accId && droppedIds.has(accId)) delete nextActive[fam as ModelFamily]
+    }
+    activeAccountIds = nextActive
+  }
+  return {
+    ...baseMerged,
+    accounts,
+    primaryDismissed: true,
+    ...(baseMerged.primaryAccountId && droppedIds.has(baseMerged.primaryAccountId)
+      ? { primaryAccountId: undefined }
+      : {}),
+    ...(baseMerged.lastActiveAccountId && droppedIds.has(baseMerged.lastActiveAccountId)
+      ? { lastActiveAccountId: undefined }
+      : {}),
+    ...(activeAccountIds ? { activeAccountIds } : {}),
+  }
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+function mergeAccountFromDisk(
+  ourAcc: ManagedAccount,
+  diskAcc: ManagedAccount,
+  baseAcc: ManagedAccount | undefined,
+  now: number,
+): { acc: ManagedAccount; changed: boolean } {
+  let changed = false
+  let nextQuot = ourAcc.quotas
+  const adoptedForReconcile: Partial<Record<ModelFamily, NonNullable<ManagedAccount['quotas'][ModelFamily]>>> = {}
+  for (const [fam, dq] of Object.entries(diskAcc.quotas ?? {}) as [ModelFamily, ManagedAccount['quotas'][ModelFamily]][]) {
+    if (!dq) continue
+    const oq = ourAcc.quotas?.[fam]
+    const bq = baseAcc?.quotas?.[fam]
+    if ((dq.updatedAt ?? 0) > (oq?.updatedAt ?? 0) && (dq.updatedAt ?? 0) > (bq?.updatedAt ?? 0)) {
+      nextQuot = { ...nextQuot, [fam]: dq }
+      const dcd = diskAcc.cooldowns?.[fam]
+      if (!dcd || dcd.cooldownUntil <= now) adoptedForReconcile[fam] = dq
+      changed = true
+    }
+  }
+  let nextCd = ourAcc.cooldowns
+  for (const [fam, dcd] of Object.entries(diskAcc.cooldowns ?? {}) as [ModelFamily, ManagedAccount['cooldowns'][ModelFamily]][]) {
+    if (!dcd || dcd.cooldownUntil <= now) continue
+    const ocd = ourAcc.cooldowns?.[fam]
+    const bcd = baseAcc?.cooldowns?.[fam]
+    if (dcd.cooldownUntil > (ocd?.cooldownUntil ?? 0) && dcd.cooldownUntil !== (bcd?.cooldownUntil ?? 0)) {
+      nextCd = { ...nextCd, [fam]: dcd }
+      changed = true
+    }
+  }
+  let nextModelCd = ourAcc.modelCooldowns
+  for (const [slug, dcd] of Object.entries(diskAcc.modelCooldowns ?? {})) {
+    if (!dcd || dcd.cooldownUntil <= now) continue
+    const ocd = ourAcc.modelCooldowns?.[slug]
+    const bcd = baseAcc?.modelCooldowns?.[slug]
+    if (dcd.cooldownUntil > (ocd?.cooldownUntil ?? 0) && dcd.cooldownUntil !== (bcd?.cooldownUntil ?? 0)) {
+      nextModelCd = { ...(nextModelCd ?? {}), [slug]: dcd }
+      changed = true
+    }
+  }
+  const diskTos = Boolean(diskAcc.authRequired && isTerminalAuthError(diskAcc.authError))
+  const baseTos = Boolean(baseAcc?.authRequired && isTerminalAuthError(baseAcc.authError))
+  const adoptTos = diskTos && !baseTos && !ourAcc.authRequired
+  const adoptAcpTier =
+    diskAcc.planTierSource === 'acp'
+    && diskAcc.planTier !== undefined
+    && (diskAcc.planTier !== baseAcc?.planTier || baseAcc?.planTierSource !== 'acp')
+    && ourAcc.planTier === baseAcc?.planTier
+    && ourAcc.planTierSource === baseAcc?.planTierSource
+  const adoptEnabled =
+    baseAcc !== undefined
+    && typeof diskAcc.enabled === 'boolean'
+    && diskAcc.enabled !== baseAcc.enabled
+    && ourAcc.enabled === baseAcc.enabled
+  const adoptQuotaUnavail =
+    baseAcc !== undefined
+    && !sameJson(diskAcc.quotaUnavailable, baseAcc.quotaUnavailable)
+    && sameJson(ourAcc.quotaUnavailable, baseAcc.quotaUnavailable)
+  const adoptDedicated =
+    baseAcc !== undefined
+    && !sameJson(diskAcc.dedicatedGroups, baseAcc.dedicatedGroups)
+    && sameJson(ourAcc.dedicatedGroups, baseAcc.dedicatedGroups)
+  let nextGateCleared = ourAcc.quotaGateClearedAt
+  for (const [fam, dt] of Object.entries(diskAcc.quotaGateClearedAt ?? {}) as [ModelFamily, number | undefined][]) {
+    if (typeof dt !== 'number') continue
+    const ot = ourAcc.quotaGateClearedAt?.[fam] ?? 0
+    const bt = baseAcc?.quotaGateClearedAt?.[fam] ?? 0
+    if (dt > ot && dt > bt) {
+      nextGateCleared = { ...(nextGateCleared ?? {}), [fam]: dt }
+      changed = true
+    }
+  }
+  if (
+    !changed && !adoptTos && !adoptAcpTier && !adoptEnabled && !adoptQuotaUnavail
+    && !adoptDedicated
+  ) {
+    return { acc: ourAcc, changed: false }
+  }
+  const clone: ManagedAccount = {
+    ...ourAcc,
+    quotas: { ...nextQuot },
+    cooldowns: { ...nextCd },
+    ...(nextModelCd ? { modelCooldowns: { ...nextModelCd } } : {}),
+    ...(nextGateCleared ? { quotaGateClearedAt: { ...nextGateCleared } } : {}),
+  }
+  if (Object.keys(adoptedForReconcile).length > 0) {
+    reconcileCooldownsFromQuota(clone, ourAcc.quotas, adoptedForReconcile, now)
+  }
+  if (adoptTos) {
+    clone.authRequired = true
+    clone.authError = diskAcc.authError
+    clone.authMarkedAt = diskAcc.authMarkedAt
+  }
+  if (adoptAcpTier) {
+    clone.planTier = diskAcc.planTier
+    clone.planTierSource = diskAcc.planTierSource
+  }
+  if (adoptEnabled) clone.enabled = diskAcc.enabled
+  if (adoptQuotaUnavail) {
+    if (diskAcc.quotaUnavailable === undefined) delete clone.quotaUnavailable
+    else clone.quotaUnavailable = diskAcc.quotaUnavailable
+  }
+  if (adoptDedicated) {
+    if (diskAcc.dedicatedGroups === undefined) delete clone.dedicatedGroups
+    else clone.dedicatedGroups = [...diskAcc.dedicatedGroups]
+  }
+  return { acc: clone, changed: true }
 }
 
 export class PoolStore {
@@ -57,7 +213,7 @@ export class PoolStore {
 
   load(): PoolStoreLoadResult {
     const primary = this.readPoolFile(this.file)
-    if (primary) return { data: primary, recoveredFromLastGood: false }
+    if (primary) return { data: primary, recoveredFromLastGood: false, firstRun: false }
     // Torn or corrupt file (concurrent hosts, truncated download, manual edit):
     // keep a forensic copy, then prefer the last snapshot this process wrote
     // cleanly instead of presenting the user with an empty pool.
@@ -67,8 +223,10 @@ export class PoolStore {
       // best effort
     }
     const lastGood = this.readPoolFile(this.file + '.last-good')
-    if (lastGood) return { data: lastGood, recoveredFromLastGood: true }
-    return { data: defaultPoolData(), recoveredFromLastGood: false }
+    if (lastGood) return { data: lastGood, recoveredFromLastGood: true, firstRun: false }
+    // No pool file anywhere: nothing has ever been installed here.
+    const firstRun = !existsSync(this.file) && !existsSync(this.file + '.last-good')
+    return { data: defaultPoolData(), recoveredFromLastGood: false, firstRun }
   }
 
   private readPoolFile(file: string): AccountPoolData | null {
@@ -115,6 +273,7 @@ export class PoolStore {
           return {
             ...defaultPoolData(),
             ...parsed,
+            mode: 'sequential',
           }
         }
       }
@@ -150,64 +309,52 @@ export class PoolStore {
               .filter((a): a is ManagedAccount => Boolean(a && typeof a === 'object' && a.id !== undefined))
               .map((a) => [a.id, a]),
           )
-          // 3-way merge for shared accounts so concurrent CLI/web processes do
-          // not erase each other's fresh quota polls, 429 cooldowns, or
-          // terminal TOS quarantines (while honoring intentional local clears).
+          // 3-way merge for shared accounts (non-mutating until writeJsonAtomic succeeds).
           let accountMerged = false
           const now = Date.now()
           const nextAccounts = data.accounts.map((ourAcc) => {
             const diskAcc = onDiskMap.get(ourAcc.id)
             if (!diskAcc || !this.knownIds.has(ourAcc.id)) return ourAcc
-            const baseAcc = baseMap.get(ourAcc.id)
-            const prevQuot = ourAcc.quotas
-            let nextQuot = ourAcc.quotas
-            const adoptedForReconcile: Partial<Record<ModelFamily, NonNullable<ManagedAccount['quotas'][ModelFamily]>>> = {}
-            for (const [fam, dq] of Object.entries(diskAcc.quotas ?? {}) as [ModelFamily, ManagedAccount['quotas'][ModelFamily]][]) {
-              if (!dq) continue
-              const oq = ourAcc.quotas?.[fam]
-              const bq = baseAcc?.quotas?.[fam]
-              if ((dq.updatedAt ?? 0) > (oq?.updatedAt ?? 0) && (dq.updatedAt ?? 0) > (bq?.updatedAt ?? 0)) {
-                nextQuot = { ...nextQuot, [fam]: dq }
-                const dcd = diskAcc.cooldowns?.[fam]
-                if (!dcd || dcd.cooldownUntil <= now) {
-                  adoptedForReconcile[fam] = dq
-                }
-                accountMerged = true
-              }
-            }
-            let nextCd = ourAcc.cooldowns
-            for (const [fam, dcd] of Object.entries(diskAcc.cooldowns ?? {}) as [ModelFamily, ManagedAccount['cooldowns'][ModelFamily]][]) {
-              if (!dcd || dcd.cooldownUntil <= now) continue
-              const ocd = ourAcc.cooldowns?.[fam]
-              const bcd = baseAcc?.cooldowns?.[fam]
-              if (dcd.cooldownUntil > (ocd?.cooldownUntil ?? 0) && dcd.cooldownUntil !== (bcd?.cooldownUntil ?? 0)) {
-                nextCd = { ...nextCd, [fam]: dcd }
-                accountMerged = true
-              }
-            }
-            const diskTos = Boolean(diskAcc.authRequired && isTerminalAuthError(diskAcc.authError))
-            const baseTos = Boolean(baseAcc?.authRequired && isTerminalAuthError(baseAcc.authError))
-            const adoptTos = diskTos && !baseTos && !ourAcc.authRequired
-            if (nextQuot === ourAcc.quotas && nextCd === ourAcc.cooldowns && !adoptTos) return ourAcc
-            accountMerged = true
-            // Mutate in place as well so callers holding `data` see the merged state immediately.
-            ourAcc.quotas = nextQuot
-            ourAcc.cooldowns = nextCd
-            if (Object.keys(adoptedForReconcile).length > 0) {
-              reconcileCooldownsFromQuota(ourAcc, prevQuot, adoptedForReconcile, now)
-            }
-            if (adoptTos) {
-              ourAcc.authRequired = true
-              ourAcc.authError = diskAcc.authError
-              ourAcc.authMarkedAt = diskAcc.authMarkedAt
-            }
-            return ourAcc
+            const res = mergeAccountFromDisk(ourAcc, diskAcc, baseMap.get(ourAcc.id), now)
+            if (res.changed) accountMerged = true
+            return res.acc
           })
+          const adoptPrimaryDismissed =
+            onDisk.primaryDismissed === true && base?.primaryDismissed !== true && data.primaryDismissed !== true
+          const adoptPrimaryCleared =
+            base?.primaryDismissed === true && data.primaryDismissed === true && onDisk.primaryDismissed !== true
+          const dismissPrimary = (data.primaryDismissed === true && !adoptPrimaryCleared) || adoptPrimaryDismissed
           const ours = new Set(data.accounts.map((a) => a.id))
-          const foreign = onDisk.accounts.filter((a) => a && typeof a === 'object' && a.id !== undefined && !ours.has(a.id) && !this.knownIds.has(a.id))
-          if (foreign.length > 0 || accountMerged) {
-            merged = { ...data, accounts: [...nextAccounts, ...foreign] }
-            for (const acc of foreign) this.knownIds.add(acc.id as string)
+          const foreign = onDisk.accounts.filter(
+            (a) => a && typeof a === 'object' && a.id !== undefined && !ours.has(a.id) && !this.knownIds.has(a.id)
+              && !(dismissPrimary && isPrimarySlotAccount(a)),
+          )
+          const combinedIds = new Set([...nextAccounts, ...foreign].map((a) => a.id))
+          let nextActiveIds = data.activeAccountIds
+          if (base && onDisk.activeAccountIds) {
+            for (const [fam, diskId] of Object.entries(onDisk.activeAccountIds) as [ModelFamily, string | undefined][]) {
+              const baseId = base.activeAccountIds?.[fam]
+              const ourId = data.activeAccountIds?.[fam]
+              if (diskId && diskId !== baseId && ourId === baseId && combinedIds.has(diskId)) {
+                nextActiveIds = { ...(nextActiveIds ?? {}), [fam]: diskId }
+                accountMerged = true
+              }
+            }
+          }
+          if (foreign.length > 0 || accountMerged || adoptPrimaryDismissed || adoptPrimaryCleared) {
+            const combined = adoptPrimaryCleared
+              ? [
+                  ...foreign.filter(isPrimarySlotAccount),
+                  ...nextAccounts,
+                  ...foreign.filter((a) => !isPrimarySlotAccount(a)),
+                ]
+              : [...nextAccounts, ...foreign]
+            merged = { ...data, accounts: combined, ...(nextActiveIds !== data.activeAccountIds ? { activeAccountIds: nextActiveIds } : {}) }
+            if (adoptPrimaryCleared) {
+              delete merged.primaryDismissed
+              if (!merged.primaryAccountId) merged.primaryAccountId = foreign.find(isPrimarySlotAccount)?.id
+            }
+            if (adoptPrimaryDismissed) merged = applyPrimaryDismissalMerge(merged, combined)
           }
         }
       }
@@ -219,6 +366,7 @@ export class PoolStore {
       if (serialized === this.persistedJson && merged === data) return merged
       const body = JSON.stringify(merged, null, 2)
       writeJsonAtomic(this.file, body)
+      for (const acc of merged.accounts) this.knownIds.add(acc.id)
       this.persistedJson = JSON.stringify(merged)
       // Keep a clean snapshot beside the pool so a torn write elsewhere can be
       // recovered on the next start (#90). Best effort: the primary write won.
@@ -242,7 +390,7 @@ export class PoolStore {
   }
 
   /**
-   * Bootstraps the primary account on first start.
+   * Seeds the primary (system-HOME) account on FIRST INSTALL ONLY.
    *
    * The primary account rides the REAL system HOME with no directory
    * isolation: agy 1.1.15+ persists credentials in the macOS Keychain
@@ -252,19 +400,40 @@ export class PoolStore {
    * Only SECONDARY pool accounts get isolated HOME directories, created
    * and signed in via /agy add-account.
    *
+   * Deleting the primary slot is a deliberate user decision and is FINAL:
+   * re-creating it on every boot resurrected a row the user had removed. The
+   * decision is recorded as `primarySeeded` (persisted), so it survives
+   * restarts, upgrades and multi-process boots. `/agy auth` (or a fresh
+   * `pool.json`) is the explicit way back.
+   *
    * `getSysProxy` is called only when a primary actually has to be created
    * (the caller owns the host dependency), so the system-proxy probe keeps its
    * old lazy timing.
    */
-  bootstrapDefaultAccount(data: AccountPoolData, getSysProxy?: () => string | undefined): AccountPoolData {
-    // The primary slot represents whatever account is currently logged into
-    // the REAL system HOME (`agy login` / `agy logout` outside DSH). It must
-    // ALWAYS exist: it used to be created only for an empty pool, so deleting
-    // it while other accounts remained made the system-HOME login invisible
-    // forever — the UI fell back to an isolated account and looked "stale"
-    // after every external re-login. Users who don't want it can disable it.
-    const hasSystemHome = data.accounts.some((a) => a.systemHome)
-    if (hasSystemHome) return data
+  bootstrapDefaultAccount(
+    data: AccountPoolData,
+    getSysProxy: (() => string | undefined) | undefined,
+    opts: { firstRun: boolean },
+  ): AccountPoolData {
+    if (data.accounts.some((a) => a.systemHome)) {
+      // A live primary exists: the seed already happened. Nothing to write —
+      // loading an existing pool must never rewrite account data (locale
+      // changes are display-only).
+      return data
+    }
+    // The marker is the authority: once seeded, a missing primary means the
+    // user deleted it. `primaryDismissed` is honoured too: it is the flag an
+    // older build wrote for exactly this decision, and a pool written by that
+    // build must not resurrect the row either.
+    if (data.primarySeeded === true) return data
+    if (data.primaryDismissed === true && data.accounts.length > 0) return data
+    // Pre-marker installs (pool.json written before this flag existed): the
+    // installation already happened, so a missing primary slot is an existing
+    // decision, not a first run. Adopt it and back-fill the marker.
+    if (!opts.firstRun) {
+      data.primarySeeded = true
+      return this.persist(data)
+    }
 
     const sysProxy = getSysProxy?.()
     const primary: ManagedAccount = {
@@ -282,6 +451,7 @@ export class PoolStore {
 
     data.accounts.unshift(primary)
     data.primaryAccountId = primary.id
+    data.primarySeeded = true
     return this.persist(data)
   }
 
