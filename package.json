@@ -1,6 +1,6 @@
 {
   "name": "pi-agy-link",
-  "version": "1.7.0",
+  "version": "2.0.0",
   "description": "Google Antigravity (agy CLI) provider & multi-account pool extension for Pi Coding Agent and PiCrust.",
   "type": "module",
   "license": "MIT",
@@ -73,6 +73,7 @@
     "dist/pi-extension.js",
     "dist/bridge.mjs",
     "dist/mcp-sanitize.mjs",
+    "dist/plugins/agy-rehydrate",
     "assets/icon.svg",
     "README.md",
     "LICENSE",

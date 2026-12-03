@@ -1,0 +1,8 @@
+{
+  "name": "agy-rehydrate",
+  "displayName": "AGY Lossless Rehydrate (v2)",
+  "version": "2.0.0",
+  "description": "Zero-overhead PreInvocation hook bundled with pi-agy-link: preserves prompt cache on normal turns and compactly rehydrates timeline, /fork lineage, agy-fast/agy-ptc file state, git status, and active specs after compaction with strict credential-file filtering.",
+  "author": "pi-agy-link",
+  "repository": "https://github.com/charlescroft/pi-agy-link"
+}

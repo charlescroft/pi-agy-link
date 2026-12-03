@@ -1,0 +1,11 @@
+{
+  "lossless-rehydrate": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','agy-rehydrate'):'',h?p.join(h,'.gemini','config','plugins','agy-rehydrate'):'',p.join('.agents','plugins','agy-rehydrate'),'.']){if(d){var s=p.resolve(d,'scripts','rehydrate-hook.mjs');if(f.existsSync(s)){import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}')});break;}}}\"",
+        "timeout": 15
+      }
+    ]
+  }
+}

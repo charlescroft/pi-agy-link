@@ -1,5 +1,39 @@
 # Changelog
 
+## 2.0.0 (2026-12-03)
+
+### English
+
+- **New First-Class Plugin Manager (`src/host/agy-plugins.ts`)**:
+  - Replaced legacy `justhil/agy-tool` hardcoding with a structured 3-plugin catalog exposed via `/agy plugin <enable|disable> <name>` and `AgyWidgetState.settings.plugins`:
+    - **`agy-fast`** (`https://github.com/INK-Q/agy-fast.git`): auto-cloned/updated and installed into `agy` for batched search, symbol outlines, atomic multi-file edits, concurrent checks, and `<50ms` `SessionStart` snapshot.
+    - **`agy-ptc`** (`https://github.com/Aliothmoon/agy-ptc.git`, `plugin/` subdir): auto-cloned/updated and installed into `agy` for Go static binary Programmatic Tool Calling with Tree-sitter AST and transactional symbol edits.
+    - **`agy-rehydrate`** (bundled inside `pi-agy-link` at `dist/plugins/agy-rehydrate`): installed directly from `pi-agy-link` with zero external repo dependency.
+- **Bundled & Upgraded `agy-rehydrate` v2.0.0 (`plugins/agy-rehydrate/`)**:
+  - **Strict Credential-File Filtering**: Blocks `.env*`, `.pem`/`.key`/`.p12`, `auth.json`, `credentials*`, `antigravity-oauth-token`, SSH/AWS/GPG keys, and `.npmrc` from ever being rehydrated into context.
+  - **Compact Post-Compaction Budgets**: Tightened per-section budgets (`12k/22k/12k/22k` chars, `36KB` step cap, configurable via `AGY_REHYDRATE_MAX_BYTES`) to prevent immediate re-compaction.
+  - **`agy-fast` / `agy-ptc` Tool Awareness**: Recognizes `read_slices`, `quick_outline`, and `apply_edits` in trajectory file tracking.
+  - **Live Git Workspace Snapshot**: Appends a compact `<git-workspace-status>` (`git status --short --branch`, 500ms timeout, max 20 lines) after compaction.
+  - **Resilient Self-Locating Hook**: `hooks.json` dynamically resolves `scripts/rehydrate-hook.mjs` across `PLUGIN_ROOT`, `AGY_PLUGIN_ROOT`, and `~/.gemini/config/plugins/agy-rehydrate`, with top-level `try/catch` returning `{}` on any failure.
+- **Build & Packaging**:
+  - Updated `scripts/build-pi.mjs` and `package.json` `files` to bundle `dist/plugins/agy-rehydrate` in the zero-dependency npm package.
+
+### 中文
+
+- **全新三大一等插件自动安装管理（`src/host/agy-plugins.ts`）**：
+  - 移除旧版对 `justhil/agy-tool` 的硬编码依赖，通过 `/agy plugin <enable|disable> <name>` 与 `AgyWidgetState.settings.plugins` 原生支持 3 个插件的自动安装与启停：
+    - **`agy-fast`**（GitHub `https://github.com/INK-Q/agy-fast.git`）：自动克隆/更新并安装至 `agy`，提供批量搜索、符号大纲、跨文件原子编辑、并发检查与 `<50ms` 启动快照。
+    - **`agy-ptc`**（GitHub `https://github.com/Aliothmoon/agy-ptc.git` `plugin/` 子目录）：自动克隆/更新并安装至 `agy`，提供 Go 静态二进制 Programmatic Tool Calling、Tree-sitter AST 符号级编辑与事务回滚。
+    - **`agy-rehydrate`**（**内置于 `pi-agy-link`** `dist/plugins/agy-rehydrate`）：直接从 `pi-agy-link` 安装到 `agy` 插件目录，无需外部仓库。
+- **内置重构升级版 `agy-rehydrate` v2.0.0（`plugins/agy-rehydrate/`）**：
+  - **严格敏感凭证文件过滤**：彻底屏蔽 `.env*`、`.pem`/`.key`/`.p12`、`auth.json`、`credentials*`、`antigravity-oauth-token`、SSH/AWS/GPG 密钥及 `.npmrc`，防止压缩回水泄露凭证。
+  - **紧凑上下文预算（防二次压缩）**：收紧各段默认预算（`12k/22k/12k/22k` 字符、单步上限 `36KB`，支持 `AGY_REHYDRATE_MAX_BYTES` 环境变量调整），避免刚压缩完立刻再次膨胀。
+  - **适配 `agy-fast` / `agy-ptc` 工具链**：轨迹文件追踪新增识别 `read_slices`、`quick_outline`、`apply_edits` 等批量工具。
+  - **实时工作区 `git` 状态快照**：压缩回水时附加精简 `<git-workspace-status>`（`git status --short --branch`，500ms 超时、最多 20 行），立即对齐真实磁盘状态。
+  - **自适应路径定位与异常兜底**：`hooks.json` 自动在 `PLUGIN_ROOT`、`AGY_PLUGIN_ROOT`、`~/.gemini/config/plugins/agy-rehydrate` 等路径定位脚本；顶层 `try/catch` 兜底返回 `{}`，确保正常回合 `<10ms` 零前缀污染。
+- **构建与打包**：
+  - 更新 `scripts/build-pi.mjs` 与 `package.json` `files`，将 `dist/plugins/agy-rehydrate` 随零依赖 npm 包一并分发。
+
 ## 1.7.0 (2026-11-27)
 
 ### English

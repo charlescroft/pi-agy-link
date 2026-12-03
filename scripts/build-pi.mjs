@@ -50,6 +50,7 @@ try {
   cpSync(join(root, 'src', 'host', 'bridge.mjs'), bridgeOut)
   chmodSync(bridgeOut, 0o755)
   chmodSync(join(root, 'dist', 'mcp-sanitize.mjs'), 0o755)
+  cpSync(join(root, 'plugins', 'agy-rehydrate'), join(root, 'dist', 'plugins', 'agy-rehydrate'), { recursive: true })
 } catch {}
 
-console.log('Built dist/pi-extension.js, dist/bridge.mjs, and dist/mcp-sanitize.mjs successfully')
+console.log('Built dist/pi-extension.js, dist/bridge.mjs, dist/mcp-sanitize.mjs, and dist/plugins/agy-rehydrate successfully')
