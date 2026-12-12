@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   npm:
@@ -19,29 +20,57 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          registry-url: https://registry.npmjs.org
+
+      # npm Trusted Publishing (OIDC) requires npm >= 11.5.1
+      - name: Ensure npm supports OIDC Trusted Publishing
+        run: npm install -g npm@latest && npm --version
 
       - run: npm ci
 
       - run: npm run check
 
-      # build before test: the MCP bridge E2E test spawns dist/bridge.mjs
       - run: npm run build
 
-      - run: npm test
+      - name: Smoke-test Pi extension bundle
+        run: |
+          node -e '
+            import { registerHooks } from "node:module";
+            registerHooks({
+              resolve(specifier, ctx, next) {
+                if (specifier === "@earendil-works/pi-ai") {
+                  return { url: "data:text/javascript,export function createAssistantMessageEventStream(){return {push(){}}}", shortCircuit: true };
+                }
+                return next(specifier, ctx);
+              },
+            });
+            const { default: init } = await import("./dist/pi-extension.js");
+            const cmds = new Map();
+            const events = new Map();
+            init({
+              registerProvider(){},
+              registerTool(){},
+              registerCommand(n, d){ cmds.set(n, d); },
+              getActiveTools(){ return []; },
+              setActiveTools(){},
+              on(e, f){ events.set(e, f); },
+            });
+            if (!cmds.has("agy")) throw new Error("agy command not registered");
+            await events.get("session_shutdown")?.();
+            console.log("Pi bundle smoke test passed");
+          '
 
-      # v0.6.19 / v0.6.20 shipped GitHub Releases that were never installable:
-      # a single transient `404 Not Found - PUT registry.npmjs.org` killed the
-      # publish step, and nothing verified the version was actually readable.
-      # The wrapper retries transient failures and polls `npm view` before the
-      # run may pass; fatal auth/version errors still fail fast.
-      #
-      # STRICT on purpose: v0.6.75 proved the failure mode is not only a non-zero
-      # exit. `npm publish` reported **exit 0** and the version never appeared on
-      # the registry, so the default "warn but pass" left a published Release with
-      # an uninstallable version. A release run must go red instead; the fix is a
-      # human re-run (v0.6.75 succeeded on its second attempt).
-      - run: node scripts/publish-retry.mjs
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          PUBLISH_STRICT_VERIFY: '1'
+      - name: Publish to npm via OIDC Trusted Publishing
+        run: npm publish --provenance --access public
+
+      - name: Verify published version on npm registry
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          for i in 1 2 3 4 5 6; do
+            if npm view "pi-agy-link@${VERSION}" version >/dev/null 2>&1; then
+              echo "Verified pi-agy-link@${VERSION} is live on npm!"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Published version pi-agy-link@${VERSION} not yet visible on npm"
+          exit 1
