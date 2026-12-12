@@ -1,14 +1,24 @@
 import { createHash } from 'node:crypto'
-import { existsSync, statSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { dirname, isAbsolute, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent'
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai'
 import { createHostServices } from '../host/services.ts'
-import { listPlugins, manageAgyPlugin } from '../host/agy-plugins.ts'
+import {
+  mcpRegistryTargets,
+  registerBridgeMcpConfig,
+  startMcpBridge,
+  teardownBridgeState,
+  type ToolsServiceLike,
+} from '../host/mcp-bridge.ts'
+import { invalidateToolStateCaches, isBridgeKey } from '../host/mcp-registry.ts'
+import { writeFileAtomicSync } from '../common/atomic-write.ts'
+import { installAgyPluginSource, listPlugins, manageAgyPlugin } from '../host/agy-plugins.ts'
 import { runBootHygiene } from '../host/boot-hygiene.ts'
 import { scheduleBootMaintenance } from '../host/boot-maintenance.ts'
 import { cacheMetrics, formatCacheReport } from '../host/cache-metrics.ts'
-import { MIN_AGY_VERSION, compareVersions, parseVersion, probeProcess } from '../host/runner.ts'
+import { MIN_AGY_VERSION, compareVersions, isolatedHomeEnv, parseVersion, probeProcess } from '../host/runner.ts'
 import { defineAgyMirrorTool } from '../provider/mirror/definition.ts'
 import { defineAgyImageTool } from '../host/image-tool.ts'
 import { mergeCatalogWithQuotaModels, quotaCatalogForAccount } from '../domain/models/quota-catalog.ts'
@@ -513,6 +523,89 @@ function emitOutput(ctx: ExtensionCommandContext, text: string, type: 'info' | '
 export default function (pi: ExtensionAPI): void {
   let onAdaptersUpdated = () => {}
   const piSessionCwds = new Map<string, string>()
+  const piAgents = new Map<string, { session: { id: string } }>()
+  const getOrCreatePiAgent = (id: string): { session: { id: string } } => {
+    let agent = piAgents.get(id)
+    if (!agent) {
+      agent = { session: { id } }
+      piAgents.set(id, agent)
+    }
+    return agent
+  }
+  type PiToolCtxLike = {
+    executeTool?: (
+      name: string,
+      args: unknown,
+      options?: { signal?: AbortSignal },
+    ) => Promise<{ content?: unknown[]; isError?: boolean }>
+  }
+  let lastPiActiveTools: Array<{ name: string; description: string; parameters: Record<string, unknown> }> = []
+  let lastToolCtx: PiToolCtxLike | null = null
+  const isInternalAgyTool = (name: string): boolean =>
+    name === 'agy_tool' || name === 'agy_ask' || name === 'agy_image'
+  // Never reverse-bridge Pi's built-in file/shell tools back into agy: agy has
+  // superior native equivalents (read_file, write_file, edit_file, run_command)
+  // and Pi extensions do not expose a standalone executeTool handle outside an
+  // active tool call.
+  const AGY_NATIVE_OVERLAP_TOOLS = new Set([
+    'read',
+    'write',
+    'edit',
+    'bash',
+    'find',
+    'grep',
+    'ls',
+  ])
+  const isBridgeablePiTool = (name: string): boolean =>
+    !isInternalAgyTool(name) && !AGY_NATIVE_OVERLAP_TOOLS.has(name)
+  const piToolsService: ToolsServiceLike = {
+    schemas: () => {
+      if (lastPiActiveTools.length > 0) {
+        return lastPiActiveTools.filter((t) => isBridgeablePiTool(t.name))
+      }
+      try {
+        const piAny = pi as unknown as {
+          getActiveTools?: () => string[]
+          getAllTools?: () => Array<{ name: string; description?: string; parameters?: unknown }>
+        }
+        const activeSet = new Set(piAny.getActiveTools?.() ?? [])
+        return (piAny.getAllTools?.() ?? [])
+          .filter((t) => activeSet.has(t.name) && isBridgeablePiTool(t.name))
+          .map((t) => ({
+            name: t.name,
+            description: t.description ?? '',
+            parameters: (t.parameters as Record<string, unknown>) ?? { type: 'object', properties: {} },
+          }))
+      } catch {
+        return []
+      }
+    },
+    execute: async (input) => {
+      const firstCall = Array.isArray(input.calls) && input.calls.length > 0 ? input.calls[0] : undefined
+      const toolName = firstCall?.name ?? input.name ?? ''
+      const toolArgs = firstCall?.arguments ?? input.arguments ?? {}
+      if (!toolName) {
+        throw new Error('Missing tool name in bridge execution request.')
+      }
+      if (!lastToolCtx || typeof lastToolCtx.executeTool !== 'function') {
+        throw new Error(
+          `Pi tool "${toolName}" cannot execute yet (no active ExtensionToolContext in this session).`,
+        )
+      }
+      const outcome = await lastToolCtx.executeTool(toolName, toolArgs, {
+        signal: input.signal,
+      })
+      const content = Array.isArray(outcome.content) ? outcome.content : []
+      if (outcome.isError) {
+        const errText = content
+          .map((c: any) => (c && typeof c.text === 'string' ? c.text : ''))
+          .filter(Boolean)
+          .join('\n')
+        throw new Error(errText || `Pi tool "${toolName}" failed`)
+      }
+      return { content }
+    },
+  }
   const isExistingDir = (raw: unknown): raw is string => {
     if (typeof raw !== 'string') return false
     const trimmed = raw.trim()
@@ -563,6 +656,14 @@ export default function (pi: ExtensionAPI): void {
           },
         }
       }
+      if (name === 'agents') {
+        return {
+          get: (id: unknown) => (typeof id === 'string' ? getOrCreatePiAgent(id) : undefined),
+        }
+      }
+      if (name === 'tools') {
+        return piToolsService
+      }
       return undefined
     },
     effect: () => () => {},
@@ -574,7 +675,118 @@ export default function (pi: ExtensionAPI): void {
     },
   }
 
-  const services = createHostServices(mockCtx as unknown as Parameters<typeof createHostServices>[0], {})
+  // Reverse MCP bridge defaults OFF in Pi: agy uses its own native file/shell
+  // tools and Pi handles ask_user_question via direct stream interception.
+  // Users can still opt in with `/agy mcp-bridge on` if desired.
+  const services = createHostServices(mockCtx as unknown as Parameters<typeof createHostServices>[0], {
+    mcpBridge: false,
+  })
+  const pruneStaleDshBridgeConfigs = (): void => {
+    try {
+      const current = services.getConfig()
+      const accountDirs = services.pool
+        .getAccounts()
+        .map((a) => a.dir)
+        .filter((d): d is string => typeof d === 'string' && d !== '')
+      const targets = mcpRegistryTargets(
+        current,
+        accountDirs,
+        isolatedHomeEnv,
+        services.activeCwds()[0] || process.cwd(),
+      )
+      for (const file of targets) {
+        if (!existsSync(file)) continue
+        try {
+          const raw = readFileSync(file, 'utf8').trim()
+          if (raw === '') {
+            writeFileAtomicSync(file, JSON.stringify({ mcpServers: {} }, null, 2) + '\n')
+            continue
+          }
+          const parsed = JSON.parse(raw) as Record<string, unknown>
+          const servers = parsed?.mcpServers
+          if (!servers || typeof servers !== 'object' || Array.isArray(servers)) continue
+          const map = servers as Record<string, unknown>
+          const staleKeys = Object.keys(map).filter((k) => isBridgeKey(k))
+          if (staleKeys.length === 0) continue
+          for (const k of staleKeys) delete map[k]
+          writeFileAtomicSync(file, JSON.stringify(parsed, null, 2) + '\n')
+          invalidateToolStateCaches(file, staleKeys)
+        } catch {
+          // best-effort cleanup
+        }
+      }
+    } catch {
+      // best-effort cleanup
+    }
+  }
+  let bridgeStarting = false
+  let bridgeDisposed = false
+  const bridgeScript = (() => {
+    try {
+      const here = dirname(fileURLToPath(import.meta.url))
+      const sibling = join(here, 'bridge.mjs')
+      if (existsSync(sibling)) return sibling
+      const distSibling = join(here, '..', '..', 'dist', 'bridge.mjs')
+      if (existsSync(distSibling)) return distSibling
+      return sibling
+    } catch {
+      return ''
+    }
+  })()
+  const syncMcpBridge = (): void => {
+    const cfg = services.getConfig()
+    const want = !bridgeDisposed && cfg.enabled && cfg.mcpBridge && bridgeScript !== '' && existsSync(bridgeScript)
+    if (!want) {
+      if (services.bridgeState.bridge !== null) {
+        void teardownBridgeState(services.bridgeState).finally(() => pruneStaleDshBridgeConfigs())
+      } else {
+        pruneStaleDshBridgeConfigs()
+      }
+      return
+    }
+    if (want && services.bridgeState.bridge === null && !bridgeStarting) {
+      bridgeStarting = true
+      void (async () => {
+        try {
+          const bridge = await startMcpBridge({
+            bridgeScript,
+            tools: () => piToolsService,
+            allowlist: () => services.getConfig().mcpToolAllowlist,
+            scope: () => services.getConfig().mcpBridgeScope,
+            alwaysLoadMaxBytes: () => services.getConfig().mcpAlwaysLoadMaxBytes,
+            resolveStep: (token) => services.bridgeSteps.resolve(token),
+            log: services.log,
+          })
+          const current = services.getConfig()
+          if (bridgeDisposed || !current.enabled || !current.mcpBridge) {
+            await bridge.close()
+            return
+          }
+          services.bridgeState.bridge = bridge
+          const accountDirs = services.pool
+            .getAccounts()
+            .map((a) => a.dir)
+            .filter((d): d is string => typeof d === 'string' && d !== '')
+          const targets = mcpRegistryTargets(
+            current,
+            accountDirs,
+            isolatedHomeEnv,
+            services.activeCwds()[0] || process.cwd(),
+          )
+          for (const file of targets) {
+            registerBridgeMcpConfig(services.bridgeState, file, current.mcpSchemaDoctor)
+          }
+          services.log('pi mcp bridge ready at ' + bridge.url)
+        } catch (err) {
+          await teardownBridgeState(services.bridgeState)
+          services.log('pi mcp bridge failed to start: ' + String(err))
+        } finally {
+          bridgeStarting = false
+        }
+      })()
+    }
+  }
+  syncMcpBridge()
   runBootHygiene(services)
   const stopBootMaintenance = scheduleBootMaintenance({
     accounts: () => services.pool.getAccounts(),
@@ -710,14 +922,52 @@ export default function (pi: ExtensionAPI): void {
             typeof context?.systemPrompt === 'string' &&
             /context summarization assistant|ONLY output the structured summary|summariz|compaction/i.test(context.systemPrompt)
           const effectiveTools = isCompactionCall ? [] : activeTools
+          if (Array.isArray(effectiveTools) && effectiveTools.length > 0) {
+            lastPiActiveTools = effectiveTools.map((t) => ({
+              name: t.name,
+              description: t.description ?? '',
+              parameters: (t.parameters as Record<string, unknown>) ?? { type: 'object', properties: {} },
+            }))
+          }
+          const streamSignal = options?.signal ?? new AbortController().signal
+          if (
+            services.getConfig().mcpBridge &&
+            hasSessionId &&
+            !isCompactionCall &&
+            Array.isArray(effectiveTools) &&
+            effectiveTools.length > 0
+          ) {
+            services.bridgeSteps.capture({
+              agent: getOrCreatePiAgent(options.sessionId),
+              signal: streamSignal,
+              toolStep: { declarations: effectiveTools },
+            })
+          }
           const hasPiAskUserQuestion = Boolean(
             effectiveTools?.some((t) => t.name === 'ask_user_question'),
           )
+          // Pi core 1.8+ strips `hiddenDeclarations` (like `agy_tool`) from `context.tools`
+          // even while the tool remains active and callable. Restore `agy_tool` in the
+          // adapter-facing tool list so `resolveCallContext` keeps `hasToolSupport = true`
+          // and native tool-card mirroring stays enabled.
+          const piActiveNames = typeof (pi as any).getActiveTools === 'function'
+            ? (pi as any).getActiveTools()
+            : undefined
+          const agyToolCallable =
+            mirrorToolActive &&
+            (!Array.isArray(piActiveNames) || piActiveNames.includes('agy_tool'))
+          const adapterTools =
+            !isCompactionCall &&
+            agyToolCallable &&
+            Array.isArray(effectiveTools) &&
+            !effectiveTools.some((t) => t.name === 'agy_tool')
+              ? [...effectiveTools, { name: 'agy_tool', description: 'Antigravity Tool Mirror' }]
+              : effectiveTools
           const iter = services.adapter.stream({
             provider: AGY_PROVIDER_ID,
             model: model.id,
             messages: dshMessages as any,
-            ...(effectiveTools !== undefined ? { tools: effectiveTools as any } : {}),
+            ...(adapterTools !== undefined ? { tools: adapterTools as any } : {}),
             ...(hasSessionId && !isCompactionCall ? { sessionId: options.sessionId as any } : {}),
             ...(isCompactionCall
               ? {
@@ -725,7 +975,7 @@ export default function (pi: ExtensionAPI): void {
                   system: context.systemPrompt,
                 }
               : {}),
-            signal: options?.signal,
+            signal: streamSignal,
             reasoningEffort: reasoning,
           })
 
@@ -910,9 +1160,162 @@ export default function (pi: ExtensionAPI): void {
   registerAgyProvider()
   void refreshBootState()
 
+  const syncAgyToolsForModel = (ctx?: unknown): void => {
+    try {
+      const provider = (ctx as { model?: { provider?: string } } | undefined)?.model?.provider
+      if (typeof provider !== 'string' || provider === '') return
+      const isAgy = provider === AGY_PROVIDER_ID
+      mirrorToolActive = isAgy
+      const cfg = services.getConfig()
+      const piAny = pi as unknown as {
+        getActiveTools?: () => string[]
+        setActiveTools?: (names: string[]) => void
+      }
+      if (typeof piAny.getActiveTools !== 'function' || typeof piAny.setActiveTools !== 'function') return
+      const current = piAny.getActiveTools()
+      if (!Array.isArray(current)) return
+      let next = current.filter((n) => {
+        if (!isAgy && n === 'agy_tool') return false
+        if (!cfg.askTool && n === 'agy_ask') return false
+        if (!cfg.imageTool && n === 'agy_image') return false
+        return true
+      })
+      if (isAgy && !next.includes('agy_tool')) {
+        next = [...next, 'agy_tool']
+      }
+      const changed = next.length !== current.length || next.some((n, i) => n !== current[i])
+      if (changed) {
+        piAny.setActiveTools(next)
+      }
+    } catch {
+      // Ignore if host does not support dynamic activeTools mutation
+    }
+  }
+
+  const sanitizeAgyToolHistoryForNonAgy = (messages: unknown[]): { changed: boolean; messages: unknown[] } => {
+    let changed = false
+    const strippedCallIds = new Set<string>()
+    const out: unknown[] = []
+    const appendTextToLastAssistant = (text: string): boolean => {
+      if (out.length === 0) return false
+      const prev = out[out.length - 1]
+      if (!prev || typeof prev !== 'object') return false
+      const prevMsg = prev as Record<string, unknown>
+      if (prevMsg.role !== 'assistant') return false
+      if (Array.isArray(prevMsg.content)) {
+        const nextContent = [...prevMsg.content, { type: 'text', text }]
+        out[out.length - 1] = { ...prevMsg, content: nextContent }
+        return true
+      }
+      if (typeof prevMsg.content === 'string') {
+        out[out.length - 1] = {
+          ...prevMsg,
+          content: prevMsg.content ? `${prevMsg.content}\n\n${text}` : text,
+        }
+        return true
+      }
+      return false
+    }
+    for (const raw of messages) {
+      if (!raw || typeof raw !== 'object') {
+        out.push(raw)
+        continue
+      }
+      const msg = raw as Record<string, unknown>
+      const msgCallId = typeof msg.toolCallId === 'string' ? msg.toolCallId : ''
+      if (
+        msg.role === 'toolResult' &&
+        (msg.toolName === 'agy_tool' || (msgCallId !== '' && strippedCallIds.has(msgCallId)))
+      ) {
+        changed = true
+        const text = Array.isArray(msg.content)
+          ? (msg.content as Array<{ type?: string; text?: string }>)
+              .filter((p) => p?.type === 'text' && typeof p.text === 'string')
+              .map((p) => p.text)
+              .join('\n')
+          : typeof msg.content === 'string'
+            ? msg.content
+            : ''
+        const trimmed = text.trim()
+        const isNotFoundNoise = /^Tool\s+agy_tool\s+not\s+found$/i.test(trimmed)
+        const normalized = isNotFoundNoise
+          ? '[Previous Antigravity action result unavailable in this chat mode.]'
+          : trimmed.length > 1600
+            ? trimmed.slice(0, 1600) + '…'
+            : trimmed
+        if (normalized !== '') {
+          const summaryBlock = isNotFoundNoise
+            ? normalized
+            : `[Previous Antigravity tool result]:\n${normalized}`
+          // Fold into the preceding assistant message so we never introduce
+          // synthetic `user` messages or break strict user/assistant alternation.
+          if (!appendTextToLastAssistant(summaryBlock)) {
+            out.push({
+              role: 'assistant',
+              content: [{ type: 'text', text: summaryBlock }],
+              ...(msg.timestamp !== undefined ? { timestamp: msg.timestamp } : {}),
+            })
+          }
+        }
+        continue
+      }
+      if (msg.role === 'assistant' && Array.isArray(msg.content)) {
+        let msgChanged = false
+        let hasRemainingToolCall = false
+        const nextContent: unknown[] = []
+        for (const part of msg.content as Array<Record<string, unknown>>) {
+          if (part && part.type === 'toolCall' && part.name === 'agy_tool') {
+            msgChanged = true
+            changed = true
+            if (typeof part.id === 'string' && part.id !== '') {
+              strippedCallIds.add(part.id)
+            }
+            const args = (part.arguments && typeof part.arguments === 'object' ? part.arguments : {}) as Record<string, unknown>
+            const innerTool = typeof args.tool === 'string' && args.tool ? args.tool : 'tool'
+            const summary = args.input !== undefined ? JSON.stringify(args.input).slice(0, 240) : ''
+            nextContent.push({
+              type: 'text',
+              text: `[Previous Antigravity action: ${innerTool}${summary ? ` ${summary}` : ''}]`,
+            })
+          } else {
+            if (part && part.type === 'toolCall') {
+              hasRemainingToolCall = true
+            }
+            nextContent.push(part)
+          }
+        }
+        if (msgChanged) {
+          // If the previous emitted message is already an assistant message
+          // (from a prior folded agy_tool step), merge content blocks so
+          // consecutive assistant messages never accumulate either.
+          const prev = out.length > 0 ? (out[out.length - 1] as Record<string, unknown>) : undefined
+          if (prev && prev.role === 'assistant' && Array.isArray(prev.content) && !hasRemainingToolCall) {
+            out[out.length - 1] = {
+              ...prev,
+              content: [...prev.content, ...nextContent],
+              ...(prev.stopReason === 'toolUse' ? { stopReason: 'stop' } : {}),
+            }
+          } else {
+            const nextMsg: Record<string, unknown> = { ...msg, content: nextContent }
+            if (!hasRemainingToolCall && msg.stopReason === 'toolUse') {
+              nextMsg.stopReason = 'stop'
+            }
+            out.push(nextMsg)
+          }
+        } else {
+          out.push(msg)
+        }
+        continue
+      }
+      out.push(msg)
+    }
+    return { changed, messages: out }
+  }
+
   pi.on('session_start', async (_event, ctx) => {
     lastUiCtx = ctx
     recordSessionCwd(ctx)
+    syncAgyToolsForModel(ctx)
     startBgQuotaTimer()
     publishAgyUi(ctx, services)
     publishBackgroundTasksUi(ctx, snapshotBackgroundTasks())
@@ -921,13 +1324,52 @@ export default function (pi: ExtensionAPI): void {
   pi.on('session_switch', async (_event, ctx) => {
     lastUiCtx = ctx
     recordSessionCwd(ctx)
+    syncAgyToolsForModel(ctx)
     publishAgyUi(ctx, services)
     publishBackgroundTasksUi(ctx, snapshotBackgroundTasks())
+  })
+
+  pi.on('model_select', async (_event, ctx) => {
+    lastUiCtx = ctx
+    syncAgyToolsForModel(ctx)
+  })
+
+  pi.on('before_agent_start', async (event: any, ctx) => {
+    lastUiCtx = ctx
+    recordSessionCwd(ctx)
+    syncAgyToolsForModel(ctx)
+    const provider = (ctx as { model?: { provider?: string } } | undefined)?.model?.provider
+    const isAgy = provider === AGY_PROVIDER_ID
+    const cfg = services.getConfig()
+    const selectedTools = event?.systemPromptOptions?.selectedTools
+    if (Array.isArray(selectedTools)) {
+      const filtered = selectedTools.filter((name: unknown) => {
+        if (!isAgy && name === 'agy_tool') return false
+        if (!cfg.askTool && name === 'agy_ask') return false
+        if (!cfg.imageTool && name === 'agy_image') return false
+        return true
+      })
+      if (filtered.length !== selectedTools.length) {
+        selectedTools.splice(0, selectedTools.length, ...filtered)
+      }
+    }
+  })
+
+  pi.on('context', async (event: any, ctx: any) => {
+    const provider = ctx?.model?.provider
+    if (typeof provider === 'string' && provider !== '' && provider !== AGY_PROVIDER_ID && Array.isArray(event?.messages)) {
+      const res = sanitizeAgyToolHistoryForNonAgy(event.messages)
+      if (res.changed) {
+        return { messages: res.messages }
+      }
+    }
+    return undefined
   })
 
   pi.on('turn_start', async (_event, ctx) => {
     lastUiCtx = ctx
     recordSessionCwd(ctx)
+    syncAgyToolsForModel(ctx)
   })
 
   pi.on('turn_end', async (_event, ctx) => {
@@ -937,7 +1379,22 @@ export default function (pi: ExtensionAPI): void {
     void maybeRefreshActiveQuotaInBackground(false)
   })
 
+  // agy manages its own internal auto-compaction at `autoCompactOverride`.
+  // Pi Core's auto-compaction fires ~reserveTokens (16K) earlier and cannot shrink
+  // an in-flight agy process's context, causing repeated Pi compactions on every
+  // agy_tool step until agy compacts itself. Cancel automatic Pi compactions for
+  // agy-link while preserving explicit manual `/compact`.
+  pi.on('session_before_compact', async (event: any, ctx: any) => {
+    const provider = ctx?.model?.provider
+    if (provider === AGY_PROVIDER_ID && event?.reason !== 'manual') {
+      return { cancel: true }
+    }
+    return undefined
+  })
+
   pi.on('session_shutdown', async () => {
+    bridgeDisposed = true
+    void teardownBridgeState(services.bridgeState)
     mirrorToolActive = false
     lastUiCtx = undefined
     unregisterBackgroundTaskSink()
@@ -979,7 +1436,12 @@ export default function (pi: ExtensionAPI): void {
         },
         required: ['prompt'],
       } as any,
-      execute: async (_toolCallId, params: Record<string, unknown>, signal) => {
+      prepareLoadout: () =>
+        services.getConfig().imageTool ? undefined : { hiddenDeclarations: [imageToolDef.name] },
+      execute: async (_toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal, _onUpdate?: unknown, ctx?: unknown) => {
+        if (ctx && typeof (ctx as PiToolCtxLike).executeTool === 'function') {
+          lastToolCtx = ctx as PiToolCtxLike
+        }
         if (!services.getConfig().imageTool) {
           throw new Error('agy_image is disabled (/agy image-tool on)')
         }
@@ -989,7 +1451,7 @@ export default function (pi: ExtensionAPI): void {
           details: {},
         }
       },
-    })
+    } as any)
   }
   ensureImageToolRegistered()
 
@@ -999,6 +1461,7 @@ export default function (pi: ExtensionAPI): void {
     name: mirrorTool.name,
     label: 'Antigravity Tool Mirror',
     description: mirrorTool.description,
+    defaultActive: false,
     parameters: {
       type: 'object',
       properties: {
@@ -1010,7 +1473,11 @@ export default function (pi: ExtensionAPI): void {
       },
       required: ['run', 'step'],
     } as any,
-    execute: async (_toolCallId, params: Record<string, unknown>, signal) => {
+    prepareLoadout: () => ({ hiddenDeclarations: [mirrorTool.name] }),
+    execute: async (_toolCallId: string, params: Record<string, unknown>, signal?: AbortSignal, _onUpdate?: unknown, ctx?: unknown) => {
+      if (ctx && typeof (ctx as PiToolCtxLike).executeTool === 'function') {
+        lastToolCtx = ctx as PiToolCtxLike
+      }
       const text = await mirrorTool.execute(params as any, { signal } as any)
       return {
         content: [{ type: 'text' as const, text: typeof text === 'string' ? text : String(text ?? '') }],
@@ -1023,6 +1490,7 @@ export default function (pi: ExtensionAPI): void {
     name: 'agy_ask',
     label: 'Ask Antigravity (agy)',
     description: 'Delegate a one-shot question or task to an Antigravity model via agy CLI.',
+    defaultActive: services.getConfig().askTool,
     parameters: {
       type: 'object',
       properties: {
@@ -1031,7 +1499,12 @@ export default function (pi: ExtensionAPI): void {
       },
       required: ['prompt'],
     } as any,
-    execute: async (_toolCallId, params: { prompt: string; model?: string }) => {
+    prepareLoadout: () =>
+      services.getConfig().askTool ? undefined : { hiddenDeclarations: ['agy_ask'] },
+    execute: async (_toolCallId: string, params: { prompt: string; model?: string }) => {
+      if (!services.getConfig().askTool) {
+        throw new Error('agy_ask is disabled in pi-agy-link settings')
+      }
       const poolData = services.pool.getPoolData()
       const activeId = services.pool.getActiveAccountId('google') ?? poolData.lastActiveAccountId ?? poolData.primaryAccountId
       const acc = activeId ? services.pool.getAccount(activeId) : undefined
@@ -1050,7 +1523,7 @@ export default function (pi: ExtensionAPI): void {
         content: [{ type: 'text' as const, text: out || `(no output; account=${acc?.email ?? 'primary'})` }],
       }
     },
-  })
+  } as any)
 
   pi.registerCommand('agy', {
     description: 'Manage Antigravity (agy-link) accounts, quotas, and proxies',
@@ -1562,19 +2035,43 @@ export default function (pi: ExtensionAPI): void {
         emitOutput(ctx, `scheduleReleaseSeconds set to ${n}s`)
         return
       }
+      if (sub === 'mcp-bridge') {
+        const arg = (rest[0] || '').toLowerCase()
+        if (!arg || arg === 'status') {
+          const cur = services.getConfig().mcpBridge
+          emitOutput(ctx, `Reverse MCP Bridge is ${cur ? 'enabled' : 'disabled'} (${services.bridgeState.bridge ? 'running at ' + services.bridgeState.bridge.url : 'stopped'})`)
+          return
+        }
+        const on = arg === 'on' || arg === 'true' || arg === '1'
+        services.setOverride('mcpBridge', on)
+        syncMcpBridge()
+        publishAgyUi(ctx, services)
+        emitOutput(ctx, `Reverse MCP Bridge ${on ? 'enabled' : 'disabled'}`)
+        return
+      }
       if (sub === 'plugin' && rest[0] && rest[1]) {
         const action = rest[0].toLowerCase()
-        const name = rest[1]
+        const target = rest.slice(1).join(' ').trim()
+        if (action === 'install') {
+          try {
+            await installAgyPluginSource(target, services)
+            publishAgyUi(ctx, services)
+            emitOutput(ctx, `Plugin installed from ${target}`)
+          } catch (err) {
+            emitOutput(ctx, `Failed to install plugin ${target}: ${err instanceof Error ? err.message : String(err)}`, 'error')
+          }
+          return
+        }
         if (action !== 'enable' && action !== 'disable') {
-          emitOutput(ctx, 'Usage: /agy plugin <enable|disable> <name>', 'error')
+          emitOutput(ctx, 'Usage: /agy plugin <enable|disable|install> <name|path|git-url>', 'error')
           return
         }
         try {
-          await manageAgyPlugin(name, action === 'enable', services)
+          await manageAgyPlugin(target, action === 'enable', services)
           publishAgyUi(ctx, services)
-          emitOutput(ctx, `Plugin ${name} ${action === 'enable' ? 'installed/enabled' : 'uninstalled'}`)
+          emitOutput(ctx, `Plugin ${target} ${action === 'enable' ? 'installed/enabled' : 'uninstalled'}`)
         } catch (err) {
-          emitOutput(ctx, `Failed to ${action} plugin ${name}: ${err instanceof Error ? err.message : String(err)}`, 'error')
+          emitOutput(ctx, `Failed to ${action} plugin ${target}: ${err instanceof Error ? err.message : String(err)}`, 'error')
         }
         return
       }

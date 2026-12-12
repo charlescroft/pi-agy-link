@@ -171,3 +171,38 @@ export async function manageAgyPlugin(name: string, enable: boolean, services: H
         }
     }
 }
+
+export async function installAgyPluginSource(source: string, services: HostServices): Promise<void> {
+    const bin = services.bin();
+    if (!bin) throw new Error('agy binary not found');
+    const trimmed = source.trim();
+    if (!trimmed) throw new Error('Plugin path or URL is required');
+
+    let target = trimmed;
+    if (/^(https?:\/\/|git@)/i.test(trimmed)) {
+        const slug = trimmed
+            .replace(/\.git$/i, '')
+            .split('/')
+            .filter(Boolean)
+            .pop()
+            ?.replace(/[^a-zA-Z0-9._-]/g, '-') || `plugin-${Date.now()}`;
+        const cacheRoot = join(homedir(), '.pi', 'agent', 'agy-plugins-cache');
+        const repoDir = join(cacheRoot, slug);
+        if (!existsSync(repoDir)) {
+            const clone = spawnSync('git', ['clone', '--depth', '1', trimmed, repoDir], { encoding: 'utf-8' });
+            if (clone.status !== 0) {
+                const msg = (clone.stderr || clone.stdout || '').trim();
+                throw new Error(msg || `git clone ${trimmed} failed with ${clone.status}`);
+            }
+        } else {
+            spawnSync('git', ['-C', repoDir, 'pull', '--ff-only'], { encoding: 'utf-8' });
+        }
+        target = existsSync(join(repoDir, 'plugin', 'plugin.json')) ? join(repoDir, 'plugin') : repoDir;
+    }
+
+    const inst = spawnSync(bin, ['plugin', 'install', target], { encoding: 'utf-8' });
+    if (inst.status !== 0) {
+        const msg = (inst.stderr || inst.stdout || '').trim();
+        throw new Error(msg || `agy plugin install exited with ${inst.status}`);
+    }
+}
