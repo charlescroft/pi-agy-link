@@ -16,16 +16,34 @@ import {
   type AccountPlanTier,
   type AccountPlanTierSource,
   type AccountPoolData,
+  type BankedQuotaReset,
   type ManagedAccount,
   type ModelFamily,
 } from '../../common/pool-types.ts'
 import { resolvePlanTierMutation } from '../../common/plan-tier.ts'
 import { normalizeModelFamily } from '../../common/quota-bench.ts'
+import { isThirdPartyQuotaError } from '../../common/types/diagnostics.ts'
+import type { PoolSelectionPolicy } from '../../common/routing-types.ts'
 import { applyModelFailure, clearModelCooldown, cooldownUntilFor, dropLegacyModelScopedFamilyCooldowns } from './model-cooldown.ts'
-import { isModelScopedQuotaFailure, parseResetDurationMs } from '../../common/types.ts'
-import { isAccountEligible, orderByExpiry, type DedicatedGroupSource } from './selection.ts'
+import { isAccountEligible, orderCandidates, resolveGoogleAnchorAccountId, type DedicatedGroupSource } from './selection.ts'
 import { AccountAuthFlags } from './auth-state.ts'
 import { materializePrimaryAccount, settleRemovedAccount } from './primary-slot.ts'
+import {
+  clearAccountActivePointersInData,
+  clearAccountCooldownOne,
+  markCreditsAccountActiveInData,
+  peekActiveAccountIdInData,
+  recordCreditsFailureInData,
+  recordCreditsSuccessInData,
+  reorderAccountsInData,
+  resetAccountIdentityInData,
+  resetActivePointersInData,
+  setAccountAiCreditsInData,
+  setAccountBankedResetsInData,
+  setAccountUseG1CreditsInData,
+  setActiveAccountInData,
+  setPrimaryAccountInData,
+} from './pool-extra-ops.ts'
 
 /** State and capabilities AccountPoolManager lends to PoolAdmin. */
 export interface PoolAdminDeps {
@@ -44,6 +62,8 @@ export interface PoolAdminDeps {
   pool: DedicatedGroupSource
   /** The class scheduler (sticky sequential drain) that stays in the manager. */
   selectAccount(family: ModelFamily, model?: string): ManagedAccount | null
+  /** Live pool selection policy (`expiry_first` | `manual_order`). */
+  getPolicy?: () => PoolSelectionPolicy
 }
 
 export class PoolAdmin {
@@ -200,14 +220,7 @@ export class PoolAdmin {
     }
     // Primary-slot bookkeeping (id, dismissal markers, durable credentials).
     settleRemovedAccount(data, removed, this.deps.baseDir)
-    if (data.lastActiveAccountId === id) {
-      data.lastActiveAccountId = undefined
-    }
-    if (data.activeAccountIds) {
-      for (const [fam, accId] of Object.entries(data.activeAccountIds)) {
-        if (accId === id) delete data.activeAccountIds[fam as ModelFamily]
-      }
-    }
+    clearAccountActivePointersInData(data, id)
     this.deps.persist()
     return true
   }
@@ -234,11 +247,16 @@ export class PoolAdmin {
     return true
   }
 
-  setAccountPlanTier(id: string, tier: AccountPlanTier | undefined, source: AccountPlanTierSource = 'inferred'): boolean {
+  setAccountPlanTier(id: string, tier: AccountPlanTier | undefined, source: AccountPlanTierSource = 'inferred', opts?: { allowDowngrade?: boolean }): boolean {
     const acc = this.account(id)
     if (!acc) return false
-    const next = resolvePlanTierMutation(acc, tier, source)
-    if (!next.changed) return true
+    const now = Date.now()
+    const next = resolvePlanTierMutation(acc, tier, source, opts)
+    if (source === 'acp') acc.planTierVerifiedAt = now
+    if (!next.changed) {
+      if (source === 'acp') this.deps.persist()
+      return true
+    }
     if (next.planTier === undefined) delete acc.planTier
     else acc.planTier = next.planTier
     if (next.planTierSource === undefined) delete acc.planTierSource
@@ -264,16 +282,7 @@ export class PoolAdmin {
     const acc = this.account(id)
     if (!acc) return false
     acc.enabled = enabled
-    if (!enabled) {
-      if (data.lastActiveAccountId === id) {
-        data.lastActiveAccountId = undefined
-      }
-      if (data.activeAccountIds) {
-        for (const [fam, accId] of Object.entries(data.activeAccountIds)) {
-          if (accId === id) delete data.activeAccountIds[fam as ModelFamily]
-        }
-      }
-    }
+    if (!enabled) clearAccountActivePointersInData(data, id)
     this.deps.persist()
     return true
   }
@@ -306,24 +315,11 @@ export class PoolAdmin {
   }
 
   /**
-   * Manually pin the active slot for one family (console per-family "设为当前").
-   * Family-scoped except when Argon shares the Gemini Models bucket (links `google` <-> `argon`).
+   * Manually pin the active slot (account-level when `family === 'google'`,
+   * family-scoped otherwise except shared-group `google <-> argon`).
    */
   setActiveAccount(id: string, family: ModelFamily = 'google'): boolean {
-    const data = this.deps.getData()
-    const acc = this.account(id)
-    const now = Date.now()
-    if (!acc || !isAccountEligible(acc, family, now, this.deps.pool)) return false
-    if (!data.activeAccountIds) data.activeAccountIds = {}
-    data.activeAccountIds[family] = id
-    if (!data.manualPinAtByFamily) data.manualPinAtByFamily = {}
-    data.manualPinAtByFamily[family] = now
-    const peer = this.canSyncSharedPeer(data, acc, family)
-    if (peer && isAccountEligible(acc, peer, now, this.deps.pool)) {
-      data.activeAccountIds[peer] = id
-      data.manualPinAtByFamily[peer] = now
-    }
-    if (family === 'google' || peer === 'google' || !data.lastActiveAccountId) data.lastActiveAccountId = id
+    if (!setActiveAccountInData(this.deps.getData(), this.deps.pool, id, family)) return false
     this.deps.persist()
     return true
   }
@@ -346,25 +342,8 @@ export class PoolAdmin {
   resetAccountIdentity(id: string, newEmail: string, resetAlias = false): void {
     const acc = this.account(id)
     if (!acc) return
-    acc.email = newEmail
-    acc.cooldowns = {}
-    acc.quotas = {}
-    delete acc.modelCooldowns
-    delete acc.quotaGateClearedAt
-    delete acc.dedicatedGroups
-    delete acc.planTier
-    delete acc.planTierSource
-    delete acc.planTierOverride
-    delete acc.quotaUnavailable
-    delete acc.authRequired
-    delete acc.authError
-    delete acc.authMarkedAt
-    delete acc.authReverifyAttempts
+    resetAccountIdentityInData(acc, newEmail, resetAlias)
     this.deps.authStrikes.delete(id)
-    if (resetAlias && acc.systemHome) {
-      acc.alias = 'Primary account (system sign-in)'
-      acc.defaultAlias = true
-    }
     this.deps.persist()
   }
 
@@ -396,51 +375,13 @@ export class PoolAdmin {
   }
 
   setPrimaryAccount(id: string): boolean {
-    const data = this.deps.getData()
-    const idx = data.accounts.findIndex((a) => a.id === id)
-    if (idx === -1) return false
-    const [acc] = data.accounts.splice(idx, 1)
-    if (!acc) return false
-    acc.enabled = true
-    data.primaryAccountId = id
-    // Move to front of accounts list
-    data.accounts.unshift(acc)
-    // Make primary immediately active for all eligible families
-    if (!acc.authRequired) {
-      data.activeAccountIds = {
-        google: id,
-        anthropic: id,
-        openai: id,
-      }
-      data.lastActiveAccountId = id
-    }
-    data.manualPinAt = Date.now()
-    data.manualPinAtByFamily = {}
+    if (!setPrimaryAccountInData(this.deps.getData(), this.deps.pool, id)) return false
     this.deps.persist()
     return true
   }
 
   reorderAccounts(ids: string[]): boolean {
-    const data = this.deps.getData()
-    const map = new Map(data.accounts.map((a) => [a.id, a]))
-    const reordered: ManagedAccount[] = []
-    for (const id of ids) {
-      const acc = map.get(id)
-      if (acc) {
-        reordered.push(acc)
-        map.delete(id)
-      }
-    }
-    // Append any unmentioned accounts
-    for (const remaining of map.values()) {
-      reordered.push(remaining)
-    }
-    data.accounts = reordered
-    // Clear stale sticky pointers so the user-prioritized 1st account immediately takes primary effect
-    data.activeAccountIds = {}
-    data.lastActiveAccountId = undefined
-    data.manualPinAt = Date.now()
-    data.manualPinAtByFamily = {}
+    reorderAccountsInData(this.deps.getData(), ids)
     this.deps.persist()
     return true
   }
@@ -458,39 +399,65 @@ export class PoolAdmin {
     return dropped
   }
 
-  /** Clear cooldowns (family-level, and every model bucket of that account). */
+  /** Clear cooldowns (family-level; model buckets only when includeQuotaBench=true for targetFamily). */
   clearCooldown(id?: string, family?: ModelFamily, includeQuotaBench = false): void {
     const now = Date.now()
     const targetFamily = family ? (normalizeModelFamily(family) ?? family) : undefined
-    const clearOne = (acc: ManagedAccount): void => {
-      acc.cooldowns ??= {}
-      const sharedArgon = argonSharesGoogleGroup(acc)
-      if (targetFamily) {
-        delete acc.cooldowns[targetFamily]
-        if (targetFamily === 'google' && (sharedArgon || !acc.quotas?.argon)) delete acc.cooldowns.argon
-        if (targetFamily === 'argon' && includeQuotaBench && sharedArgon) delete acc.cooldowns.google
-      } else {
-        acc.cooldowns = {}
-      }
-      acc.modelCooldowns = {} // same user action: release paused model buckets too
-      if (!includeQuotaBench) return
-      const families: ModelFamily[] = targetFamily
-        ? ((targetFamily === 'google' && (sharedArgon || !acc.quotas?.argon)) || (targetFamily === 'argon' && sharedArgon) ? ['google', 'argon'] : [targetFamily])
-        : [...new Set([...(Object.keys(acc.quotas ?? {}) as ModelFamily[]), ...(sharedArgon ? (['argon'] as ModelFamily[]) : [])])]
-      if (families.length === 0) return
-      acc.quotaGateClearedAt ??= {}
-      for (const fam of families) {
-        const updatedAt = acc.quotas?.[fam]?.updatedAt ?? (fam === 'argon' ? acc.quotas?.google?.updatedAt : undefined)
-        acc.quotaGateClearedAt[fam] = Math.max(now, updatedAt ?? 0)
-      }
-    }
     if (id) {
       const acc = this.account(id)
       if (!acc) return
-      clearOne(acc)
+      clearAccountCooldownOne(acc, targetFamily, includeQuotaBench, now)
     } else {
-      for (const acc of this.deps.getData().accounts) clearOne(acc)
+      for (const acc of this.deps.getData().accounts) {
+        clearAccountCooldownOne(acc, targetFamily, includeQuotaBench, now)
+      }
     }
+    this.deps.persist()
+  }
+
+  setAccountUseG1Credits(id: string, enabled: boolean | undefined): boolean {
+    if (!setAccountUseG1CreditsInData(this.deps.getData(), id, enabled)) return false
+    this.deps.persist()
+    return true
+  }
+
+  setAccountAiCredits(id: string, balance: number): boolean {
+    if (!setAccountAiCreditsInData(this.deps.getData(), id, balance)) return false
+    this.deps.persist()
+    return true
+  }
+
+  setAccountBankedResets(id: string, resets: BankedQuotaReset[] | undefined): boolean {
+    if (!setAccountBankedResetsInData(this.deps.getData(), id, resets)) return false
+    this.deps.persist()
+    return true
+  }
+
+  /** Read-only counterpart to getActiveAccountId: returns effective active ID without mutating state. */
+  peekActiveAccountId(family: ModelFamily = 'google', model?: string, policy?: PoolSelectionPolicy): string | undefined {
+    return peekActiveAccountIdInData(this.deps.getData(), this.deps.pool, this.deps.authStrikes, family, model, Date.now(), policy ?? this.deps.getPolicy?.())
+  }
+
+  markCreditsAccountActive(id: string): void {
+    if (markCreditsAccountActiveInData(this.deps.getData(), id)) this.deps.persist()
+  }
+
+  recordCreditsSuccess(id: string): void {
+    if (recordCreditsSuccessInData(this.deps.getData(), id)) this.deps.persist()
+  }
+
+  recordCreditsFailure(id: string, reason: string, opts: { depleted?: boolean; advanceOnly?: boolean; serverResetTime?: string; useG1CreditsGlobal?: boolean; family?: ModelFamily } = {}): string | null {
+    const next = recordCreditsFailureInData(this.deps.getData(), this.deps.pool, id, reason, {
+      ...opts,
+      policy: this.deps.getPolicy?.() ?? 'expiry_first',
+      authStrikes: this.deps.authStrikes,
+    })
+    this.deps.persist()
+    return next
+  }
+
+  resetActivePointersForPolicyChange(): void {
+    resetActivePointersInData(this.deps.getData())
     this.deps.persist()
   }
 
@@ -516,11 +483,19 @@ export class PoolAdmin {
     if (!acc) return
     acc.cooldowns ??= {}
     const now = Date.now()
-    const prev = effectiveFamilyCooldown(acc, family)
+    const thirdPartyErr = isThirdPartyQuotaError(reason)
+    const thirdPartyRedirect = (family === 'google' || family === 'argon') && thirdPartyErr
+    const effectiveFamily: ModelFamily = thirdPartyRedirect ? 'anthropic' : family
+    const thirdPartyPeer: ModelFamily | undefined =
+      thirdPartyErr && (effectiveFamily === 'anthropic' || effectiveFamily === 'openai')
+        ? (effectiveFamily === 'anthropic' ? 'openai' : 'anthropic')
+        : undefined
+    const prev = effectiveFamilyCooldown(acc, effectiveFamily)
     const failures = (prev?.consecutiveFailures ?? 0) + 1
     const entry = { cooldownUntil: cooldownUntilFor(data, failures, reason, serverResetTime, now), reason, consecutiveFailures: failures, recordedAt: now }
-    acc.cooldowns[family] = entry
-    const peer = sharedArgonPeerFamily(acc, family)
+    acc.cooldowns[effectiveFamily] = entry
+    if (thirdPartyPeer) acc.cooldowns[thirdPartyPeer] = { ...entry }
+    const peer = thirdPartyRedirect ? undefined : sharedArgonPeerFamily(acc, effectiveFamily)
     if (peer) acc.cooldowns[peer] = { ...entry }
     // Only fall back to `lastActiveAccountId` for google (or folded argon).
     const owns = (fam: ModelFamily): boolean => {
@@ -529,7 +504,8 @@ export class PoolAdmin {
       const usesGoogleFallback = fam === 'google' || (fam === 'argon' && argonSharesGoogleGroup(acc))
       return usesGoogleFallback && (data.lastActiveAccountId === id || data.lastActiveAccountId === undefined)
     }
-    if (owns(family)) this.advanceAccount(id, family)
+    if (owns(effectiveFamily)) this.advanceAccount(id, effectiveFamily)
+    if (thirdPartyPeer && owns(thirdPartyPeer)) this.advanceAccount(id, thirdPartyPeer)
     if (peer && owns(peer)) this.advanceAccount(id, peer)
     this.deps.persist()
   }
@@ -556,12 +532,23 @@ export class PoolAdmin {
   }
 
   /** Move the active pointer past `fromId` without setting cooldown (used on silent timeout). */
-  advanceAccount(fromId: string, family: ModelFamily, model?: string): string | null {
+  advanceAccount(fromId: string, family: ModelFamily, model?: string, policy?: PoolSelectionPolicy): string | null {
     const data = this.deps.getData()
     const now = Date.now()
+    // Guard concurrent manual switch: never overwrite if another eligible account was pinned while `fromId` ran.
+    const curPinnedId = data.activeAccountIds?.[family]
+    if (curPinnedId && curPinnedId !== fromId) {
+      const curAcc = this.account(curPinnedId)
+      if (curAcc && isAccountEligible(curAcc, family, now, this.deps.pool, model)) return curPinnedId
+    }
     const candidates = data.accounts.filter((a) => a.id !== fromId && isAccountEligible(a, family, now, this.deps.pool, model))
     if (candidates.length === 0) return null
-    const next = orderByExpiry(data.accounts, candidates, family, fromId, now, this.deps.authStrikes)[0]!
+    const effPolicy = policy ?? this.deps.getPolicy?.() ?? 'expiry_first'
+    const anchorId = family !== 'google'
+      ? resolveGoogleAnchorAccountId(data.accounts, data.activeAccountIds, data.lastActiveAccountId, this.deps.pool, now, this.deps.authStrikes, effPolicy)
+      : undefined
+    const next = (anchorId ? candidates.find((a) => a.id === anchorId) : undefined)
+      ?? orderCandidates(data.accounts, candidates, family, fromId, now, this.deps.authStrikes, effPolicy)[0]!
     if (!data.activeAccountIds) data.activeAccountIds = {}
     data.activeAccountIds[family] = next.id
     const peer = this.canSyncSharedPeer(data, next, family)

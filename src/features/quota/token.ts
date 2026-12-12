@@ -11,11 +11,20 @@ import { macFileAuthOnly } from '../../common/config.ts'
 import type { ManagedAccount } from '../../common/pool-types.ts'
 import { shouldMarkAuthRequired } from '../../common/types.ts'
 import { normalizeStoredToken, type StoredToken } from '../../domain/quota/identity.ts'
-import { formatLocalIso, refreshTokens } from '../../host/oauth.ts'
+import { formatLocalIso } from '../../common/oauth-constants.ts'
+import { refreshTokens } from '../../host/oauth.ts'
 import { readWindowsCredentialRawAsync } from '../../host/wincred.ts'
 import { readAccountCredential, saveCredentialBackup } from '../../domain/credentials/backup.ts'
 import { isExternalDiskSignIn, isNonConsumerCredential } from '../../domain/credentials/docs.ts'
 import { unwrapGoKeyringPayload } from '../../runtime/agy/keychain.ts'
+import {
+  cacheGrantToken,
+  forgetCachedGrantToken,
+  lookupGrantCachedToken,
+  runSingleFlightTokenRefresh,
+} from './token-singleflight.ts'
+
+export { forgetCachedGrantToken }
 
 /** Durable primary credential record (mirrors credential-slot.PrimaryCredential). */
 export interface PrimaryCredentialLike {
@@ -346,6 +355,7 @@ export async function getStoredToken(
     const targetKc = candidates.find((p) => existsSync(p))
     if (targetKc) {
       try {
+        await execFileT('security', ['unlock-keychain', '-p', '', targetKc], 3000)
         const raw = (await execFileT('security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w', targetKc], 3000)).trim()
         if (raw) {
           const tok = parseGoKeyringPayload(raw)
@@ -536,23 +546,18 @@ export function isCurrentAccountGrant(
  * risk-control exposure for the same outcome). The in-flight map itself is
  * owned by QuotaService so cached state is unchanged.
  */
-export async function getValidAccessToken(
+export function getValidAccessToken(
   deps: QuotaTokenDeps,
   account: ManagedAccount,
   tokenRefreshInFlight: Map<string, Promise<string | null>>,
   minValidityMs?: number,
 ): Promise<string | null> {
-  // Key by validity tier so a 5-min CLI safety-window refresh never rides on
-  // a concurrent 60s REST refresh that might hand back a nearly-expiring token.
-  const tier = (minValidityMs ?? 60_000) > 60_000 ? `cli:${Math.round((minValidityMs ?? 60_000) / 1000)}` : 'std'
-  const key = `${account.id}::${tier}`
-  const existing = tokenRefreshInFlight.get(key)
-  if (existing !== undefined) return existing
-  const attempt = getValidAccessTokenUncached(deps, account, minValidityMs).finally(() => {
-    tokenRefreshInFlight.delete(key)
-  })
-  tokenRefreshInFlight.set(key, attempt)
-  return attempt
+  return runSingleFlightTokenRefresh(
+    account,
+    tokenRefreshInFlight,
+    minValidityMs,
+    () => getValidAccessTokenUncached(deps, account, minValidityMs),
+  )
 }
 
 /**
@@ -584,6 +589,10 @@ async function getValidAccessTokenUncached(
   if (tok.accessToken && isAccessTokenFresh(tok, Date.now(), minValidityMs)) {
     return tok.accessToken
   }
+  const cachedGrantToken = lookupGrantCachedToken(account, tok, Date.now(), minValidityMs)
+  if (cachedGrantToken !== null) {
+    return cachedGrantToken
+  }
 
   // Expired or missing access token — refresh if we have a refresh_token
   if (tok.refreshToken) {
@@ -597,6 +606,13 @@ async function getValidAccessTokenUncached(
         }
       }
       if (refreshed?.access_token) {
+        const nextRefreshToken = refreshed.refresh_token ?? tok.refreshToken
+        cacheGrantToken(
+          account,
+          { ...tok, refreshToken: nextRefreshToken },
+          refreshed.access_token,
+          refreshed.expiryMs,
+        )
         deps.persistRefreshedToken(
           account,
           {
@@ -604,7 +620,7 @@ async function getValidAccessTokenUncached(
             expiryMs: refreshed.expiryMs,
             // Carry the grant identity forward — losing it made the credential
             // unidentifiable and disabled every corruption guard.
-            refresh_token: refreshed.refresh_token ?? tok.refreshToken,
+            refresh_token: nextRefreshToken,
           },
           tok.refreshToken,
         )

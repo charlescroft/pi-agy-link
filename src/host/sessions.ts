@@ -5,41 +5,9 @@
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { writeFileAtomicSync } from '../common/atomic-write.ts'
-
-export interface SessionBinding {
-  conversationId: string
-  /** DSH message count at bind/update time (digest watermark). */
-  lastMessageCount: number
-  updatedAt: number
-  model?: string
-  /**
-   * Attachment ids already forwarded to this agy conversation. Images ride
-   * as staged files referenced from the prompt; without this watermark every
-   * tool-hop continuation re-attached the whole history's screenshots.
-   * Capped (see `SENT_IMAGE_IDS_MAX`) — order is oldest-first.
-   */
-  sentImageIds?: string[]
-  /** Hashes acknowledged by this agy conversation on a successful turn. */
-  sentSystemHash?: string
-  sentSnapshotHashes?: Record<string, string>
-  /** Earliest expiry of a referenced system/snapshot archive. */
-  prefixFilesExpireAt?: number
-  /**
-   * The last turn on this conversation was cut mid-flight (Stop button, steer
-   * preemption, idle watchdog). agy's server-side turn has no finalized reply,
-   * so the next prompt carries an explicit "do not continue that unfinished
-   * work" boundary — without it the model answers the interrupted question
-   * instead of the newest user message.
-   */
-  interrupted?: boolean
-  /** Last measured per-call context input tokens for this session. */
-  lastInputTokens?: number
-  /** Original working directory where this agy conversation was opened (preserves prompt cache on resume). */
-  cwd?: string
-}
-
-/** Keep the binding file small; the oldest ids are dropped first. */
-export const SENT_IMAGE_IDS_MAX = 64
+import { SENT_IMAGE_IDS_MAX } from '../common/media-types.ts'
+import type { SessionBinding } from '../common/session-binding.ts'
+export { SENT_IMAGE_IDS_MAX, type SessionBinding }
 
 export class SessionStore {
   private data: Record<string, SessionBinding> = {};

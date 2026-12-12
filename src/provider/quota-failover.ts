@@ -5,16 +5,21 @@ import {
   isImageModelId,
   isModelScopedQuotaFailure,
   isModelScopedQuotaTool,
+  isThirdPartyQuotaError,
   isTransientBurstRateLimit,
+  looksLikeAiCreditsLow,
   looksLikeHardRateLimit,
+  looksLikePrepaidBalanceEmpty,
   looksLikeTosViolation,
   parseResetDurationMs,
   type AgyEvent,
 } from '../common/types.ts'
 import { PREFERRED_IMAGE_QUOTA_MODEL } from '../common/model-lineup.ts'
-import { modelFamilyOf, sharedArgonPeerFamily, type ManagedAccount, type ModelFamily } from '../common/pool-types.ts'
+import { isGeminiKeyAccountId, modelFamilyOf, sharedArgonPeerFamily, type ManagedAccount, type ModelFamily, type RouteTier } from '../common/pool-types.ts'
+import { isGeminiApiKeyCompatibleModel, type AuthMode } from '../common/routing-types.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
-import { unwrapMcpTool } from '../host/mirror-tool.ts'
+import type { GeminiKeyPoolManager } from '../host/gemini-key-pool.ts'
+import { unwrapMcpTool } from './mirror/args.ts'
 import type { SubagentQuotaExhaustedInfo } from '../features/subagent/tracker.ts'
 
 export interface LiveQuotaFailoverState {
@@ -84,9 +89,13 @@ export function findAlternativeAccount(
 
 export interface LiveQuotaContext {
   pool?: AccountPoolManager
+  geminiKeys?: GeminiKeyPoolManager
   account?: ManagedAccount
   inputFamily: ModelFamily
   activeModel: string
+  routeTier?: RouteTier
+  authMode?: AuthMode
+  useG1Credits?: boolean
   emitNotice: (stepKey: string, text: string) => void
   onTriggerKill: () => void
 }
@@ -95,6 +104,32 @@ export interface LiveQuotaController {
   handleQuotaExhausted: (info: SubagentQuotaExhaustedInfo) => void
   failoverState: () => LiveQuotaFailoverState | null
   cooledFamilies: () => ReadonlySet<ModelFamily>
+}
+
+function findLiveFailoverAlternative(
+  ctx: LiveQuotaContext,
+  targetFamily: ModelFamily,
+  now: number,
+): ManagedAccount | undefined {
+  let alt: ManagedAccount | undefined = ctx.account && ctx.pool && ctx.routeTier !== 'gemini_api_key'
+    ? findAlternativeAccount(ctx.pool, ctx.account.id, ctx.inputFamily, ctx.activeModel, targetFamily)
+    : undefined
+  if (!alt && ctx.pool && ctx.routeTier !== 'gemini_api_key' && ctx.authMode !== 'gemini_api_key' && typeof ctx.pool.isAccountCreditsEligible === 'function') {
+    alt = ctx.pool.getAccounts().find((cand) => {
+      if (ctx.account && ctx.routeTier === 'pool_credits' && cand.id === ctx.account.id) return false
+      return ctx.pool!.isAccountCreditsEligible(cand, ctx.inputFamily, ctx.useG1Credits === true, ctx.activeModel, now)
+    })
+  }
+  if (
+    !alt &&
+    ctx.geminiKeys &&
+    (ctx.routeTier === 'gemini_api_key' || ctx.authMode === 'pool_fallback') &&
+    isGeminiApiKeyCompatibleModel(ctx.activeModel)
+  ) {
+    const nextKey = ctx.geminiKeys.selectKey(now, ctx.account ? [ctx.account.id] : undefined)
+    if (nextKey) alt = ctx.geminiKeys.buildAccountForKey(nextKey)
+  }
+  return alt
 }
 
 export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaController {
@@ -109,7 +144,12 @@ export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaContr
     const detectedModel = info.model ?? extractQuotaErrorModel(raw)
     const modelScoped = info.modelScoped === true || isModelScopedQuotaFailure(raw) || isImageModelId(detectedModel)
     const modelFam = detectedModel ? modelFamilyOf(detectedModel) : undefined
-    const targetFamily: ModelFamily = modelFam && modelFam !== 'unknown' ? modelFam : ctx.inputFamily
+    const targetFamily: ModelFamily =
+      modelFam && modelFam !== 'unknown'
+        ? modelFam
+        : isThirdPartyQuotaError(raw) && (ctx.inputFamily === 'google' || ctx.inputFamily === 'argon')
+          ? 'anthropic'
+          : ctx.inputFamily
     const resetMs = info.resetMs ?? parseResetDurationMs(raw)
     const resetTime = resetMs && resetMs > 0 ? new Date(Date.now() + resetMs).toISOString() : undefined
 
@@ -121,7 +161,7 @@ export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaContr
       const key = bucket || 'model'
       if (!cooledModels.has(key)) {
         cooledModels.add(key)
-        if (ctx.account && ctx.pool && bucket !== '') {
+        if (ctx.account && ctx.pool && bucket !== '' && ctx.routeTier !== 'gemini_api_key' && !isGeminiKeyAccountId(ctx.account.id)) {
           ctx.pool.recordModelFailure(ctx.account.id, bucket, raw, resetTime)
         }
         ctx.emitNotice(
@@ -133,18 +173,36 @@ export function createLiveQuotaController(ctx: LiveQuotaContext): LiveQuotaContr
     }
 
     let cooledNow = false
-    if (ctx.account && ctx.pool && !cooled.has(targetFamily)) {
-      cooled.add(targetFamily)
-      const peer = sharedArgonPeerFamily(ctx.account, targetFamily)
-      if (peer) cooled.add(peer)
-      ctx.pool.recordFailure(ctx.account.id, targetFamily, raw, resetTime)
-      cooledNow = true
+    if (ctx.account) {
+      if (ctx.routeTier === 'gemini_api_key' || isGeminiKeyAccountId(ctx.account.id)) {
+        if (ctx.geminiKeys && !cooled.has(targetFamily)) {
+          cooled.add(targetFamily)
+          ctx.geminiKeys.recordFailure(ctx.account.id, raw, resetTime)
+          cooledNow = true
+        }
+      } else if (ctx.routeTier === 'pool_credits') {
+        if (ctx.pool && !cooled.has(targetFamily)) {
+          cooled.add(targetFamily)
+          const depleted = looksLikeAiCreditsLow(raw) || looksLikePrepaidBalanceEmpty(raw)
+          ctx.pool.recordCreditsFailure?.(ctx.account.id, raw, {
+            depleted,
+            ...(resetTime ? { serverResetTime: resetTime } : {}),
+            ...(ctx.useG1Credits !== undefined ? { useG1CreditsGlobal: ctx.useG1Credits } : {}),
+            family: targetFamily,
+          })
+          cooledNow = true
+        }
+      } else if (ctx.pool && !cooled.has(targetFamily)) {
+        cooled.add(targetFamily)
+        const peer = sharedArgonPeerFamily(ctx.account, targetFamily)
+        if (peer) cooled.add(peer)
+        ctx.pool.recordFailure(ctx.account.id, targetFamily, raw, resetTime)
+        cooledNow = true
+      }
     }
 
     const cooledInLive = modelScoped ? false : (cooledNow || cooled.has(targetFamily))
-    const alt = ctx.account && ctx.pool
-      ? findAlternativeAccount(ctx.pool, ctx.account.id, ctx.inputFamily, ctx.activeModel, targetFamily)
-      : undefined
+    const alt = findLiveFailoverAlternative(ctx, targetFamily, Date.now())
     const isParentLoop = info.source === 'parent-retry-loop'
     const subject = isParentLoop ? '主对话' : (info.role ? `子代理 (${info.role})` : '子代理/工具')
 
@@ -227,10 +285,16 @@ export function createPoolQuotaHooks(pool: AccountPoolManager) {
       errorText: string,
       quotaModel?: string,
     ): boolean => {
-      const errModel = extractQuotaErrorModel(errorText) || model
-      const errFam = modelFamilyOf(errModel)
+      const detectedErrModel = extractQuotaErrorModel(errorText)
+      const errModel = detectedErrModel || model
       const mainFam = modelFamilyOf(model)
-      const targetFam = errFam !== 'unknown' ? errFam : mainFam
+      const errFam = detectedErrModel ? modelFamilyOf(detectedErrModel) : 'unknown'
+      const targetFam: ModelFamily =
+        errFam !== 'unknown'
+          ? errFam
+          : isThirdPartyQuotaError(errorText) && (mainFam === 'google' || mainFam === 'argon')
+            ? 'anthropic'
+            : mainFam
       const resetMs = parseResetDurationMs(errorText)
       const resetTime = resetMs && resetMs > 0 ? new Date(Date.now() + resetMs).toISOString() : undefined
       // The caller telling us which bucket ran out (image model) is authoritative:

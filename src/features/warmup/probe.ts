@@ -9,10 +9,13 @@
 // official binary only — never a Node HTTP call, never a spoofed header.
 import type { ManagedAccount } from '../../common/pool-types.ts'
 import { extractAgyQuotaBanner, looksLikeHardRateLimit, type PluginConfig } from '../../common/types.ts'
+import { isValidationRequiredText } from '../../common/upstream-refusal.ts'
 import { acquireCredentialSlot } from '../../host/credential-slot.ts'
 import { StreamJsonParser } from '../../host/parser.ts'
 import type { AccountPoolManager } from '../../host/pool.ts'
-import { ensureIsolatedKeychain, probeProcess, resolveAgyBin } from '../../host/runner.ts'
+import { resolveAgyBin } from '../../runtime/agy/bin.ts'
+import { ensureIsolatedKeychain } from '../../runtime/agy/keychain.ts'
+import { probeProcess } from '../../runtime/agy/process.ts'
 import { parseEffortUnsupported, sameModelId } from '../../provider/effort-policy.ts'
 import { supportsSshIsolation } from '../../runtime/agy/env.ts'
 import { buildAgyEnv } from '../../runtime/net/account-env.ts'
@@ -49,6 +52,7 @@ export interface WarmupProbeResult {
   error?: string
   durationMs: number
   terminal?: boolean
+  validationRequired?: boolean
 }
 
 /** Everything one probe needs from the host, injected so tests stay offline. */
@@ -102,9 +106,9 @@ function classifyProbe(account: ManagedAccount, ctx: WarmupProbeContext, cliMode
     return { ok: false, status: 403, error: described.error, durationMs: raw.durationMs, terminal: true }
   }
 
-  if (/VALIDATION_REQUIRED|verify your account/i.test(combinedText)) {
+  if (isValidationRequiredText(combinedText)) {
     ctx.pool.markAuthRequired(account.id, described.error)
-    return { ok: false, status: 403, error: described.error, durationMs: raw.durationMs }
+    return { ok: false, status: 403, error: described.error, durationMs: raw.durationMs, validationRequired: true }
   }
 
   const quotaBanner = extractAgyQuotaBanner(responseText) ?? extractAgyQuotaBanner(combinedText)
@@ -150,7 +154,15 @@ async function runDefaultCliProbe(
     ensureIsolatedKeychain(account.dir)
   }
   if (ctx.prepareToken) {
-    await ctx.prepareToken(account).catch(() => false)
+    const tokenReady = await ctx.prepareToken(account).catch(() => false)
+    if (!tokenReady) {
+      return {
+        code: 1,
+        stdout: '',
+        stderr: 'account credential unavailable or expired before warmup probe',
+        durationMs: 0,
+      }
+    }
   }
   const start = Date.now()
   let slotLease: Awaited<ReturnType<typeof acquireCredentialSlot>>

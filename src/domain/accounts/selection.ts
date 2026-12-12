@@ -7,6 +7,7 @@
 // side-effect-free and can be unit-tested in isolation. AccountPoolManager
 // keeps thin delegating methods with the original signatures, so callers are
 // unchanged.
+import { accountHasFamilyAccess } from '../../common/account-models.ts'
 import {
   accountHasArgon,
   argonSharesGoogleGroup,
@@ -24,6 +25,7 @@ import {
   LOW_QUOTA_5H,
   LOW_QUOTA_WEEKLY,
 } from '../../common/quota-bench.ts'
+import type { PoolSelectionPolicy } from '../../common/routing-types.ts'
 import { computeQuotaPacing, FIVE_HOUR_WINDOW_MS, WEEKLY_WINDOW_MS } from '../../common/quota-pacing.ts'
 
 export { isQuotaBenched, LOW_QUOTA_5H, LOW_QUOTA_WEEKLY, resolveFamilyPinnedId }
@@ -64,6 +66,13 @@ export function explainIneligibility(
   if (model && pool?.isModelSupported && !pool.isModelSupported(acc, model)) {
     return 'model-unsupported'
   }
+  if ((!model || !pool?.isModelSupported) && (family === 'anthropic' || family === 'openai')) {
+    const cat = pool?.catalogForAccount?.(acc.id)
+    const discovered = cat?.source === 'discovered' && Array.isArray(cat.models) && cat.models.length > 0 ? cat.models : undefined
+    if ((discovered !== undefined || acc.quotas?.google !== undefined) && !accountHasFamilyAccess(acc, family, discovered, now)) {
+      return 'unsupported'
+    }
+  }
   const cd = effectiveFamilyCooldown(acc, family)
   if (cd && cd.cooldownUntil > now) return 'cooldown'
   // A model-scoped cooldown (e.g. the image model's own 429) removes the
@@ -85,6 +94,7 @@ export function findPinnedCandidate(
   candidates: readonly ManagedAccount[],
   activeAccountIds: Partial<Record<ModelFamily, string>> | undefined,
   family: ModelFamily,
+  followAnchorId?: string,
 ): ManagedAccount | undefined {
   const directId = activeAccountIds?.[family]
   if (directId) {
@@ -93,9 +103,15 @@ export function findPinnedCandidate(
   }
   const peerFam = family === 'argon' ? 'google' : family === 'google' ? 'argon' : undefined
   const peerId = peerFam ? activeAccountIds?.[peerFam] : undefined
-  if (!peerId) return undefined
-  const peer = candidates.find((a) => a.id === peerId)
-  return peer && argonSharesGoogleGroup(peer) ? peer : undefined
+  if (peerId) {
+    const peer = candidates.find((a) => a.id === peerId)
+    if (peer && argonSharesGoogleGroup(peer)) return peer
+  }
+  if (followAnchorId && family !== 'google') {
+    const anchor = candidates.find((a) => a.id === followAnchorId)
+    if (anchor) return anchor
+  }
+  return undefined
 }
 
 /**
@@ -114,6 +130,8 @@ export function pickEligibleAccount(
     avoid?: readonly string[]
     activeId?: string
     now: number
+    authStrikes?: ReadonlyMap<string, number>
+    policy?: PoolSelectionPolicy
   },
 ): ManagedAccount | null {
   const skip = new Set(input.avoid ?? [])
@@ -126,7 +144,7 @@ export function pickEligibleAccount(
   )
   if (candidates.length === 0) return null
   const active = candidates.find((acc) => acc.id === input.activeId)
-  return active ?? orderByExpiry(accounts, candidates, input.family, input.activeId, input.now)[0] ?? null
+  return active ?? orderCandidates(accounts, candidates, input.family, input.activeId, input.now, input.authStrikes, input.policy)[0] ?? null
 }
 
 /**
@@ -220,8 +238,8 @@ export function orderByExpiry(
       const q = effectiveFamilyQuota(acc, family)
       const weeklyMs = q?.weeklyResetTime ? Date.parse(q.weeklyResetTime) : Number.NaN
       const fiveHourMs = q?.resetTime ? Date.parse(q.resetTime) : Number.NaN
-      const weeklyRemaining = !Number.isNaN(weeklyMs) ? Math.max(0, weeklyMs - now) : Number.POSITIVE_INFINITY
-      const fiveHourRemaining = !Number.isNaN(fiveHourMs) ? Math.max(0, fiveHourMs - now) : Number.POSITIVE_INFINITY
+      const weeklyRemaining = !Number.isNaN(weeklyMs) && weeklyMs > now ? weeklyMs - now : Number.POSITIVE_INFINITY
+      const fiveHourRemaining = !Number.isNaN(fiveHourMs) && fiveHourMs > now ? fiveHourMs - now : Number.POSITIVE_INFINITY
       const surplus = candidateSurplusScore(q, now)
       return {
         acc,
@@ -261,10 +279,61 @@ export function orderByExpiry(
 }
 
 /**
+ * Order eligible candidates according to the active pool selection policy:
+ * - `'expiry_first'`: nearest reset cohort / health / pacing surplus (default).
+ * - `'manual_order'`: strict cyclic pool list order starting from `fromId`
+ *   (or `#1` first when `fromId` is absent).
+ */
+export function orderCandidates(
+  accounts: readonly ManagedAccount[],
+  candidates: readonly ManagedAccount[],
+  family: ModelFamily,
+  fromId: string | undefined,
+  now: number,
+  authStrikes?: ReadonlyMap<string, number>,
+  policy: PoolSelectionPolicy = 'expiry_first',
+): ManagedAccount[] {
+  if (policy === 'manual_order') {
+    const indexMap = new Map(accounts.map((a, i) => [a.id, i]))
+    return [...candidates].sort((a, b) => {
+      const da = cyclicDistance(accounts, fromId, a.id)
+      const db = cyclicDistance(accounts, fromId, b.id)
+      if (da !== db) return da - db
+      return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0)
+    })
+  }
+  return orderByExpiry(accounts, candidates, family, fromId, now, authStrikes)
+}
+
+/**
+ * Resolve the pool's current Google anchor account ID so unpinned secondary
+ * families (e.g. Claude / GPT-OSS) stay on the account the user is already
+ * using whenever it is eligible, instead of jumping to another account.
+ */
+export function resolveGoogleAnchorAccountId(
+  accounts: readonly ManagedAccount[],
+  activeAccountIds: Partial<Record<ModelFamily, string>> | undefined,
+  lastActiveAccountId: string | undefined,
+  pool?: DedicatedGroupSource | null,
+  now = Date.now(),
+  authStrikes?: ReadonlyMap<string, number>,
+  policy: PoolSelectionPolicy = 'expiry_first',
+): string | undefined {
+  const googleCandidates = accounts.filter((acc) => isAccountEligible(acc, 'google', now, pool))
+  if (googleCandidates.length > 0) {
+    const pinned = findPinnedCandidate(googleCandidates, activeAccountIds, 'google')
+    if (pinned) return pinned.id
+    const fromId = resolveFamilyPinnedId(accounts, activeAccountIds, 'google')
+    return orderCandidates(accounts, googleCandidates, 'google', fromId, now, authStrikes, policy)[0]?.id
+  }
+  return activeAccountIds?.google ?? lastActiveAccountId
+}
+
+/**
  * Pure, side-effect-free lookup of the active eligible account ID for a given
  * family. Honors a still-eligible family pin (or shared google<->argon peer)
- * first, then falls back to the first eligible candidate in rotation order
- * without mutating pool state.
+ * first, then follows the active Google anchor for unpinned secondary families
+ * before falling back to the first eligible candidate in rotation order.
  */
 export function resolveEligibleActiveAccountId(
   accounts: readonly ManagedAccount[],
@@ -273,11 +342,17 @@ export function resolveEligibleActiveAccountId(
   pool?: DedicatedGroupSource | null,
   now = Date.now(),
   model?: string,
+  authStrikes?: ReadonlyMap<string, number>,
+  policy: PoolSelectionPolicy = 'expiry_first',
+  lastActiveAccountId?: string,
 ): string | undefined {
   const candidates = accounts.filter((acc) => isAccountEligible(acc, family, now, pool, model))
   if (candidates.length === 0) return undefined
-  const pinned = findPinnedCandidate(candidates, activeAccountIds, family)
+  const anchorId = family === 'google'
+    ? undefined
+    : resolveGoogleAnchorAccountId(accounts, activeAccountIds, lastActiveAccountId, pool, now, authStrikes, policy)
+  const pinned = findPinnedCandidate(candidates, activeAccountIds, family, anchorId)
   if (pinned) return pinned.id
-  const fromId = resolveFamilyPinnedId(accounts, activeAccountIds, family)
-  return orderByExpiry(accounts, candidates, family, fromId, now)[0]?.id
+  const fromId = resolveFamilyPinnedId(accounts, activeAccountIds, family) ?? anchorId
+  return orderCandidates(accounts, candidates, family, fromId, now, authStrikes, policy)[0]?.id
 }

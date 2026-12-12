@@ -8,6 +8,7 @@ import { describeStartupCost } from './boot-maintenance.ts'
 import { findDuplicateEmailGroups } from '../common/account-duplicates.ts'
 import { agyMcpConfigPath } from './mcp-bridge.ts'
 import { stateDir } from '../common/config.ts'
+import { maskHttpUrl, redactSecretsInText } from '../common/proxy-validate.ts'
 import type { PluginConfig } from '../common/types.ts'
 import { agyBinDiagnostics } from '../runtime/agy/bin.ts'
 import { describeAgyAutoUpdate } from './auto-updater.ts'
@@ -63,12 +64,7 @@ export function redactLine(line: string): string {
   out = out.replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/g, '<jwt-redacted>')
   out = out.replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '<api-key-redacted>')
   out = out.replace(/\bGOCSPX-[A-Za-z0-9_-]{10,}\b/g, '<api-key-redacted>')
-  // Auth-carrying request/response headers whose scheme is not `Bearer`
-  // (Basic auth, cookies, provider key headers) would otherwise leak verbatim.
-  out = out.replace(/\b((?:proxy-)?authorization|cookie|set-cookie|x-api-key)\s*:\s*[^\r\n]+/gi, '$1: <redacted>')
-  // Secret-bearing query parameters in any URL (OAuth callbacks, signed URLs).
-  out = out.replace(/([?&](?:access_token|refresh_token|id_token|token|api_key|apikey|client_secret|key)=)[^&\s]+/gi, '$1<redacted>')
-  out = out.replace(/\b(?:https?|socks[45]):\/\/[^\s/]*:[^\s/@]*@[^\s]+/gi, '<proxy-url-redacted>')
+  out = redactSecretsInText(out)
   return out
 }
 
@@ -97,11 +93,21 @@ export function writeDoctorReport(deps: DoctorDeps): string {
     '- agy auto-updater: ' +
       (cfg.suppressAgyAutoUpdate ? describeAgyAutoUpdate() : 'not suppressed (suppressAgyAutoUpdate=false)'),
   )
+  // Issue #265: name the effective CloudCode endpoint so a typo (which would
+  // silently redirect model traffic) is visible instead of invisible.
+  const cloudCode = (cfg.cloudCodeUrl || process.env.CLOUD_CODE_URL || '').trim()
+  lines.push('- cloudcode endpoint: ' + (cloudCode === '' ? 'default upstream' : redactProxyUrl(cloudCode)))
   // The full config is dumped for support: scrub values that can carry
   // credentials (proxyUrl, agySettings) instead of emitting them into a 0644 file.
   const cfgDump: Record<string, unknown> = { ...cfg, extraArgs: cfg.extraArgs.length }
   if (typeof cfgDump.proxyUrl === 'string' && cfgDump.proxyUrl !== '') {
     cfgDump.proxyUrl = redactProxyUrl(cfgDump.proxyUrl as string)
+  }
+  if (typeof cfgDump.cloudCodeUrl === 'string' && cfgDump.cloudCodeUrl !== '') {
+    cfgDump.cloudCodeUrl = redactProxyUrl(cfgDump.cloudCodeUrl as string)
+  }
+  if (typeof cfgDump.geminiBaseUrl === 'string' && cfgDump.geminiBaseUrl !== '') {
+    cfgDump.geminiBaseUrl = redactLine(maskHttpUrl(cfgDump.geminiBaseUrl as string) ?? '')
   }
   if (typeof cfgDump.agySettings === 'string' && cfgDump.agySettings !== '') {
     cfgDump.agySettings = redactLine(cfgDump.agySettings)

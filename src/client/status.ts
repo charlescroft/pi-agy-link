@@ -4,11 +4,12 @@
 // no overlap guard, and let a slow stale response overwrite a newer one.
 
 import type { AccountPoolData } from '../common/pool-types.ts';
+import type { AuthMode, GeminiKeyPoolView, PoolFallbackOrder, PoolSelectionPolicy } from '../common/routing-types.ts';
 import type { WarmupStatusSnapshot } from '../common/warmup-types.ts';
 import { base, win, timedSignal, STATUS_TIMEOUT_MS } from './api.ts';
 import { useEffect, useRef, useState } from './react.ts';
 import { isScrollActive, onScrollIdle } from './scroll-guard.ts';
-import { setBuiltInMediaPreviewOnly } from './images/media.ts';
+import { setBuiltInMediaPreviewOnly, setEnhanceMediaLinks } from './images/media.ts';
 
 /** One model row, shared by the picker, the visibility chips and the dropdowns. */
 export interface CatalogModelView {
@@ -23,6 +24,15 @@ export interface StatusPayload {
 	version?: string | null;
 	dormantReason?: string | null;
 	enabled?: boolean;
+	authMode?: AuthMode;
+	poolFallbackOrder?: PoolFallbackOrder;
+	poolSelectionPolicy?: PoolSelectionPolicy;
+	credentialOrder?: readonly string[];
+	useG1Credits?: boolean;
+	autoCompactOverride?: string;
+	geminiBaseUrl?: string;
+	geminiApiKey?: { configured: boolean; masked: string; baseUrl: string };
+	geminiKeyPool?: GeminiKeyPoolView;
 	permissionMode?: string;
 	sandbox?: boolean;
 	agent?: string;
@@ -112,6 +122,7 @@ export interface StatusPayload {
 	showOrchestration?: boolean;
 	nativeSubagents?: boolean;
 	builtInMediaPreviewOnly?: boolean;
+	enhanceMediaLinks?: boolean;
 	poolWideCatalog?: boolean;
 	imageModel?: string;
 	imageEffort?: string;
@@ -154,6 +165,7 @@ function loadInitialStatusCache(): StatusPayload | null {
 // Module-level cache for instant remount rendering (preloaded from localStorage for zero-flicker startup)
 let statusCache: StatusPayload | null = loadInitialStatusCache();
 setBuiltInMediaPreviewOnly(statusCache?.builtInMediaPreviewOnly === true);
+setEnhanceMediaLinks(statusCache?.enhanceMediaLinks !== false);
 let lastEtag: string | null = null;
 let lastPublishedEtag: string | null = null;
 let lastPublishedJson: string | null = null;
@@ -278,6 +290,12 @@ export function isUiVisible(
 	return status?.[key] !== false
 }
 
+/** Subscribe a non-React consumer (a slot effect, a tab registry) to snapshot updates. */
+export function subscribeStatusSnapshot(listener: (s: StatusPayload) => void): () => void {
+	statusListeners.add(listener)
+	return () => { statusListeners.delete(listener) }
+}
+
 /**
  * A poll that lands mid-scroll used to re-render the whole console (every panel,
  * every quota bar) while the compositor was already repainting a moving
@@ -317,6 +335,7 @@ function publishStatus(st: StatusPayload, etag: string | null = null, preSeriali
 	lastPublishedEtag = etag;
 	lastPublishedJson = comparable;
 	setBuiltInMediaPreviewOnly(st.builtInMediaPreviewOnly === true);
+	setEnhanceMediaLinks(st.enhanceMediaLinks !== false);
 	if (persistable !== null) {
 		schedulePersistStatus(persistable);
 	}

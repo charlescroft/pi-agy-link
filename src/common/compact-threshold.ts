@@ -53,7 +53,7 @@ export function readSettingsContextWindow(homeDir: string = homedir()): number |
  * env -> `~/.gemini/antigravity-cli/settings.json` contextWindow -> 256K default.
  */
 export function resolveEffectiveCompactLimit(
-  cfg: { autoCompactOverride?: number; contextWindowDefault?: number },
+  cfg: { autoCompactOverride?: string | number; contextWindowDefault?: number },
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = homedir(),
 ): EffectiveCompactBudget {

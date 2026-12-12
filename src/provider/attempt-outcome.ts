@@ -23,12 +23,14 @@ import {
   type AgyEvent,
   type PluginConfig,
 } from '../common/types.ts'
+import { isGeminiKeyAccountId } from '../common/pool-types.ts'
 import type { LiveQuotaFailoverState } from './quota-failover.ts'
 import { readAgyRunLogText, type AgyLogSnapshot } from '../host/agy-log.ts'
 import { IDLE_GRACE_NO_REPLY_NOTICE, recoverFinalReply } from './idle-grace-reply.ts'
 import type { RunRecording } from '../host/recording.ts'
 import type { StreamJsonParser } from '../host/parser.ts'
-import type { RunningProcess } from '../host/runner.ts'
+import type { RunningProcess } from '../runtime/agy/process.ts'
+import { markRequestDone } from '../runtime/agy/reaper.ts'
 import {
   AbortedWaitError,
   WaitTimeoutError,
@@ -40,7 +42,7 @@ import { detectSystemProxy } from '../host/wincred.ts'
 import { supportsSshIsolation } from '../runtime/agy/env.ts'
 import { classifyFailure, type AttemptFailure } from './failure.ts'
 import { finalizeAttempt } from './finalize.ts'
-import { STATUS_NOTICE_BLOCK_INDEX, awaitWithNotices } from './notices.ts'
+import { StatusNoticeBlock, awaitWithNotices } from './notices.ts'
 import {
   abortableDelay,
   brief,
@@ -104,6 +106,7 @@ async function acquireSlotLease(
   // fake IO and still exercise the handoff directly.
   if (process.env.NODE_TEST_CONTEXT !== undefined) return undefined
   const { cfg, account, signal } = input
+  if (isGeminiKeyAccountId(account?.id)) return undefined
   // On agy >= 1.5, isolated accounts pass SSH_CONNECTION so agy bypasses the
   // shared Windows Credential Manager completely — lock-free multi-account concurrency!
   if (process.platform === 'win32' && account?.dir && !account.systemHome) {
@@ -166,8 +169,11 @@ function planDispatchFailure(
 export async function* dispatchCredentialSlot(
   deps: AttemptDeps,
   input: AttemptInput,
+  noticeBlock?: StatusNoticeBlock,
 ): AsyncGenerator<StreamChunk, AttemptSlot, void> {
   const { cfg, sessionKey, prompt } = input
+  const block = noticeBlock ?? new StatusNoticeBlock()
+  const ownBlock = noticeBlock === undefined
   const dispatchHardCapMs = cfg.dispatchTimeoutMinutes > 0 ? cfg.dispatchTimeoutMinutes * 60_000 : 0
   const heartbeat = createDispatchHeartbeat(deps, Date.now())
   let release: (() => void) | null = null
@@ -211,6 +217,7 @@ export async function* dispatchCredentialSlot(
             ' 分钟）。同一台机器同一时刻只能有一个 agy 身份占用系统凭据槽；稍候会自动开始，按 Stop 可取消。\n' +
             '[agy] waiting for the agy credential slot: another session is running (' +
             Math.max(1, Math.round(waitedMs / 60_000)) + 'm elapsed).',
+          noticeBlock: block,
         })
         heartbeat.start()
         slotLease = await acquireSlotLease(deps, { ...input, account: currentAccount }, dispatchHardCapMs)
@@ -230,11 +237,7 @@ export async function* dispatchCredentialSlot(
           const next = attempt < maxDispatchAttempts ? deps.pool.selectAccount(input.family, input.activeModel) : undefined
           if (next && next.id !== currentAccount.id) {
             deps.log?.(`slot unavailable on ${currentAccount.id}: ${e.message} — failed over to ${next.id}`)
-            yield {
-              type: 'reasoning-delta',
-              index: STATUS_NOTICE_BLOCK_INDEX,
-              text: `[agy] 账号凭据不可用，正在自动切换至可用账号 ${next.alias || next.id}...\n`,
-            }
+            yield* block.emit(`[agy] 账号凭据不可用，正在自动切换至可用账号 ${next.alias || next.id}...\n`)
             currentAccount = next
             input.account = next
             heartbeat.stop()
@@ -251,7 +254,7 @@ export async function* dispatchCredentialSlot(
           deps.log?.(plan.logMessage)
           // Console-only logs are invisible in the session; say it in the
           // transcript too, or the turn looks hung for another full cap.
-          yield { type: 'reasoning-delta', index: STATUS_NOTICE_BLOCK_INDEX, text: plan.notice }
+          yield* block.emit(plan.notice)
           heartbeat.stop()
           await abortableDelay(dispatchBackoffMs, input.signal, 'request aborted during dispatch backoff')
           dispatchBackoffMs = Math.min(dispatchBackoffMs * 2, 15_000)
@@ -280,6 +283,7 @@ export async function* dispatchCredentialSlot(
     if (!dispatchSettled) abandonedDuringDispatch = true
   }
   heartbeat.stop()
+  if (ownBlock) yield* block.close()
   return createAttemptSlot(release, slotLease, deps.log)
 }
 
@@ -460,8 +464,10 @@ export async function handleAttemptOutcome(
       failure,
       store: deps.store,
       ...(deps.pool === undefined ? {} : { pool: deps.pool }),
+      ...(deps.geminiKeys === undefined ? {} : { geminiKeys: deps.geminiKeys }),
       ...(input.account === undefined ? {} : { account: input.account }),
       family: input.family,
+      ...(input.routeTier === undefined ? {} : { routeTier: input.routeTier }),
       persistBinding: input.persistBinding,
       sessionAccountKey: input.sessionAccountKey,
       ...(input.binding === undefined ? {} : { binding: input.binding }),
@@ -473,12 +479,8 @@ export async function handleAttemptOutcome(
       superseded,
       systemWatermarks: input.systemWatermarks,
       newlySentImageIds: input.newlySentImageIds,
-      rawErrText,
-      runLogText,
-      silentTimeout,
-      sessionKey,
-      quotaFailover,
-      cooledInLiveFamilies,
+      rawErrText, runLogText, silentTimeout, sessionKey,
+      quotaFailover, useG1CreditsGlobal: cfg.useG1Credits, cooledInLiveFamilies,
       clearNetworkStreak: (key) => deps.clearNetworkStreak(key),
       dropFailoverBudget: (key) => deps.dropFailoverBudget(key),
       clearRateLimitFailover: (key) => deps.clearRateLimitFailover(key),
@@ -490,6 +492,13 @@ export async function handleAttemptOutcome(
     // stops showing the pre-turn snapshot (throttled host-side).
     if (input.account !== undefined) deps.onAccountUsed?.(input.account.id, input.family)
   } finally {
+    // Post-request reap: the CLI child may outlive the result (daemons it
+    // spawned keep stdout open). Mark the request done so the shared reaper can
+    // take it AFTER its grace window; never kill here — a background task may
+    // still be writing its completion notice, and `untrack` happens on exit.
+    if (cfg.agyReaper && ctx.proc?.child?.pid !== undefined) {
+      markRequestDone(ctx.proc.child.pid)
+    }
     rec.settle(failure)
     if (!input.isAux && sessionKey !== '') {
       deps.backgroundObserver?.onAttemptSettled?.({
@@ -513,6 +522,7 @@ export async function handleAttemptOutcome(
 export async function* runAgyAttempt(
   deps: AttemptDeps,
   input: AttemptInput,
+  noticeBlock?: StatusNoticeBlock,
 ): AsyncGenerator<StreamChunk, RunRecording, void> {
   // Trim/sanitize the prompt BEFORE waiting for the slot so trim warnings log
   // deterministically and dispatch sees the exact NUL-sanitized prompt.
@@ -524,7 +534,7 @@ export async function* runAgyAttempt(
     if (ok) attemptInput.tokenRefreshedFor = attemptInput.account.id
   }
   const initialAccountId = attemptInput.account?.id
-  const slot = yield* dispatchCredentialSlot(deps, attemptInput)
+  const slot = yield* dispatchCredentialSlot(deps, attemptInput, noticeBlock)
   // If slot failover switched accounts, refresh the newly chosen account once.
   if (attemptInput.account && attemptInput.account.id !== initialAccountId && deps.ensureFreshToken) {
     const ok = await deps.ensureFreshToken(attemptInput.account).catch(() => false)

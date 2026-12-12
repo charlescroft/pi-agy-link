@@ -5,9 +5,10 @@
 // first-event hand-off are one concern, and they own the "give the slot back"
 // path for spawn failures.
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import { isGeminiKeyAccountId } from '../common/pool-types.ts'
 import { Err } from '../common/types.ts'
-import type { RunningProcess } from '../host/runner.ts'
-import { ensureIsolatedKeychain, startAgyProcess } from '../host/runner.ts'
+import { ensureIsolatedKeychain } from '../runtime/agy/keychain.ts'
+import { startAgyProcess, type RunningProcess } from '../runtime/agy/process.ts'
 import { agyHomeDirFor, snapshotAgyLogs, type AgyLogSnapshot } from '../host/agy-log.ts'
 import { readAccountCredential } from '../domain/credentials/backup.ts'
 import { accountTokenFilePath } from '../domain/credentials/docs.ts'
@@ -45,7 +46,22 @@ function brief(s: string): string {
 function prepareIsolatedAccountHome(account: AttemptInput['account'], log?: (msg: string) => void): void {
   if (!account?.dir) return
   ensureIsolatedKeychain(account.dir)
-  if (!account.systemHome) readAccountCredential(accountTokenFilePath(account, account.dir), log)
+  if (!account.systemHome && !isGeminiKeyAccountId(account.id)) readAccountCredential(accountTokenFilePath(account, account.dir), log)
+}
+
+function stampAttemptBridgeEnv(env: NodeJS.ProcessEnv, input: AttemptInput): void {
+  if (input.bridgeRoute && input.cfg.mcpConfigScope !== 'acp') env.DSH_MCP_ROUTE = input.bridgeRoute
+  else delete env.DSH_MCP_ROUTE
+  if (!input.isAux && input.askBridge) {
+    env.DSH_AGY_ASK_URL = input.askBridge.url
+    env.DSH_AGY_ASK_TOKEN = input.askBridge.token
+    if (input.sessionKey !== '') env.DSH_AGY_ASK_SESSION = input.sessionKey
+    else delete env.DSH_AGY_ASK_SESSION
+  } else {
+    delete env.DSH_AGY_ASK_URL
+    delete env.DSH_AGY_ASK_TOKEN
+    delete env.DSH_AGY_ASK_SESSION
+  }
 }
 
 export interface SpawnedAttempt {
@@ -95,8 +111,7 @@ export async function startAttemptProcess(
     ...(sessionKey === '' ? {} : { sessionId: sessionKey }),
     telemetryFlags: cfg.disableTelemetry,
   })
-  if (input.bridgeRoute) env.DSH_MCP_ROUTE = input.bridgeRoute
-  else delete env.DSH_MCP_ROUTE
+  stampAttemptBridgeEnv(env, input)
 
   let proc: RunningProcess
   let spawned = false
@@ -140,6 +155,7 @@ export async function startAttemptProcess(
       env,
       stdinPayload: spawn.stdinPayload,
       preemptAutoUpdate: cfg.suppressAgyAutoUpdate,
+      reaper: cfg.agyReaper, idleKillMs: cfg.agyIdleKillMs,
       // stderr is liveness too: agy prints progress/diagnostics there while a
       // long step is running, and a run that only talks on stderr used to be
       // "idle" as far as the watchdog was concerned.

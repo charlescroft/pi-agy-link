@@ -1,14 +1,16 @@
 // Pure parsing/normalization of quota backend responses into family quota
 // rows. The parse functions here take plain data in and return plain data out;
 // all network I/O, caching and pool mutation stays in features/quota/refresh.ts.
+import { isEpochZeroReset } from '../../common/plan-tier.ts'
 import {
   isArgonModel,
   modelFamilyOf,
+  type BankedQuotaReset,
   type FamilyQuotaInfo,
   type ModelFamily,
   type ModelQuotaInfo,
 } from '../../common/pool-types.ts'
-import { isStale5hBucket, looksLikeWeeklyWindow, pickFamilyQuota, sameQuotaWindow, undoWeeklyInFiveHourSlot } from './buckets.ts'
+import { isStale5hBucket, looksLikeWeeklyWindow, pickFamilyQuota, sameQuotaWindow, thirdPartyFamiliesForGroup, undoWeeklyInFiveHourSlot } from './buckets.ts'
 
 export interface DiscoveredModelEntry {
   quotaInfo?: {
@@ -67,6 +69,45 @@ export interface QuotaSummaryResponse {
   groups?: QuotaSummaryGroup[]
   buckets?: QuotaSummaryBucket[]
   description?: string
+  bankedResets?: unknown[]
+  banked_resets?: unknown[]
+}
+
+/** Parse banked/claimable quota reset passes (`banked_resets` / `bankedResets`). */
+export function parseBankedQuotaResets(raw: unknown): BankedQuotaReset[] {
+  if (!Array.isArray(raw)) return []
+  const out: BankedQuotaReset[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const resetId = typeof rec.resetId === 'string' && rec.resetId.trim() !== ''
+      ? rec.resetId.trim()
+      : (typeof rec.reset_id === 'string' && rec.reset_id.trim() !== '' ? rec.reset_id.trim() : '')
+    if (!resetId) continue
+    const displayLabel = typeof rec.displayLabel === 'string' ? rec.displayLabel.trim()
+      : (typeof rec.display_label === 'string' ? rec.display_label.trim() : undefined)
+    const expireTime = typeof rec.expireTime === 'string' ? rec.expireTime.trim()
+      : (typeof rec.expire_time === 'string' ? rec.expire_time.trim() : undefined)
+    const ineligibleReason = typeof rec.ineligibleReason === 'string' ? rec.ineligibleReason.trim()
+      : (typeof rec.ineligible_reason === 'string' ? rec.ineligible_reason.trim() : undefined)
+    const rawCount = rec.remainingCount ?? rec.remaining_count
+    const remainingCount = typeof rawCount === 'number' && Number.isFinite(rawCount) ? rawCount : undefined
+    const rawBuckets = rec.bucketIds ?? rec.bucket_ids
+    const bucketIds = Array.isArray(rawBuckets)
+      ? rawBuckets.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+      : undefined
+    const entry: BankedQuotaReset = {
+      resetId,
+      ...(displayLabel ? { displayLabel } : {}),
+      ...(expireTime ? { expireTime } : {}),
+      ...(typeof rec.claimable === 'boolean' ? { claimable: rec.claimable } : {}),
+      ...(ineligibleReason ? { ineligibleReason } : {}),
+      ...(remainingCount !== undefined ? { remainingCount } : {}),
+      ...(bucketIds && bucketIds.length > 0 ? { bucketIds } : {}),
+    }
+    out.push(entry)
+  }
+  return out
 }
 
 export interface UserQuotaBucket {
@@ -163,15 +204,12 @@ function ingestSummaryGroups(
     const hasArgonBucket = Array.isArray(group.buckets) && group.buckets.some((b) => (b.bucketId || '').toLowerCase().includes('argon') || (b.displayName || '').toLowerCase().includes('argon'))
     const isArgon = dName.includes('argon') || hasArgonBucket
     const isGoogle = !isArgon && (dName.includes('gemini') || desc.includes('gemini'))
-    const is3P = dName.includes('claude') || dName.includes('gpt') || desc.includes('claude') || desc.includes('gpt')
 
     const targetFamilies: ModelFamily[] = isArgon
       ? ['argon']
       : isGoogle
       ? ['google']
-      : is3P
-      ? ['anthropic', 'openai']
-      : []
+      : thirdPartyFamiliesForGroup(group.displayName, group.description)
 
     let fiveHourFrac: number | undefined
     let fiveHourReset: string | undefined
@@ -182,8 +220,10 @@ function ingestSummaryGroups(
       const w = (b.window || b.bucketId || '').toLowerCase()
       const frac = parseBucketFraction(b.remainingFraction, b.resetTime, b.remainingAmount)
       if (w.includes('5h') || w.includes('five_hour') || w.includes('5-hour')) {
-        fiveHourFrac = frac
-        fiveHourReset = b.resetTime
+        if (!isEpochZeroReset(b.resetTime)) {
+          fiveHourFrac = frac
+          fiveHourReset = b.resetTime
+        }
       } else if (w.includes('weekly') || w.includes('week')) {
         weeklyFrac = frac
         weeklyReset = b.resetTime
@@ -250,10 +290,18 @@ function fallbackFamilyRow(params: {
     }
   }
   if (looksLikeWeeklyWindow(resetTime, now)) {
-    // A weekly reading never claims the 5-hour slot. A real 5h reading the
-    // account already stored is NOT erased: it stays until its own boundary,
-    // which the panel marks as expired instead of presenting it as live.
-    const keptWeekly = typeof prevFamily?.weeklyFraction === 'number' && prevFamily.weeklyFraction <= remaining
+    // A weekly reading never claims the 5-hour slot. Keep the prior lower weekly
+    // value ONLY while its own reset boundary is still in the future and matches
+    // the current window; once expired or rolled over, fresh data wins cleanly.
+    const prevResetMs = prevFamily?.weeklyResetTime ? Date.parse(prevFamily.weeklyResetTime) : Number.NaN
+    const prevWeeklyActive =
+      Number.isFinite(prevResetMs) &&
+      prevResetMs > now &&
+      (!resetTime || sameQuotaWindow(prevFamily?.weeklyResetTime, resetTime))
+    const keptWeekly =
+      prevWeeklyActive &&
+      typeof prevFamily?.weeklyFraction === 'number' &&
+      prevFamily.weeklyFraction <= remaining
     return {
       ...(prevFamily ?? {}),
       weeklyFraction: keptWeekly ? prevFamily?.weeklyFraction : remaining,
@@ -266,6 +314,50 @@ function fallbackFamilyRow(params: {
     { remainingFraction: remaining, resetTime, updatedAt: now },
     summaryAuthoritative,
   )
+}
+
+/**
+ * Keep a lower 5h/weekly fraction while the window boundary is unchanged.
+ *
+ * A cached `agy /usage` print arrives re-stamped with a fresh updatedAt but
+ * older numbers: the CLI's background `retrieveUserQuotaSummary` refresh is
+ * cancelled when the print-mode process exits. A window can only drain until
+ * its reset time changes, so a higher value for the same boundary is stale by
+ * construction (same rule as `keptWeekly` above, applied at the pool merge).
+ */
+export function keepDrainedWindows(
+  prev: Partial<Record<ModelFamily, FamilyQuotaInfo>> | undefined,
+  incoming: Partial<Record<ModelFamily, FamilyQuotaInfo>>,
+): Partial<Record<ModelFamily, FamilyQuotaInfo>> {
+  const out: Partial<Record<ModelFamily, FamilyQuotaInfo>> = {}
+  for (const [family, next] of Object.entries(incoming) as [ModelFamily, FamilyQuotaInfo | undefined][]) {
+    if (!next) {
+      out[family] = next
+      continue
+    }
+    const before = prev?.[family]
+    if (!before) {
+      out[family] = next
+      continue
+    }
+    const merged = { ...next }
+    if (
+      sameQuotaWindow(before.weeklyResetTime, merged.weeklyResetTime) &&
+      typeof before.weeklyFraction === 'number' &&
+      (merged.weeklyFraction ?? 1) > before.weeklyFraction
+    ) {
+      merged.weeklyFraction = before.weeklyFraction
+    }
+    if (
+      sameQuotaWindow(before.resetTime, merged.resetTime) &&
+      typeof before.remainingFraction === 'number' &&
+      (merged.remainingFraction ?? 1) > before.remainingFraction
+    ) {
+      merged.remainingFraction = before.remainingFraction
+    }
+    out[family] = merged
+  }
+  return out
 }
 
 function ingestModelCatalog(params: {

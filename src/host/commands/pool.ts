@@ -134,10 +134,18 @@ export async function handlePool(deps: CommandDeps, ctx: CommandContext): Promis
     const resolved = resolveAccountId(pool, split.selector)
     if ('error' in resolved) return err(resolved.error)
     const family: ModelFamily = split.family ?? 'google'
-    const prev = pool.getActiveAccountId(family)
+    const prev = pool.peekActiveAccountId?.(family) ?? pool.getActiveAccountId(family)
     const success = pool.setActiveAccount(resolved.id, family)
     if (!success) return err(`Account ${resolved.id} not found or not eligible for ${FAMILY_LABELS[family] ?? family} (disabled / cooling / auth required)`)
     if (resolved.id === prev) deps.notifyPicker?.()
+    if (!split.family) {
+      const activeIds = pool.getPoolData().activeAccountIds
+      const synced = QUOTA_FAMILIES
+        .filter((fam) => activeIds?.[fam] === resolved.id)
+        .map((fam) => FAMILY_LABELS[fam] ?? fam)
+      const scope = synced.length > 0 ? ` (${synced.join(', ')})` : ''
+      return ok(`Active account set to **${resolved.id}**${scope} — model picker synced.`)
+    }
     return ok(`Active account for **${FAMILY_LABELS[family] ?? family}** set to **${resolved.id}** — model picker synced.`)
   }
 
@@ -149,9 +157,9 @@ export async function handlePool(deps: CommandDeps, ctx: CommandContext): Promis
     const resolved = resolveAccountId(pool, selector)
     if ('error' in resolved) return err(resolved.error)
     const enabled = sub === 'enable-account'
-    const prevActive = pool.getActiveAccountId('google')
+    const prevActive = pool.peekActiveAccountId?.('google') ?? pool.getActiveAccountId('google')
     const success = pool.setAccountEnabled(resolved.id, enabled)
-    if (success && !(typeof pool.onAccountSwitch === 'function' && pool.getActiveAccountId('google') !== prevActive)) {
+    if (success && !(typeof pool.onAccountSwitch === 'function' && (pool.peekActiveAccountId?.('google') ?? pool.getActiveAccountId('google')) !== prevActive)) {
       deps.notifyPicker?.()
     }
     return success ? ok(`${enabled ? 'Enabled' : 'Disabled'} account ${resolved.id}`) : err(`Account ${arg} not found`)
@@ -223,11 +231,11 @@ export async function handlePool(deps: CommandDeps, ctx: CommandContext): Promis
     if (!pool) return err('Account pool not available')
     const resolved = resolveAccountId(pool, selector)
     if ('error' in resolved) return err(resolved.error)
-    const prevActive = pool.getActiveAccountId('google')
+    const prevActive = pool.peekActiveAccountId?.('google') ?? pool.getActiveAccountId('google')
     const success = pool.deleteAccount(resolved.id)
     if (success) {
       deps.store().cleanupStaleAccounts?.(new Set(pool.getAccounts().map((a) => a.id)))
-      if (!(typeof pool.onAccountSwitch === 'function' && pool.getActiveAccountId('google') !== prevActive)) {
+      if (!(typeof pool.onAccountSwitch === 'function' && (pool.peekActiveAccountId?.('google') ?? pool.getActiveAccountId('google')) !== prevActive)) {
         deps.notifyPicker?.()
       }
     }
@@ -238,7 +246,7 @@ export async function handlePool(deps: CommandDeps, ctx: CommandContext): Promis
     const pool = deps.pool?.()
     if (!pool) return err('Account pool not available')
     const tail = parts.slice(1)
-    if (tail.length < 2) return err('usage: /agy plan <id|alias> <pro|ultra|free|enterprise|auto>')
+    if (tail.length < 2) return err('usage: /agy plan <id|alias> <pro|pro-trial|plus|ultra|free|enterprise|auto>')
     const selector = tail.slice(0, -1).join(' ').trim()
     const token = (tail.at(-1) ?? '').toLowerCase()
     const resolved = resolveAccountId(pool, selector)
@@ -247,10 +255,11 @@ export async function handlePool(deps: CommandDeps, ctx: CommandContext): Promis
       pool.setPlanTierOverride(resolved.id, undefined)
       return ok(`Plan badge for **${resolved.id}** follows the inferred tier again (pin cleared).`)
     }
-    const tiers: readonly AccountPlanTier[] = ['pro', 'ultra', 'free', 'enterprise']
-    const tier = tiers.find((t) => t === token)
+    const tiers: readonly AccountPlanTier[] = ['pro', 'pro-trial', 'plus', 'ultra', 'free', 'enterprise']
+    const normalizedToken = token === 'trial' || token === 'pro_trial' ? 'pro-trial' : token
+    const tier = tiers.find((t) => t === normalizedToken)
     if (tier === undefined) {
-      return err(`Unknown plan "${token}". Expected: pro, ultra, free, enterprise, auto.`)
+      return err(`Unknown plan "${token}". Expected: pro, pro-trial, plus, ultra, free, enterprise, auto.`)
     }
     if (!pool.setPlanTierOverride(resolved.id, tier)) return err(`Account ${selector} not found`)
     deps.notifyPicker?.()
@@ -263,3 +272,5 @@ export async function handlePool(deps: CommandDeps, ctx: CommandContext): Promis
 
   return err(`Unknown pool command \`${sub}\`.`)
 }
+
+export { resolveAccountId as resolvePoolAccountId }

@@ -2,7 +2,18 @@
 // entry config > defaults (spec ADR-13). The overrides file backs /agy
 // hot changes and survives restarts; the env is read per call so a changed
 // process environment is honored without reload.
-import { defaultConfig, type AgyTransportMode, type PermissionMode, type PluginConfig, type TranslateDisplayMode, type WarmupWindowMode } from './types.ts'
+import { defaultConfig, type PluginConfig } from './types.ts'
+import {
+  asAuthMode,
+  asAutoCompactOverride,
+  asGeminiBaseUrl,
+  asMode,
+  asPoolFallbackOrder,
+  asPoolSelectionPolicy,
+  asTranslateDisplay,
+  asTransport,
+  asWarmupWindows,
+} from './config-coercers.ts'
 import { MIN_WARMUP_INTERVAL_HOURS } from './timeouts.ts'
 import { readFileSync, existsSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -79,7 +90,7 @@ function asString(v: unknown): string | undefined {
 
 /** `mcpConfigScope` is a closed enum: unknown values fall back to the default. */
 function asMcpConfigScope(v: unknown): PluginConfig['mcpConfigScope'] | undefined {
-  return v === 'global' || v === 'workspace' || v === 'both' ? v : undefined
+  return v === 'global' || v === 'workspace' || v === 'both' || v === 'acp' ? v : undefined
 }
 
 function asBool(v: unknown): boolean | undefined {
@@ -100,6 +111,9 @@ function asNum(v: unknown): number | undefined {
   return undefined
 }
 
+import { parsePrintTimeoutMinutes } from './timeout-parse.ts'
+export { parsePrintTimeoutMinutes } from './timeout-parse.ts'
+
 /** Trimmed, de-duplicated string list; non-string / blank entries are dropped. */
 function asStringArray(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined
@@ -113,32 +127,6 @@ function asStringArray(v: unknown): string[] | undefined {
     out.push(s)
   }
   return out
-}
-
-const MODES: readonly PermissionMode[] = ['skip', 'auto', 'plan', 'accept-edits']
-
-function asMode(v: unknown): PermissionMode | undefined {
-  return typeof v === 'string' && (MODES as readonly string[]).includes(v)
-    ? (v as PermissionMode)
-    : undefined
-}
-
-function asTransport(v: unknown): AgyTransportMode | undefined {
-  if (typeof v !== 'string') return undefined
-  const s = v.trim().toLowerCase()
-  return s === 'cli' || s === 'acp' ? s : undefined
-}
-
-function asTranslateDisplay(v: unknown): TranslateDisplayMode | undefined {
-  if (typeof v !== 'string') return undefined
-  const s = v.trim().toLowerCase()
-  return s === 'card' || s === 'replace' ? s : undefined
-}
-
-function asWarmupWindows(v: unknown): WarmupWindowMode | undefined {
-  if (typeof v !== 'string') return undefined
-  const s = v.trim().toLowerCase()
-  return s === 'weekly' || s === '5h' || s === 'both' ? s : undefined
 }
 
 /** Layered config read; cheap enough to call per request (thunk pattern). */
@@ -185,16 +173,20 @@ export function resolveConfig(
     longToolIdleMinutes: asNum(get('longToolIdleMinutes')) ?? base.longToolIdleMinutes,
     maxTurnMinutes: asNum(get('maxTurnMinutes')) ?? base.maxTurnMinutes,
     idleGraceMinutes: asNum(get('idleGraceMinutes')) ?? base.idleGraceMinutes,
+    printTimeout: asString(get('printTimeout')) ?? base.printTimeout,
+    printTimeoutMs: asNum(get('printTimeoutMs')) ?? base.printTimeoutMs,
+    agyIdleKillMs: asNum(get('agyIdleKillMs')) ?? base.agyIdleKillMs,
+    agyReaper: asBool(get('agyReaper')) ?? base.agyReaper,
     dispatchTimeoutMinutes: asNum(get('dispatchTimeoutMinutes')) ?? base.dispatchTimeoutMinutes,
     dispatchRetries: asNum(get('dispatchRetries')) ?? base.dispatchRetries,
     parallelSameAccount: asBool(get('parallelSameAccount')) ?? base.parallelSameAccount,
     respectExternalSignIn: asBool(get('respectExternalSignIn')) ?? base.respectExternalSignIn,
     macFileAuthOnly: asBool(get('macFileAuthOnly')) ?? base.macFileAuthOnly,
     reapOrphanMcp: asBool(get('reapOrphanMcp')) ?? base.reapOrphanMcp,
+    reapStrayAcp: asBool(get('reapStrayAcp')) ?? base.reapStrayAcp,
     maxConcurrent: asNum(get('maxConcurrent')) ?? base.maxConcurrent,
     contextWindowDefault: asNum(get('contextWindowDefault')) ?? base.contextWindowDefault,
     maxTokensDefault: asNum(get('maxTokensDefault')) ?? base.maxTokensDefault,
-    autoCompactOverride: asNum(get('autoCompactOverride')) ?? base.autoCompactOverride,
     modelApiMaxRetries: asNum(get('modelApiMaxRetries')) ?? base.modelApiMaxRetries,
     slimPromptRules: asBool(get('slimPromptRules')) ?? base.slimPromptRules,
     forwardSystemPrompt: asBool(get('forwardSystemPrompt')) ?? base.forwardSystemPrompt,
@@ -231,6 +223,9 @@ export function resolveConfig(
     mcpConfigScope: asMcpConfigScope(get('mcpConfigScope')) ?? base.mcpConfigScope,
     mcpConfigPath: asString(get('mcpConfigPath')) ?? base.mcpConfigPath,
     mcpToolAllowlist: asString(get('mcpToolAllowlist')) ?? base.mcpToolAllowlist,
+    askQuestionBridge: asBool(get('askQuestionBridge')) ?? base.askQuestionBridge,
+    hooksConfigPath: asString(get('hooksConfigPath')) ?? base.hooksConfigPath,
+    mcpUseHostToolPolicy: asBool(get('mcpUseHostToolPolicy')) ?? base.mcpUseHostToolPolicy,
     mcpAlwaysLoadMaxBytes: (() => {
       const v = asNum(get('mcpAlwaysLoadMaxBytes'))
       return v !== undefined && v >= 0 ? Math.floor(v) : base.mcpAlwaysLoadMaxBytes
@@ -243,6 +238,7 @@ export function resolveConfig(
     poolResetWaitMs: asNum(get('poolResetWaitMs')) ?? base.poolResetWaitMs,
     quotaViaCli: asBool(get('quotaViaCli')) ?? base.quotaViaCli,
     proxyUrl: asString(get('proxyUrl')) ?? base.proxyUrl,
+    cloudCodeUrl: asString(get('cloudCodeUrl')) ?? base.cloudCodeUrl,
     suppressAgyAutoUpdate: asBool(get('suppressAgyAutoUpdate')) ?? base.suppressAgyAutoUpdate,
     autoWarmup: asBool(get('autoWarmup')) ?? base.autoWarmup,
     warmupModels: asStringArray(get('warmupModels')) ?? base.warmupModels,
@@ -283,11 +279,17 @@ export function resolveConfig(
     backgroundWakeupTtlMinutes: asNum(get('backgroundWakeupTtlMinutes')) ?? base.backgroundWakeupTtlMinutes,
     backgroundWakeupMaxPerSession: asNum(get('backgroundWakeupMaxPerSession')) ?? base.backgroundWakeupMaxPerSession,
     scheduleReleaseSeconds: asNum(get('scheduleReleaseSeconds')) ?? base.scheduleReleaseSeconds,
-    builtInMediaPreviewOnly: asBool(get('builtInMediaPreviewOnly')) ?? base.builtInMediaPreviewOnly,
+    builtInMediaPreviewOnly: asBool(get('builtInMediaPreviewOnly')) ?? base.builtInMediaPreviewOnly, enhanceMediaLinks: asBool(get('enhanceMediaLinks')) ?? base.enhanceMediaLinks,
+    autoCompactOverride: asAutoCompactOverride(get('autoCompactOverride')) ?? base.autoCompactOverride,
+    useG1Credits: asBool(get('useG1Credits')) ?? base.useG1Credits,
+    authMode: asAuthMode(get('authMode')) ?? base.authMode,
+    poolFallbackOrder: asPoolFallbackOrder(get('poolFallbackOrder')) ?? base.poolFallbackOrder,
+    poolSelectionPolicy: asPoolSelectionPolicy(get('poolSelectionPolicy')) ?? base.poolSelectionPolicy,
+    credentialOrder: asStringArray(get('credentialOrder')) ?? base.credentialOrder,
+    geminiBaseUrl: asString(get('geminiBaseUrl')) ?? base.geminiBaseUrl,
   }
   // Env wins last (spec ADR-13).
-  if (env.DSH_AGY_ENABLED !== undefined) cfg.enabled = asBool(env.DSH_AGY_ENABLED) ?? cfg.enabled
-  if (env.DSH_AGY_BIN) cfg.agyBin = env.DSH_AGY_BIN
+  if (env.DSH_AGY_ENABLED !== undefined) cfg.enabled = asBool(env.DSH_AGY_ENABLED) ?? cfg.enabled; if (env.DSH_AGY_BIN) cfg.agyBin = env.DSH_AGY_BIN
   if (env.DSH_AGY_MODE) {
     const m = asMode(env.DSH_AGY_MODE)
     if (m) cfg.permissionMode = m
@@ -340,6 +342,24 @@ export function resolveConfig(
     const g = asNum(env.DSH_AGY_IDLE_GRACE_MINUTES)
     if (g !== undefined && g >= 0) cfg.idleGraceMinutes = g
   }
+  // Decoupled from longToolIdleMinutes: the CLI's own --print-timeout, and the
+  // idle reap budget for a silent tracked child.
+  if (env.DSH_AGY_PRINT_TIMEOUT !== undefined && env.DSH_AGY_PRINT_TIMEOUT !== '') {
+    cfg.printTimeout = env.DSH_AGY_PRINT_TIMEOUT
+    cfg.printTimeoutMs = parsePrintTimeoutMinutes(env.DSH_AGY_PRINT_TIMEOUT, cfg.printTimeoutMs, 60) * 60_000
+  }
+  if (env.DSH_AGY_PRINT_TIMEOUT_MS) {
+    const t = asNum(env.DSH_AGY_PRINT_TIMEOUT_MS)
+    if (t && t > 0) cfg.printTimeoutMs = t
+  }
+  if (env.DSH_AGY_IDLE_KILL_MS) {
+    const k = asNum(env.DSH_AGY_IDLE_KILL_MS)
+    if (k !== undefined && k >= 0) cfg.agyIdleKillMs = k
+  }
+  if (env.DSH_AGY_REAPER !== undefined) {
+    const r = asBool(env.DSH_AGY_REAPER)
+    if (r !== undefined) cfg.agyReaper = r
+  }
   // Model context window / output cap. agy's model list carries no window, so
   // these are the only knobs a user has when the reported value is wrong (a
   // 256K model shown as the 1M default); neither is exposed in the settings UI.
@@ -390,6 +410,11 @@ export function resolveConfig(
     if (sd !== undefined) cfg.mcpSchemaDoctor = sd
   }
   if (env.DSH_AGY_MCP_TOOL_ALLOWLIST) cfg.mcpToolAllowlist = env.DSH_AGY_MCP_TOOL_ALLOWLIST
+  if (env.DSH_AGY_ASK_QUESTION_BRIDGE !== undefined) {
+    const ab = asBool(env.DSH_AGY_ASK_QUESTION_BRIDGE)
+    if (ab !== undefined) cfg.askQuestionBridge = ab
+  }
+  if (env.DSH_AGY_HOOKS_CONFIG_PATH) cfg.hooksConfigPath = env.DSH_AGY_HOOKS_CONFIG_PATH
   if (env.DSH_AGY_MCP_ALWAYS_LOAD_MAX_BYTES !== undefined) {
     const cap = asNum(env.DSH_AGY_MCP_ALWAYS_LOAD_MAX_BYTES)
     if (cap !== undefined && cap >= 0) cfg.mcpAlwaysLoadMaxBytes = Math.floor(cap)
@@ -424,6 +449,7 @@ export function resolveConfig(
     if (qvc !== undefined) cfg.quotaViaCli = qvc
   }
   if (env.DSH_AGY_PROXY_URL) cfg.proxyUrl = env.DSH_AGY_PROXY_URL
+  if (env.DSH_AGY_CLOUD_CODE_URL !== undefined) cfg.cloudCodeUrl = env.DSH_AGY_CLOUD_CODE_URL.trim()
   if (env.DSH_AGY_SUPPRESS_AUTOUPDATE !== undefined) {
     const sa = asBool(env.DSH_AGY_SUPPRESS_AUTOUPDATE)
     if (sa !== undefined) cfg.suppressAgyAutoUpdate = sa
@@ -509,6 +535,17 @@ export function resolveConfig(
     const anw = asBool(env.DSH_AGY_AUX_NEUTRAL_WORKSPACE)
     if (anw !== undefined) cfg.auxNeutralWorkspace = anw
   }
+  // Both reapers were documented with an env var that no code read; wire them
+  // here so `docs/CONFIGURATION.md` tells the truth (the docs-consistency test
+  // only compares defaults, so the drift went unnoticed).
+  if (env.DSH_AGY_REAP_ORPHAN_MCP !== undefined) {
+    const rom = asBool(env.DSH_AGY_REAP_ORPHAN_MCP)
+    if (rom !== undefined) cfg.reapOrphanMcp = rom
+  }
+  if (env.DSH_AGY_REAP_STRAY_ACP !== undefined) {
+    const rsa = asBool(env.DSH_AGY_REAP_STRAY_ACP)
+    if (rsa !== undefined) cfg.reapStrayAcp = rsa
+  }
   if (env.DSH_AGY_BACKGROUND_WAKEUP !== undefined) {
     const bw = asBool(env.DSH_AGY_BACKGROUND_WAKEUP)
     if (bw !== undefined) cfg.backgroundWakeup = bw
@@ -525,6 +562,7 @@ export function resolveConfig(
     const bm = asBool(env.DSH_AGY_BUILTIN_MEDIA_ONLY)
     if (bm !== undefined) cfg.builtInMediaPreviewOnly = bm
   }
+  if (env.DSH_AGY_ENHANCE_MEDIA_LINKS !== undefined) cfg.enhanceMediaLinks = asBool(env.DSH_AGY_ENHANCE_MEDIA_LINKS) ?? cfg.enhanceMediaLinks
   if (env.DSH_AGY_MAC_FILE_AUTH_ONLY !== undefined) {
     const mfa = asBool(env.DSH_AGY_MAC_FILE_AUTH_ONLY)
     if (mfa !== undefined) cfg.macFileAuthOnly = mfa
@@ -538,5 +576,19 @@ export function resolveConfig(
   const release = asNum(env.DSH_AGY_SCHEDULE_RELEASE_SECONDS)
   if (release !== undefined && release >= 0) cfg.scheduleReleaseSeconds = Math.floor(release)
   cfg.scheduleReleaseSeconds = Math.min(600, Math.max(0, Math.floor(cfg.scheduleReleaseSeconds)))
+  if (env.DSH_AGY_AUTO_COMPACT_OVERRIDE !== undefined) {
+    cfg.autoCompactOverride = asAutoCompactOverride(env.DSH_AGY_AUTO_COMPACT_OVERRIDE) ?? cfg.autoCompactOverride
+  }
+  if (env.DSH_AGY_USE_G1_CREDITS !== undefined) cfg.useG1Credits = asBool(env.DSH_AGY_USE_G1_CREDITS) ?? cfg.useG1Credits
+  if (env.DSH_AGY_AUTH_MODE !== undefined) cfg.authMode = asAuthMode(env.DSH_AGY_AUTH_MODE) ?? cfg.authMode
+  if (env.DSH_AGY_POOL_FALLBACK_ORDER !== undefined) cfg.poolFallbackOrder = asPoolFallbackOrder(env.DSH_AGY_POOL_FALLBACK_ORDER) ?? cfg.poolFallbackOrder
+  if (env.DSH_AGY_POOL_SELECTION_POLICY !== undefined) cfg.poolSelectionPolicy = asPoolSelectionPolicy(env.DSH_AGY_POOL_SELECTION_POLICY) ?? cfg.poolSelectionPolicy
+  if (env.DSH_AGY_CREDENTIAL_ORDER !== undefined) {
+    const list = asStringArray(env.DSH_AGY_CREDENTIAL_ORDER.split(','))
+    if (list) cfg.credentialOrder = list
+  }
+  if (env.DSH_AGY_GEMINI_BASE_URL !== undefined) {
+    cfg.geminiBaseUrl = asGeminiBaseUrl(env.DSH_AGY_GEMINI_BASE_URL) ?? cfg.geminiBaseUrl
+  }
   return cfg
 }

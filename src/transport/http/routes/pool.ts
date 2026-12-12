@@ -1,13 +1,16 @@
 import type { HostServices } from '../../../host/services.ts'
 import type { ManagedAccount } from '../../../common/pool-types.ts'
 import { isTerminalAuthError } from '../../../common/pool-types.ts'
+import { syncUnifiedOrderForSubset } from '../../../common/credential-order.ts'
 import { maskPoolProxyCredentials, maskProxyUrl, validateProxyUrl } from '../../../common/proxy-validate.ts'
 import { normalizeModelFamily } from '../../../common/quota-bench.ts'
 import { runRoute, sendJson, readBody, methodOf, type RawRes, type RouteRegistrar } from '../respond.ts'
 import { QUOTA_REFRESH_DEDUP_MS } from '../../../common/timeouts.ts'
+import { IN_FLIGHT_ALL, InFlightRegistry, SingleFlight } from '../../../common/in-flight.ts'
 import { detectSystemProxy } from '../../../host/wincred.ts'
 import { isolatedHomeEnv, openAccountTerminal } from '../../../host/runner.ts'
 import { agyMcpConfigPath, registerBridgeMcpConfig } from '../../../host/mcp-bridge.ts'
+import { agyHooksConfigPath, registerAskHooksConfig } from '../../../host/user-questions-bridge.ts'
 
 function safePoolSnapshot(pool: HostServices['pool'], fallbackProxy?: string) {
   return maskPoolProxyCredentials(fallbackProxy === undefined ? pool.getPoolData() : pool.getPoolData(fallbackProxy))
@@ -111,6 +114,9 @@ function handlePoolAdd(services: HostServices, req: unknown, res: unknown): void
             const accTarget = agyMcpConfigPath('', isolatedHomeEnv(acc.dir))
             registerBridgeMcpConfig(bridgeState, accTarget, cfg.mcpSchemaDoctor)
           }
+        }
+        if (services.askBridgeState?.server != null && acc.dir && getConfig().hooksConfigPath === '') {
+          registerAskHooksConfig(services.askBridgeState, agyHooksConfigPath('', '', isolatedHomeEnv(acc.dir)))
         }
         // Quarantine until the terminal login completes (same contract as
         // /agy add-account): the scheduler must not route real runs to a
@@ -272,24 +278,25 @@ function handlePoolMode(services: HostServices, req: unknown, res: unknown): voi
 }
 
 /**
- * In-flight quota refreshes, keyed by account id ('' = all). A manual refresh
- * runs `agy /usage` (20s cap) plus several REST calls; waiting for all of that
- * before answering is what made the console's "同步中" spin. Rapid clicks must
- * not stack duplicate pipelines either.
+ * In-flight manual jobs. A manual refresh runs `agy /usage` (20s cap) plus
+ * several REST calls; waiting for all of that before answering is what made
+ * the console's "同步中" spin. Rapid clicks must not stack duplicate pipelines
+ * either. The bookkeeping lives in `common/in-flight.ts` (owned by the real
+ * work, identity-guarded removal, a hard cap so a wedged dependency cannot
+ * block forever); what stays here is only the route-level wiring — which key
+ * and which cap.
  */
-const quotaRefreshInFlight = new Map<string, Promise<void>>();
-let catalogWarmInFlight: Promise<void> | null = null;
-const warmupInFlight = new Map<string, Promise<void>>();
 const WARMUP_DEDUP_MS = 180_000;
+const quotaRefreshInFlight = new InFlightRegistry(QUOTA_REFRESH_DEDUP_MS);
+const catalogWarmInFlight = new SingleFlight();
+const warmupInFlight = new InFlightRegistry(WARMUP_DEDUP_MS);
 
 function triggerCatalogWarm(services: HostServices): void {
-  if (catalogWarmInFlight !== null) return
   const { pool, catalog } = services
   if (typeof catalog.warmAccounts !== 'function') return
-  const job = catalog.warmAccounts(pool.getAccounts()).catch(() => undefined).finally(() => {
-    if (catalogWarmInFlight === job) catalogWarmInFlight = null
-  })
-  catalogWarmInFlight = job
+  // Own slot, separate from the quota-refresh entry: a full-pool `agy models`
+  // sweep must never hold the quota dedupe lock.
+  catalogWarmInFlight.start(() => catalog.warmAccounts(pool.getAccounts()))
 }
 
 function handlePoolRefreshQuota(services: HostServices, req: unknown, res: unknown): void {
@@ -301,20 +308,10 @@ function handlePoolRefreshQuota(services: HostServices, req: unknown, res: unkno
         }
         const body = await readBody(req)
         const id = typeof body.id === 'string' ? body.id : ''
-        const key = id || '__all__'
-        // A click that lands while the SAME key is already refreshing must say
-        // so. It used to look identical to a fresh start ("已开始刷新") while
-        // doing nothing for up to QUOTA_REFRESH_DEDUP_MS — the "I clicked and
-        // nothing happened" report.
-        const alreadyRunning = quotaRefreshInFlight.has(key)
+        const key = id || IN_FLIGHT_ALL;
+        const alreadyRunning = quotaRefreshInFlight.isBusy(key);
         if (!alreadyRunning) {
-          // The dedupe entry is owned by the REAL work, not by a short race:
-          // a 30s race used to drop the entry while `agy /usage` was still
-          // running, so the next click started a second overlapping pipeline.
-          // A generous hard cap keeps a genuinely wedged dependency from
-          // blocking future syncs forever without opening the overlap window
-          // during any realistic refresh.
-          const work = (async () => {
+          quotaRefreshInFlight.run(key, async () => {
             if (id) {
               const acc = pool.getAccount(id)
               if (acc) await quota.refreshAccountQuota(acc, true)
@@ -331,17 +328,7 @@ function handlePoolRefreshQuota(services: HostServices, req: unknown, res: unkno
               await catalog.forceRefresh().catch(() => undefined)
               triggerCatalogWarm(services)
             }
-          })().catch(() => undefined)
-          let releaseTimer: ReturnType<typeof setTimeout> | undefined
-          const entry: Promise<void> = work.finally(() => {
-            if (releaseTimer !== undefined) clearTimeout(releaseTimer)
-            if (quotaRefreshInFlight.get(key) === entry) quotaRefreshInFlight.delete(key)
-          })
-          quotaRefreshInFlight.set(key, entry)
-          releaseTimer = setTimeout(() => {
-            if (quotaRefreshInFlight.get(key) === entry) quotaRefreshInFlight.delete(key)
-          }, QUOTA_REFRESH_DEDUP_MS)
-          releaseTimer.unref?.()
+          });
         }
         // Answer IMMEDIATELY. The console polls /status every 3s, so the new
         // quota numbers appear on their own — no HTTP request needs to stay
@@ -351,10 +338,7 @@ function handlePoolRefreshQuota(services: HostServices, req: unknown, res: unkno
 }
 
 function isWarmupBusy(key: string, warmup: HostServices['warmup']): boolean {
-  if (warmupInFlight.has(key)) return true
-  if (key === '__all__' && warmupInFlight.size > 0) return true
-  if (key !== '__all__' && warmupInFlight.has('__all__')) return true
-  return typeof warmup?.isRunning === 'function' && warmup.isRunning()
+  return warmupInFlight.isBusy(key) || (typeof warmup?.isRunning === 'function' && warmup.isRunning())
 }
 
 function launchWarmupJob(
@@ -363,7 +347,7 @@ function launchWarmupJob(
 ): void {
   const { pool, quota, warmup } = services
   const { key, id, force, model, ignoreFailureBackoff } = opts
-  const work = (async () => {
+  warmupInFlight.run(key, async () => {
     if (id) {
       const acc = pool.getAccount(id)
       if (!acc) return
@@ -381,27 +365,19 @@ function launchWarmupJob(
       force,
       ...(ignoreFailureBackoff ? { ignoreFailureBackoff: true } : {}),
     })
-    const succeededIds = new Set(
-      results.filter((r) => r.success === true && !r.skipped).map((r) => r.accountId),
-    )
-    for (const accId of succeededIds) {
-      const acc = pool.getAccount(accId)
-      if (acc && acc.enabled && !isTerminalAuthError(acc.authError)) {
+    const succeededIds = [
+      ...new Set(results.filter((r) => r.success === true && !r.skipped).map((r) => r.accountId)),
+    ]
+    for (let i = 0; i < succeededIds.length; i++) {
+      const acc = pool.getAccount(succeededIds[i]!)
+      if (acc && acc.enabled && !isTerminalAuthError(acc.authError) && acc.quotaUnavailable?.reason !== 'tos_violation') {
         await quota.refreshAccountQuota(acc, true).catch(() => undefined)
+        if (i < succeededIds.length - 1 && process.env.NODE_TEST_CONTEXT === undefined) {
+          await new Promise((r) => setTimeout(r, 1500))
+        }
       }
     }
-  })().catch(() => undefined)
-
-  let releaseTimer: ReturnType<typeof setTimeout> | undefined
-  const entry: Promise<void> = work.finally(() => {
-    if (releaseTimer !== undefined) clearTimeout(releaseTimer)
-    if (warmupInFlight.get(key) === entry) warmupInFlight.delete(key)
   })
-  warmupInFlight.set(key, entry)
-  releaseTimer = setTimeout(() => {
-    if (warmupInFlight.get(key) === entry) warmupInFlight.delete(key)
-  }, WARMUP_DEDUP_MS)
-  releaseTimer.unref?.()
 }
 
 function handlePoolWarmup(services: HostServices, req: unknown, res: unknown): void {
@@ -435,7 +411,7 @@ function handlePoolWarmup(services: HostServices, req: unknown, res: unknown): v
           sendJson(res as RawRes, 404, { error: 'Account not found' })
           return
         }
-        const key = id || '__all__'
+        const key = id || IN_FLIGHT_ALL;
         const alreadyRunning = isWarmupBusy(key, warmup)
         if (!alreadyRunning) {
           launchWarmupJob(services, { key, id, force, model, ignoreFailureBackoff })
@@ -477,7 +453,7 @@ function handlePoolSetActive(services: HostServices, req: unknown, res: unknown)
           return
         }
         const targetFamily = family ?? 'google'
-        const prev = pool.getActiveAccountId(targetFamily)
+        const prev = pool.peekActiveAccountId?.(targetFamily) ?? pool.getActiveAccountId(targetFamily)
         const ok = id !== '' && pool.setActiveAccount(id, targetFamily)
         if (ok) {
           const alreadyNotified = typeof pool.onAccountSwitch === 'function' && id !== prev
@@ -495,7 +471,7 @@ function handlePoolSetActive(services: HostServices, req: unknown, res: unknown)
 }
 
 function handlePoolReorder(services: HostServices, req: unknown, res: unknown): void {
-  const { pool, catalog, notifyPicker } = services
+  const { getConfig, pool, catalog, notifyPicker, setOverride, onConfigWritten } = services
       runRoute(res, async () => {
         if (methodOf(req) !== 'POST') {
           sendJson(res as RawRes, 405, { error: 'POST only' })
@@ -503,9 +479,18 @@ function handlePoolReorder(services: HostServices, req: unknown, res: unknown): 
         }
         const body = await readBody(req)
         const ids = Array.isArray(body.ids) ? (body.ids as unknown[]).filter((x): x is string => typeof x === 'string') : []
-        const prevActive = pool.getActiveAccountId('google')
+        const prevActive = pool.peekActiveAccountId?.('google') ?? pool.getActiveAccountId('google')
         if (pool.reorderAccounts(ids)) {
-          const activeId = pool.getActiveAccountId('google')
+          const synced = syncUnifiedOrderForSubset(
+            getConfig().credentialOrder,
+            'oauth',
+            pool.getAccounts().map((a) => a.id),
+          )
+          if (synced !== null) {
+            setOverride('credentialOrder', synced)
+            onConfigWritten('credentialOrder', synced)
+          }
+          const activeId = pool.peekActiveAccountId?.('google') ?? pool.getActiveAccountId('google')
           const alreadyNotified = typeof pool.onAccountSwitch === 'function' && Boolean(activeId && activeId !== prevActive)
           if (!alreadyNotified) {
             notifyPicker()
@@ -565,22 +550,14 @@ function handlePoolImport(services: HostServices, req: unknown, res: unknown): v
 }
 
 export function register(reg: RouteRegistrar, services: HostServices): void {
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool', handler: (req, res) => handlePoolList(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/begin-add', handler: (req, res) => handlePoolBeginAdd(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/complete-add', handler: (req, res) => handlePoolCompleteAdd(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/cancel-add', handler: (req, res) => handlePoolCancelAdd(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/import', handler: (req, res) => handlePoolImport(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/add', handler: (req, res) => handlePoolAdd(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/open-terminal', handler: (req, res) => handlePoolOpenTerminal(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/remove', handler: (req, res) => handlePoolRemove(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/enable', handler: (req, res) => handlePoolEnable(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/proxy', handler: (req, res) => handlePoolProxy(services, req, res) })
+  const routes: Array<[string, (s: HostServices, req: unknown, res: unknown) => void]> = [
+    ['', handlePoolList], ['/begin-add', handlePoolBeginAdd], ['/complete-add', handlePoolCompleteAdd],
+    ['/cancel-add', handlePoolCancelAdd], ['/import', handlePoolImport], ['/add', handlePoolAdd],
+    ['/open-terminal', handlePoolOpenTerminal], ['/remove', handlePoolRemove], ['/enable', handlePoolEnable],
+    ['/proxy', handlePoolProxy], ['/primary', handlePoolPrimary],
+    ['/mode', handlePoolMode], ['/refresh-quota', handlePoolRefreshQuota], ['/warmup', handlePoolWarmup],
+    ['/clear-cooldown', handlePoolClearCooldown], ['/set-active', handlePoolSetActive], ['/reorder', handlePoolReorder],
+  ]
+  for (const [sub, fn] of routes) reg({ kind: 'exact', path: `/plugins/agy-link/pool${sub}`, handler: (req, res) => fn(services, req, res) })
   reg({ kind: 'exact', path: '/plugins/agy-link/pool/alias', handler: (req, res) => handlePoolAlias(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/primary', handler: (req, res) => handlePoolPrimary(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/mode', handler: (req, res) => handlePoolMode(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/refresh-quota', handler: (req, res) => handlePoolRefreshQuota(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/warmup', handler: (req, res) => handlePoolWarmup(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/clear-cooldown', handler: (req, res) => handlePoolClearCooldown(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/set-active', handler: (req, res) => handlePoolSetActive(services, req, res) })
-  reg({ kind: 'exact', path: '/plugins/agy-link/pool/reorder', handler: (req, res) => handlePoolReorder(services, req, res) })
 }

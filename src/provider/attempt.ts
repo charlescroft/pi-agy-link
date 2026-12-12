@@ -10,37 +10,39 @@
 //
 // The async outcome closure lives in ./attempt-outcome.ts (it also drives the
 // credential-slot dispatch); the adapter calls runAgyAttempt from there.
-import { LlmError, type Message } from '@deepseek-ai/dsh-llm'
-import type { BackgroundTurnObserver } from '../common/background-types.ts'
-import type { AgyEvent, AgyTransportMode, PluginConfig } from '../common/types.ts'
+import { bindingWatermarks } from './prompt-binding.ts'
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import type { AcpAsyncHoldTiming, BackgroundTurnObserver } from '../common/background-types.ts'
+import type { AgyEvent, PluginConfig } from '../common/types.ts'
 import type { AgyGenerateOptions } from '../common/protocol.ts'
 import { createToolWatchdog, type ToolWatchdog } from './tool-watchdog.ts'
 import { Err, isNonConsumableResultError, looksLikeTosViolation } from '../common/types.ts'
-import type { ManagedAccount, ModelFamily } from '../common/pool-types.ts'
+import type { ManagedAccount, ModelFamily, RouteTier } from '../common/pool-types.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
-import type { PromptPlan } from './prompt.ts'
-import { confirmedPrefix, type SystemWatermarks } from './system-budget.ts'
-import type { SessionBinding, SessionStore } from '../host/sessions.ts'
+import type { GeminiKeyPoolManager } from '../host/gemini-key-pool.ts'
+import { confirmedPrefix } from './system-budget.ts'
+import type { SessionStore } from '../host/sessions.ts'
 import { conversationsDirFor, diffConversations, snapshotConversations, type DirSnapshot } from '../host/discovery.ts'
 import type { RunRecording } from '../host/recording.ts'
 import type { RunRegistry } from '../host/run-registry.ts'
 import { StreamJsonParser } from '../host/parser.ts'
-import type { RunningProcess } from '../host/runner.ts'
+import { ensureIsolatedKeychain } from '../runtime/agy/keychain.ts'
 import {
   buildStreamInputLine,
-  ensureIsolatedKeychain,
   shouldUsePromptStdin,
   startAgyProcess,
   stripNulBytes,
-} from '../host/runner.ts'
+  type RunningProcess,
+} from '../runtime/agy/process.ts'
 import { agyHomeDirFor, snapshotAgyLogs, type AgyLogSnapshot } from '../host/agy-log.ts'
 import { createAttemptSlot, type AttemptSlot } from './attempt-slot.ts'
 export { createAttemptSlot, type AttemptSlot } from './attempt-slot.ts'
 import { buildAgyEnv, pickProxy } from '../runtime/net/account-env.ts'
+import { markRequestDone } from '../runtime/agy/reaper.ts'
 import type { SpawnLimiter } from './spawn-limiter.ts'
-import { readFileSync } from 'node:fs'
-import { buildOrchestratorSettingsObject, isOrchestratorModel, mergeOrchestratorIntoAgySettings } from '../common/orchestrator.ts'
-import { resolveModelSlug } from '../host/models.ts'
+import { resolveModelSlug, type RawModel } from '../domain/models/parse.ts'
+import { resolveEffectiveAgySettings } from './attempt-settings.ts'
+export { orchestratorSettingsCoveredByAcp, resolveEffectiveAgySettings } from './attempt-settings.ts'
 import { warnWatermarkDrop, type RunTelemetry } from './finalize.ts'
 import { SubagentTracker } from '../features/subagent/tracker.ts'
 import { appendConversationEvent } from '../features/subagent/task-activity.ts'
@@ -51,28 +53,42 @@ import {
 } from './quota-failover.ts'
 import { trimToUtf8Bytes, utf8Bytes } from './prompt-text.ts'
 import { promptBudgetBytes } from './prompt-budget.ts'
+import type { AcpSessionNotice, AttemptInput } from './attempt-types.ts'
+export type {
+  AcpSessionNotice,
+  AttemptBridgeInput,
+  AttemptContextInput,
+  AttemptInput,
+  AttemptPromptInput,
+  AttemptRoutingInput,
+  AttemptRuntimeInput,
+} from './attempt-types.ts'
 
 export function brief(s: string): string {
   const flat = s.trim().replace(/\s+/g, ' ')
   return flat.length > 300 ? flat.slice(0, 300) + '...' : flat
 }
 
-/** What the attempt machinery needs from the adapter (nothing more). */
-export interface AttemptDeps {
+/**
+ * `AttemptDeps` is composed of five ROLE interfaces so a reader can ask "what
+ * does this attempt need from the host" one concern at a time. The composition
+ * is purely at the type level: object literals and every `deps.<field>` access
+ * are unchanged, and `tsc` proves the split is behaviour-neutral.
+ */
+export interface AttemptConcurrencyDeps {
   /** Shared semaphore for cross-session concurrency (ADR-12). */
   acquire: (signal?: AbortSignal) => Promise<() => void>
-  pool?: AccountPoolManager
+  sharesSingleEgress: () => boolean
+  /** Per-account burst spacing throttle state (adapter-owned). */
+  lastAccountSpawnTime: Map<string, number>
+  minSpawnIntervalMs: number
+  spawnLimiter?: SpawnLimiter
+}
+
+/** Adapter-private per-session run state, injected as callbacks. */
+export interface AttemptRunStateDeps {
   runs: RunRegistry
   store: SessionStore
-  log?: (msg: string) => void
-  /** Called with each run's parser so the host can keep the last stdout ring. */
-  onParser?: (parser: StreamJsonParser) => void
-  onRun?: (info: RunTelemetry) => void
-  /** Fired after an attempt settles so the host can refresh THAT account's quota. */
-  onAccountUsed?: (accountId: string, family: ModelFamily) => void
-  /** Refresh an isolated account's token before an ACP spawn (see adapter deps). */
-  ensureFreshToken?: (account: ManagedAccount) => Promise<boolean>
-  /** Adapter-private state, injected as callbacks. */
   clearInFlightPrompt: (sessionKey: string, prompt: string) => void
   registerActiveRun: (sessionKey: string, rec: RunRecording) => void
   unregisterActiveRun: (sessionKey: string, rec: RunRecording) => void
@@ -81,21 +97,39 @@ export interface AttemptDeps {
   clearNetworkStreak: (sessionKey: string) => void
   dropFailoverBudget: (sessionKey: string) => void
   clearRateLimitFailover: (sessionKey: string) => void
-  sharesSingleEgress: () => boolean
-  /** Per-account burst spacing throttle state (adapter-owned). */
-  lastAccountSpawnTime: Map<string, number>
-  minSpawnIntervalMs: number
-  spawnLimiter?: SpawnLimiter
-  /** Optional persistent ACP attempt driver injected by host. */
-  runAcp?: (deps: AttemptDeps, input: AttemptInput, slot: AttemptSlot) => Promise<RunRecording | null>
-  /** Feed live model ids advertised by ACP session open responses into ModelCatalog. */
-  onAcpModels?: (modelIds: readonly string[], accountId?: string) => void
+}
+
+/** Account / credential resolution and the identity of the `agy` binary. */
+export interface AttemptCredentialDeps {
+  pool?: AccountPoolManager
+  geminiKeys?: GeminiKeyPoolManager
+  /** Refresh an isolated account's token before an ACP spawn (see adapter deps). */
+  ensureFreshToken?: (account: ManagedAccount) => Promise<boolean>
+  /**
+   * Rewrite the Windows credential slot with the account this attempt must run
+   * as. Host-injected: the features layer may not touch host credential code.
+   * Returns false when the slot cannot be written (non-Windows, unreadable
+   * credential), which turns an identity mismatch into a hard failure.
+   */
+  reinstallCredentialSlot?: (account: ManagedAccount) => boolean
   /** Cached `agy --version` string (enables lock-free SSH_CONNECTION isolation on Windows agy >= 1.5). */
   agyVersion?: () => string | null
   /** On-demand `agy --version` probe when boot probe has not settled yet. */
   resolveAgyVersion?: () => Promise<string | null>
+}
+
+/** The persistent-ACP transport: driver, bridge routing, approvals and notices. */
+export interface AttemptAcpDeps {
+  /** Optional persistent ACP attempt driver injected by host. */
+  runAcp?: (deps: AttemptDeps, input: AttemptInput, slot: AttemptSlot) => Promise<RunRecording | null>
+  /** Bind a persistent ACP process MCP route to the active step route for one turn. */
+  bindBridgeRoute?: (processRoute: string, stepRoute: string) => () => void
+  /** Feed live models advertised by ACP session open responses into ModelCatalog. */
+  onAcpModels?: (models: readonly (string | RawModel)[], accountId?: string) => void
   /** Cross-turn background wake observer (tracks schedule timers & background tasks). */
   backgroundObserver?: BackgroundTurnObserver
+  /** Optional timing overrides for ACP in-turn async continuation hold (tests). */
+  acpHoldTiming?: AcpAsyncHoldTiming
   /**
    * Surface a user-visible ACP notice in the session (session reset, forced
    * session rebuild). Host-injected: the features layer cannot reach the
@@ -109,17 +143,9 @@ export interface AttemptDeps {
    * over a sentence the user already has on screen.
    */
   noteAcpReport?: (sessionKey: string, text: string, seq: number) => void
-  /**
-   * Rewrite the Windows credential slot with the account this attempt must run
-   * as. Host-injected: the features layer may not touch host credential code.
-   * Returns false when the slot cannot be written (non-Windows, unreadable
-   * credential), which turns an identity mismatch into a hard failure.
-   */
-  reinstallCredentialSlot?: (account: ManagedAccount) => boolean
-  /**
-   * Bridge ACP `session/request_permission` prompts to DSH's user-approval
-   * service when permissionMode is `'auto'` or `'accept-edits'`.
-   */
+  /** True for a call relayed to the live DSH executor for authorization. */
+  hostOwnsMcpApproval?: (name: string) => boolean
+  /** Bridge ACP permission prompts to DSH's interactive approval service. */
   requestApproval?: (req: {
     sessionKey: string
     toolName: string
@@ -127,60 +153,24 @@ export interface AttemptDeps {
     reason?: string
     signal?: AbortSignal
   }) => Promise<'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'>
+  /** True when the session's `agent.inbox.nextStep` holds a human steer waiting to run. */
+  hasPendingHumanSteer?: (sessionKey: string) => boolean
+  /** Subscribe to newly arrived human `next-step` steer messages for a session. */
+  subscribeHumanSteer?: (sessionKey: string, onSteer: () => void) => () => void
 }
 
-/** One user-visible ACP channel notice. */
-export interface AcpSessionNotice {
-  /**
-   * acp-reset: the persisted session vanished and was rebuilt from a digest.
-   * acp-drain-aborted: a background task was cut short (account switch / eviction).
-   */
-  kind: 'acp-reset' | 'acp-drain-aborted'
-  /** Markdown text shown in the conversation. */
-  text: string
+/** Observability: logging, run telemetry and the per-account quota follow-up. */
+export interface AttemptTelemetryDeps {
+  log?: (msg: string) => void
+  /** Called with each run's parser so the host can keep the last stdout ring. */
+  onParser?: (parser: StreamJsonParser) => void
+  onRun?: (info: RunTelemetry) => void
+  /** Fired after an attempt settles so the host can refresh THAT account's quota. */
+  onAccountUsed?: (accountId: string, family: ModelFamily) => void
 }
 
-/** Everything one attempt needs. Values are produced by streamAttempt. */
-export interface AttemptInput {
-  systemWatermarks?: SystemWatermarks
-  freshPromptPlan?: () => Promise<PromptPlan>
-  bridgeRoute?: string
-  cfg: PluginConfig
-  bin: string
-  permissionMode: PluginConfig['permissionMode']
-  sessionKey: string
-  workspaceRoot: string
-  isAux: boolean
-  isBackgroundAux?: boolean
-  account: ManagedAccount | undefined
-  prompt: string
-  model: string
-  activeModel: string
-  effort: string | undefined
-  addDirs: readonly string[]
-  persistBinding: boolean
-  binding: SessionBinding | undefined
-  messages: readonly Message[]
-  newlySentImageIds: readonly string[]
-  stagedImages?: readonly { path: string; mediaType: string }[]
-  /** Second model whose quota bucket must be clear (image: the image model). */
-  quotaModel?: string
-  /** Accounts this request must avoid (model-scoped rotation). */
-  avoidAccountIds?: readonly string[]
-  sessionAccountKey: string
-  family: ModelFamily
-  signal: AbortSignal | undefined
-  agyOnEvent: ((ev: AgyEvent) => void) | undefined
-  agent?: string
-  agySettings?: string
-  jsonSchema?: string
-  sandbox?: boolean
-  transport?: AgyTransportMode
-  /** Account id whose token was already pre-refreshed by the caller (avoids double refresh). */
-  tokenRefreshedFor?: string
-  /** Optional system prompt text eligible for ACP `_meta.antigravity.systemPrompt.append`. */
-  systemPromptAppend?: string
-}
+/** What the attempt machinery needs from the adapter (nothing more). */
+export type AttemptDeps = AttemptConcurrencyDeps & AttemptRunStateDeps & AttemptCredentialDeps & AttemptAcpDeps & AttemptTelemetryDeps
 
 function serializeOpt(v: string | Record<string, unknown> | undefined): string | undefined {
   if (typeof v === 'string') return v.trim() !== '' ? v.trim() : undefined
@@ -316,47 +306,6 @@ export function buildSpawnArgs(
   return { prompt, args, stdinPayload }
 }
 
-/**
- * Resolve effective `--settings` for an attempt: merges configured Orchestrator
- * planner/executor overrides when targeting an Orchestrator model.
- */
-export function resolveEffectiveAgySettings(
-  input: Pick<AttemptInput, 'activeModel' | 'agySettings' | 'cfg'>,
-  effortsForModel?: (modelId: string) => readonly string[] | null | undefined,
-): string | undefined {
-  const baseSettings = (input.agySettings ?? input.cfg.agySettings).trim()
-  const activeModel = input.activeModel === '' ? input.cfg.defaultModel : input.activeModel
-  const effectiveModel = resolveModelSlug(activeModel)
-  const orchestrator = isOrchestratorModel(effectiveModel)
-    ? buildOrchestratorSettingsObject(input.cfg, effortsForModel)
-    : undefined
-  return mergeOrchestratorIntoAgySettings(
-    baseSettings === '' ? undefined : baseSettings,
-    orchestrator,
-    (filePath) => readFileSync(filePath, 'utf8'),
-  )
-}
-
-/**
- * True when the ONLY reason `resolveEffectiveAgySettings` returns a value is
- * the Orchestrator planner/executor payload — i.e. the user has no free-form
- * `agySettings` of their own (issue #204).
- *
- * ACP has no `--settings` flag but reads `settings.json` at startup, and the
- * flag accepts exactly the same "settings.json keys". So an orchestrator-only
- * payload is covered by writing that file, and routing does not need to force
- * the batch CLI. A user's own agySettings stay on the CLI path: persisting them
- * into every account's settings.json would silently outlive one call.
- */
-export function orchestratorSettingsCoveredByAcp(
-  input: Pick<AttemptInput, 'activeModel' | 'agySettings' | 'cfg'>,
-): boolean {
-  if ((input.agySettings ?? input.cfg.agySettings).trim() !== '') return false
-  const activeModel = input.activeModel === '' ? input.cfg.defaultModel : input.activeModel
-  if (!isOrchestratorModel(resolveModelSlug(activeModel))) return false
-  return buildOrchestratorSettingsObject(input.cfg) !== undefined
-}
-
 export interface AttemptRecorder {
   rec: RunRecording
   parser: StreamJsonParser
@@ -394,6 +343,15 @@ function resolveFallbackConversationId(
   return outcome.conversationId
 }
 
+function safeEmitEvent(onEvent: ((ev: AgyEvent) => void) | undefined, ev: AgyEvent): void {
+  if (typeof onEvent !== 'function') return
+  try {
+    onEvent(ev)
+  } catch {
+    // contained: a listener must never break the stream
+  }
+}
+
 /** Create the recording, parser, HOME snapshot and tool watchdog for one run. */
 export function createAttemptRecorder(
   deps: AttemptDeps,
@@ -401,26 +359,32 @@ export function createAttemptRecorder(
   account: ManagedAccount | undefined,
   initialConversationId?: string,
   trackSubagents = true,
-  quotaCtx?: { family: ModelFamily; activeModel: string },
+  quotaCtx?: { family: ModelFamily; activeModel: string; routeTier?: RouteTier },
   isBackgroundAux = false,
 ): AttemptRecorder {
   const rec = deps.runs.create()
   rec.accountHome = account && account.dir ? account.dir : undefined
   rec.accountId = account?.id
   rec.family = quotaCtx?.family
+  rec.routeTier = quotaCtx?.routeTier
   const conversationsDir = conversationsDirFor(rec.accountHome)
   const before = snapshotConversations(conversationsDir)
   const parser = new StreamJsonParser()
   deps.onParser?.(parser)
   const watchdog = createToolWatchdog(deps.log, cfg, isBackgroundAux ? { isBackgroundAux: true } : undefined)
+  rec.setInteractiveWait = (active) => watchdog.setInteractiveWait(active)
   let attachedProc: RunningProcess | null = null
   let pendingQuotaKill = false
   const quotaCtrl = quotaCtx
     ? createLiveQuotaController({
         pool: deps.pool,
+        geminiKeys: deps.geminiKeys,
         account,
         inputFamily: quotaCtx.family,
         activeModel: quotaCtx.activeModel,
+        authMode: cfg.authMode,
+        useG1Credits: cfg.useG1Credits,
+        ...(quotaCtx.routeTier !== undefined ? { routeTier: quotaCtx.routeTier } : {}),
         emitNotice: (stepKey, text) => rec.append({ kind: 'step', stepKey, stepKind: 'subagent', text, raw: {} }),
         onTriggerKill: () => {
           if (attachedProc) attachedProc.kill('quota')
@@ -439,6 +403,12 @@ export function createAttemptRecorder(
         noteActivity: () => watchdog.markEvent(),
       })
     : undefined
+  // A `result` event closes the request (the CLI child becomes reapable) and may
+  // carry the newest conversation binding.
+  const noteResult = (ev: { conversationId: string }): void => {
+    if (cfg.agyReaper) markRequestDone(attachedProc?.child.pid)
+    if (ev.conversationId !== '') { state.streamCid = ev.conversationId; tracker?.setConversationId(ev.conversationId) }
+  }
   const loggedAmbiguousCid = { done: false }
   const state: AttemptRecorder = {
     rec,
@@ -455,9 +425,7 @@ export function createAttemptRecorder(
       if (pendingQuotaKill) proc.kill('quota')
       void proc.outcome.finally(() => tracker?.stop())
     },
-    startTracker: () => {
-      tracker?.start()
-    },
+    startTracker: () => { tracker?.start() },
     setTrackerSession: (sessionKey) => { tracker?.setSessionKey(sessionKey) },
     feedLine: (line, onEvent, onFirstEvent) => {
       watchdog.markEvent()
@@ -469,45 +437,23 @@ export function createAttemptRecorder(
           state.streamCid = ev.conversationId
           tracker?.setConversationId(ev.conversationId)
         }
-        if (ev.kind === 'result' && ev.conversationId !== '') {
-          state.streamCid = ev.conversationId
-          tracker?.setConversationId(ev.conversationId)
-        }
-        watchdog.trackStep(ev)
+        if (ev.kind === 'result') noteResult(ev)
         rec.append(ev)
-        reportDirectToolQuota(quotaCtrl, ev)
-        if (typeof onEvent === 'function') {
-          try {
-            onEvent(ev)
-          } catch {
-            // contained: a listener must never break the stream
-          }
-        }
+        const stored = rec.eventAt(rec.length - 1) ?? ev
+        watchdog.trackStep(stored)
+        reportDirectToolQuota(quotaCtrl, stored)
+        safeEmitEvent(onEvent, stored)
       }
     },
     drain: (onEvent) => {
       for (const ev of parser.flush()) {
-        if (ev.kind === 'result' && ev.conversationId !== '') {
-          state.streamCid = ev.conversationId
-          tracker?.setConversationId(ev.conversationId)
-        }
+        if (ev.kind === 'result') noteResult(ev)
         rec.append(ev)
-        if (typeof onEvent === 'function') {
-          try {
-            onEvent(ev)
-          } catch {
-            // contained
-          }
-        }
+        safeEmitEvent(onEvent, ev)
       }
     },
-    flushTracker: () => {
-      tracker?.flush()
-    },
-    stop: () => {
-      watchdog.stop()
-      tracker?.stop()
-    },
+    flushTracker: () => { tracker?.flush() },
+    stop: () => { watchdog.stop(); tracker?.stop() },
     quotaFailover: () => quotaCtrl?.failoverState() ?? null,
     cooledInLiveFamilies: () => quotaCtrl?.cooledFamilies() ?? new Set<ModelFamily>(),
     conversationId: () => state.streamCid ?? resolveFallbackConversationId(before, conversationsDir, deps.log, loggedAmbiguousCid),
@@ -584,13 +530,16 @@ export function persistBindingOnResult(
       ? [...new Set([...(input.binding?.sentImageIds ?? []), ...input.newlySentImageIds])]
       : undefined
   const resolvedCwd = input.binding?.cwd || input.workspaceRoot
+  // Same high-water rule as finalize.writeSuccessBinding (issue #273).
+  const watermarkBaseline = input.binding === undefined || input.binding.conversationId === finalId ? prevCount : 0
   deps.store.set(input.sessionAccountKey, {
     conversationId: finalId,
-    lastMessageCount: input.messages.length,
+    lastMessageCount: Math.max(watermarkBaseline, input.messages.length),
+    ...bindingWatermarks(input.messages, input.binding),
     updatedAt: Date.now(),
     model: input.activeModel,
     ...confirmedPrefix(input.binding, finalId),
-    lastInputTokens: input.binding?.conversationId === finalId ? input.binding.lastInputTokens : undefined,
+    lastInputTokens: input.binding?.conversationId === finalId ? input.binding?.lastInputTokens : undefined,
     ...(mergedImages && mergedImages.length > 0 ? { sentImageIds: mergedImages } : {}),
     ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
   })

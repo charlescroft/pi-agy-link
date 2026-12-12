@@ -1,6 +1,9 @@
 // Quota HTTP I/O: endpoint fan-out for the summary / user-quota / available
 // models calls plus the OAuth userinfo lookup. URLs, headers, bodies and the
 // 401/403/network fallbacks match the previous QuotaService bodies.
+import { randomUUID } from 'node:crypto'
+import { extractHttpsActionUrlFromText } from '../../common/action-url.ts'
+import type { UpstreamRefusalKind } from '../../common/upstream-refusal.ts'
 import { looksLikeTosViolation, looksLikeValidationRequired } from '../../common/types.ts'
 import { agyUserAgent } from '../../domain/quota/identity.ts'
 import type {
@@ -8,8 +11,9 @@ import type {
   QuotaSummaryResponse,
   UserQuotaResponse,
 } from '../../domain/quota/parse.ts'
+import { AGY_ENDPOINTS, OAUTH_USERINFO_URL } from '../../common/oauth-constants.ts'
 import { agyFetch } from '../../host/net.ts'
-import { AGY_ENDPOINTS, fetchUserInfo as fetchOAuthUserInfo, OAUTH_USERINFO_URL } from '../../host/oauth.ts'
+import { fetchUserInfo as fetchOAuthUserInfo } from '../../host/oauth.ts'
 import {
   endpointHealthKey,
   orderEndpointsByHealth,
@@ -30,11 +34,11 @@ export interface QuotaSummaryFailure {
    * `no_summary_access` — the backend refuses the SUMMARY endpoint for this
    * account (free tier: `403 PERMISSION_DENIED`). Terminal for the summary call
    * only; the account can still serve models, so it keeps polling (#137).
-   * `validation_required` / `tos_violation` — Google `403 PERMISSION_DENIED`
-   * carrying `VALIDATION_REQUIRED` or `TOS_VIOLATION`; must never be mislabeled
-   * as a free-tier account.
+   * `UpstreamRefusalKind` (`validation_required` / `tos_violation`) — Google
+   * `403 PERMISSION_DENIED` carrying `VALIDATION_REQUIRED` or `TOS_VIOLATION`;
+   * must never be mislabeled as a free-tier account.
    */
-  kind: 'no_license' | 'no_summary_access' | 'validation_required' | 'tos_violation' | 'auth' | 'http' | 'network'
+  kind: 'no_license' | 'no_summary_access' | UpstreamRefusalKind | 'auth' | 'http' | 'network'
   status?: number
   detail?: string
   /** Optional HTTPS verification/appeal URL extracted from structured 403 details. */
@@ -88,42 +92,11 @@ function networkFailureCode(error: unknown): string | undefined {
   return typeof cause?.code === 'string' ? cause.code : undefined
 }
 
-function extractHttpsActionUrl(bodyText: string): string | undefined {
-  try {
-    const parsed = JSON.parse(bodyText) as { error?: { details?: Array<Record<string, unknown>> } }
-    const details = parsed?.error?.details
-    if (Array.isArray(details)) {
-      for (const d of details) {
-        const meta = d?.metadata as Record<string, unknown> | undefined
-        const direct = meta?.validation_url ?? meta?.appeal_url ?? d?.url
-        if (typeof direct === 'string' && direct.startsWith('https://')) return direct
-        const links = d?.links
-        if (Array.isArray(links)) {
-          for (const l of links) {
-            const u = (l as Record<string, unknown> | undefined)?.url
-            if (typeof u === 'string' && u.startsWith('https://')) return u
-          }
-        }
-      }
-    }
-  } catch {
-    // fall through to regex scan
-  }
-  const m = bodyText.match(/https:\/\/accounts\.google\.com\/[^\s"'<>]+|https:\/\/support\.google\.com\/[^\s"'<>]+/)
-  return m ? m[0] : undefined
-}
-
-/**
- * Classify a refusal. Structured `VALIDATION_REQUIRED` and `TOS_VIOLATION`
- * share `403 PERMISSION_DENIED` with free-tier refusals, so they MUST be
- * checked first — otherwise a Pro/Ultra account needing Google verification is
- * mislabeled as a free-tier account.
- */
 export function classifySummaryRefusal(status: number, bodyText = ''): QuotaSummaryFailure {
   const detail = apiErrorStatus(bodyText)
   if (status === 401) return { kind: 'auth', status, ...(detail === undefined ? {} : { detail }) }
   if (status === 403 && looksLikeTosViolation(bodyText)) {
-    const actionUrl = extractHttpsActionUrl(bodyText)
+    const actionUrl = extractHttpsActionUrlFromText(bodyText)
     return {
       kind: 'tos_violation',
       status,
@@ -132,7 +105,7 @@ export function classifySummaryRefusal(status: number, bodyText = ''): QuotaSumm
     }
   }
   if (status === 403 && looksLikeValidationRequired(bodyText)) {
-    const actionUrl = extractHttpsActionUrl(bodyText)
+    const actionUrl = extractHttpsActionUrlFromText(bodyText)
     return {
       kind: 'validation_required',
       status,
@@ -263,6 +236,12 @@ export async function fetchQuotaSummary(
                 partialSummary.groups.push(g)
                 existingNames.add(name)
               }
+            }
+            if (partialSummary.bankedResets === undefined && summary.bankedResets !== undefined) {
+              partialSummary.bankedResets = summary.bankedResets
+            }
+            if (partialSummary.banked_resets === undefined && summary.banked_resets !== undefined) {
+              partialSummary.banked_resets = summary.banked_resets
             }
             deps.onSummaryFailure?.(null)
             return partialSummary
@@ -397,4 +376,64 @@ export async function fetchAvailableModels(
     }
   }
   return null
+}
+
+/**
+ * Redeem a banked quota reset card via `POST /v1internal:claimBankedQuotaReset`.
+ * Generates a unique idempotency `requestId`; never calls `loadCodeAssist`.
+ */
+export async function claimBankedQuotaReset(
+  deps: Pick<QuotaHttpDeps, 'agyVersion' | 'accountScope' | 'getPreferredEndpointIndex' | 'endpointHealth'>,
+  accessToken: string,
+  resetId: string,
+  proxyUrl?: string,
+  fetchFn: (url: string, init?: RequestInit, proxyUrl?: string, accountScope?: string) => Promise<Response> = agyFetch,
+): Promise<{ ok: boolean; status?: number; error?: string; summary?: QuotaSummaryResponse }> {
+  const endpoints = orderEndpointsByHealth(
+    orderedEndpoints(deps.getPreferredEndpointIndex()),
+    'summary',
+    deps.endpointHealth,
+  )
+  const requestId = randomUUID()
+  let lastError: string | undefined
+  let lastStatus: number | undefined
+  for (const endpoint of endpoints) {
+    const healthKey = endpointHealthKey('summary', endpoint)
+    try {
+      const res = await fetchFn(`${endpoint}/v1internal:claimBankedQuotaReset`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          'User-Agent': agyUserAgent(deps.agyVersion()),
+        },
+        body: JSON.stringify({ resetId, requestId }),
+      }, proxyUrl, deps.accountScope)
+      if (res.ok) {
+        deps.endpointHealth?.noteSuccess(healthKey)
+        const body = (await res.json().catch(() => null)) as {
+          quotaSummary?: QuotaSummaryResponse
+          quota_summary?: QuotaSummaryResponse
+        } | null
+        const summary = body?.quotaSummary ?? body?.quota_summary
+        return { ok: true, ...(summary ? { summary } : {}) }
+      }
+      const text = await res.text().catch(() => '')
+      lastStatus = res.status
+      lastError = apiErrorStatus(text) ?? `HTTP ${res.status}`
+      if (res.status >= 400 && res.status < 500) {
+        deps.endpointHealth?.noteSuccess(healthKey)
+        break
+      }
+      deps.endpointHealth?.noteFailure(healthKey)
+    } catch (error) {
+      deps.endpointHealth?.noteFailure(healthKey)
+      lastError = networkFailureCode(error) ?? 'network error'
+    }
+  }
+  return {
+    ok: false,
+    ...(lastStatus !== undefined ? { status: lastStatus } : {}),
+    ...(lastError !== undefined ? { error: lastError } : {}),
+  }
 }

@@ -15,7 +15,7 @@
 // mutable per-stream state.
 import { randomUUID } from 'node:crypto'
 import type { CompactionNotice } from '../common/compaction.ts'
-import type { ModelFamily } from '../common/pool-types.ts'
+import type { ModelFamily, RouteTier } from '../common/pool-types.ts'
 import type { AgyEvent, RawUsage } from '../common/types.ts'
 import {
   AGY_CALL_PREFIX,
@@ -82,7 +82,6 @@ export class RunRecording {
    */
   private pendingSpanUsage: RawUsage | null = null
   private readonly pendingSpanStepGen = new Map<string, { output: number; thinking: number }>()
-  private anyUsageEmitted = false
   /**
    * Per-step generation timing for token-speed statistics: stepKey ->
    * { startedAt, lastAt, outputTokens }. The last usage sample of a step wins
@@ -91,16 +90,24 @@ export class RunRecording {
    */
   private readonly stepSpeed = new Map<string, { startedAt: number; lastAt: number; outputTokens: number }>()
   private [waiters] = new Set<() => void>()
+  private settleWaiters: Set<() => void> | null = null
   /** DB-resolved full tool args keyed by event index (set during span driving). */
   private fullArgs: Map<number, Record<string, unknown>> | null = null
   /** DB-resolved thoughts keyed by event index (set during span driving). */
   private thoughts: Map<number, string> | null = null
+  /** Answered CLI `ask_question` hook payloads keyed by stepKey (or fallback queue). */
+  private answeredQuestions: Map<string, { questions: unknown; output: string }> | null = null
+  private pendingAnsweredQuestions: Array<{ questions: unknown; output: string }> = []
+  /** Toggle long-wait watchdog / keepalive exemption while awaiting DSH user question input. */
+  setInteractiveWait: ((active: boolean) => void) | null = null
   /** Isolated pool-account HOME used for this run's agy conversation DB. */
   accountHome: string | undefined = undefined
   /** Pool account id serving this run (authoritative for live session-view). */
   accountId: string | undefined = undefined
   /** Quota family serving this run. */
   family: ModelFamily | undefined = undefined
+  /** Waterfall tier serving this run. */
+  routeTier: RouteTier | undefined = undefined
 
   /**
    * Index of the event where the most recent span CUT (the last event the
@@ -128,9 +135,44 @@ export class RunRecording {
     this.runId = runId
   }
 
+  /** Stash a settled CLI `ask_question` hook result so the incoming agy step event renders it. */
+  recordAnsweredQuestion(stepIdx: number | undefined, questions: unknown, output: string): void {
+    if (stepIdx !== undefined && Number.isFinite(stepIdx)) {
+      this.answeredQuestions ??= new Map()
+      this.answeredQuestions.set(String(stepIdx), { questions, output })
+      return
+    }
+    this.pendingAnsweredQuestions.push({ questions, output })
+  }
+
+  private enrichAnsweredQuestionEvent(ev: AgyEvent): AgyEvent {
+    if (ev.kind !== 'step') return ev
+    let hit = this.answeredQuestions?.get(ev.stepKey)
+    if (hit !== undefined) {
+      this.answeredQuestions?.delete(ev.stepKey)
+    } else if (
+      this.pendingAnsweredQuestions.length > 0
+      && (ev.stepKind === 'unknown' || (ev.stepKind === 'tool' && ev.tool?.name === 'ask_question'))
+    ) {
+      hit = this.pendingAnsweredQuestions.shift()
+    }
+    if (hit === undefined) return ev
+    return {
+      ...ev,
+      stepKind: 'tool',
+      state: ev.state ?? 'DONE',
+      tool: {
+        name: 'ask_question',
+        args: { questions: hit.questions },
+        output: hit.output,
+      },
+    }
+  }
+
   /** Append one pump event and wake every span consumer. */
-  append(ev: AgyEvent): void {
+  append(rawEv: AgyEvent): void {
     if (this.settled) return
+    const ev = this.enrichAnsweredQuestionEvent(rawEv)
     this.events.push(ev)
     const now = this.now()
     this.eventTimes.push(now)
@@ -291,19 +333,16 @@ export class RunRecording {
    * Returns null when no unconsumed step usage exists (e.g. concurrent tool
    * cuts 2..N, empty tails, or failure with no sample), so callers omit the
    * `{ type: 'usage' }` chunk instead of double-billing or flashing 0/0.
-   * When a bare input-only sample was recorded and a full result envelope
-   * arrived, yield to the envelope so context occupancy never shadows real
-   * cached-read / output counts.
+   * The result envelope is cumulative and is never a fallback; only a real
+   * per-call breakdown may be emitted (issue #320).
    */
-  consumeSpanUsage(resultRaw?: RawUsage): RawUsage | null {
+  consumeSpanUsage(_resultRaw?: RawUsage): RawUsage | null {
     const pending = this.pendingSpanUsage
     if (pending !== null) {
       this.pendingSpanUsage = null
       this.pendingSpanStepGen.clear()
     }
-    const out = selectSpanUsage(pending, resultRaw, this.anyUsageEmitted)
-    if (out !== null) this.anyUsageEmitted = true
-    return out
+    return selectSpanUsage(pending, _resultRaw)
   }
 
   /**
@@ -323,20 +362,14 @@ export class RunRecording {
 
   /**
    * The usage to report for the result envelope: the last per-call step sample
-   * when it actually carries a token breakdown, otherwise the envelope's own
-   * usage (issue #158).
-   *
-   * The sample is only preferred when it reports output / cache / thinking
-   * tokens. A sample that carries nothing but an input figure is a context
-   * occupancy reading, not a usage sample: agy's ACP `usage_update` sends
-   * `{ used, size }`, and promoting that to `{inputTokens: used, outputTokens: 0}`
-   * used to shadow the real `PromptResponse.usage` (0% cache hit, 0 tok/s,
-   * inflated uncached input — issue #158).
+   * when it carries a real token breakdown. The envelope itself is cumulative
+   * across the agy conversation and must never stand in for current context
+   * occupancy (issue #320); an input-only `usage_update` is likewise not a
+   * usage sample (issue #158).
    */
-  finalUsage(resultRaw: RawUsage): RawUsage {
+  finalUsage(_resultRaw: RawUsage): RawUsage {
     const step = this.lastStepUsageRaw
-    if (step === null) return resultRaw
-    return hasUsageBreakdown(step) ? step : resultRaw
+    return step !== null && hasUsageBreakdown(step) ? step : {}
   }
 
   /** Settle the recording: no further events will arrive. */
@@ -345,6 +378,20 @@ export class RunRecording {
     this.settled = true
     this.failure = failure
     this.wake()
+    if (this.settleWaiters !== null) {
+      for (const w of this.settleWaiters) w()
+      this.settleWaiters.clear()
+      this.settleWaiters = null
+    }
+  }
+
+  /** Resolves once the recording settles (immediately if already settled). */
+  whenSettled(): Promise<void> {
+    if (this.settled) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      this.settleWaiters ??= new Set()
+      this.settleWaiters.add(resolve)
+    })
   }
 
   private wake(): void {

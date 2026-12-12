@@ -3,59 +3,80 @@
 
 import type { AccountModelDisplayItem } from '../../common/account-models.ts';
 import type { AccountPoolData, ManagedAccount } from '../../common/pool-types.ts';
-import type { QuotaFamily } from '../../common/quota-bench.ts';
+import { isFamilyCooling, type QuotaFamily } from '../../common/quota-bench.ts';
 import type { WarmupAccountState } from '../../common/warmup-types.ts';
 import { effortLabel } from '../../common/reasoning.ts';
 import { h } from '../react.ts';
+import { S } from '../styles.ts';
 import { uiIcon } from '../icons.ts';
 import { Button } from '../ui/Button.ts';
 import { Spinner } from '../ui/Spinner.ts';
 import { renderInlineEditor } from './inline-editor.ts';
 import type { Translator } from '../hooks/useTranslation.ts';
 import { formatQuotaWindow } from './QuotaPanel.ts';
+import { AccountOverflowMenu, type AccountsPanelHandlers } from './AccountOverflowMenu.ts';
 
-export interface AccountsPanelHandlers {
-	moveAccount: (accId: string, delta: number) => Promise<void>;
-	setActiveAccount: (id: string, family?: QuotaFamily) => Promise<void>;
-	beginReauth?: (acc: ManagedAccount) => Promise<void>;
-	removeAccount: (id: string, alias: string) => Promise<void>;
-	toggleAccountEnabled: (acc: ManagedAccount) => Promise<void>;
-	refreshQuota: (id?: string) => Promise<void>;
-	warmupAccount: (id?: string) => Promise<void>;
-	saveProxy: (id: string) => Promise<void>;
-	saveAlias: (id: string) => Promise<void>;
-	clearCooldown: (id?: string, family?: QuotaFamily) => Promise<void>;
+export type { AccountsPanelHandlers };
+
+export const FAMILY_DISPLAY_NAME: Record<QuotaFamily, string> = {
+	google: 'Gemini',
+	argon: 'Argon',
+	anthropic: 'Claude',
+	openai: 'GPT-OSS',
+};
+
+export function renderCollapsedHints(opts: {
+	t: Translator;
+	acc: ManagedAccount;
+	hasClaude: boolean;
+	hasOpenAi: boolean;
+	isExpanded: boolean;
+	now: number;
+}): unknown[] {
+	const { t, acc, hasClaude, hasOpenAi, isExpanded, now } = opts;
+	if (isExpanded) return [];
+	const collapsed = (['anthropic', 'openai'] as const).filter((f) => (f === 'anthropic' ? hasClaude : hasOpenAi));
+	const cooling = collapsed.filter((f) => isFamilyCooling(acc, f, now)).map((f) => FAMILY_DISPLAY_NAME[f]);
+	return cooling.length > 0
+		? [h('span', { key: 'c-cool', style: { color: 'var(--agy-status-warn, #f59e0b)', fontWeight: 700 } }, t('account.collapsedCoolingHint', { families: cooling.join(', ') }))]
+		: [];
 }
 
 export function renderActionButtons(t: Translator, acc: ManagedAccount, ctx: {
+	accIndex: number;
+	unifiedIndex?: number;
+	unifiedTotal?: number;
+	accounts: ManagedAccount[];
 	isEditingProxy: boolean;
+	isEditingAlias: boolean;
 	isAuthRequired: boolean;
 	isSyncing: boolean;
 	isWarming: boolean;
 	isWarmupQueued?: boolean;
 	displayAlias: string;
-	showRemove: boolean;
 	pool: AccountPoolData | undefined;
 	loadingAction: string | null;
 	accountActionBusy: (acc: ManagedAccount, action: string) => boolean;
 	handlers: AccountsPanelHandlers;
 	setEditingProxyId: (id: string | null) => void;
+	setEditingAliasId: (id: string | null) => void;
 }): unknown {
-	const { isEditingProxy, isAuthRequired, isSyncing, isWarming, isWarmupQueued = false, displayAlias, showRemove, pool, loadingAction, accountActionBusy, handlers, setEditingProxyId } = ctx;
-	const effectiveProxy = acc.proxyUrl || pool?.systemProxy;
+	const {
+		accIndex, unifiedIndex, unifiedTotal, accounts, isEditingProxy, isEditingAlias, isAuthRequired, isSyncing,
+		isWarming, isWarmupQueued = false, displayAlias, pool, loadingAction, accountActionBusy,
+		handlers, setEditingProxyId, setEditingAliasId,
+	} = ctx;
 	return h('div', {
 		className: 'agy-card-actions',
-		style: { display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'wrap', maxWidth: '100%', flexShrink: 0 },
+		style: { display: 'flex', gap: '4px', alignItems: 'center', flexWrap: 'nowrap', maxWidth: '100%', flexShrink: 0 },
 	},
-		h(Button, {
-			variant: acc.enabled ? 'default' : 'primary', size: 'sm', className: 'agy-btn',
+		isAuthRequired && handlers.beginReauth ? h(Button, {
+			variant: 'primary', size: 'sm', className: 'agy-btn',
 			style: { gap: '3px', fontSize: '11px', padding: '1px 6px', height: '22px' },
-			title: acc.enabled ? t('account.disableTitle') : t('account.enableTitle'),
-			disabled: accountActionBusy(acc, 'enable'),
-			onClick: () => void handlers.toggleAccountEnabled(acc),
-		}, ...(loadingAction === `enable:${acc.id}`
-			? [Spinner(), acc.enabled ? t('account.disable') : t('account.enable')]
-			: [uiIcon('power', 10, acc.enabled ? 'var(--agy-text-secondary)' : '#ffffff'), ` ${acc.enabled ? t('account.disable') : t('account.enable')}`])),
+			title: t('account.reauthTitle'),
+			disabled: accountActionBusy(acc, 'reauth'),
+			onClick: () => void handlers.beginReauth!(acc),
+		}, ...(loadingAction === `reauth:${acc.id}` ? [Spinner(), t('account.reauthing')] : [uiIcon('externalLink', 10, '#ffffff'), ` ${t('account.reauth')}`])) : null,
 		h(Button, {
 			variant: 'default', size: 'sm', className: 'agy-btn',
 			style: { gap: '3px', fontSize: '11px', padding: '1px 6px', height: '22px', justifyContent: 'center' },
@@ -63,16 +84,6 @@ export function renderActionButtons(t: Translator, acc: ManagedAccount, ctx: {
 			disabled: isSyncing,
 			onClick: () => void handlers.refreshQuota(acc.id),
 		}, ...(isSyncing ? [Spinner(), t('account.syncing')] : [uiIcon('refresh', 10), ` ${t('account.sync')}`])),
-		// Re-login is ALWAYS available (not only after an auth failure): the user
-		// may want to re-authenticate a healthy account, switch its Google
-		// identity, or refresh a token that Google revoked server-side.
-		handlers.beginReauth ? h(Button, {
-			variant: isAuthRequired ? 'primary' : 'default', size: 'sm', className: 'agy-btn',
-			style: { gap: '3px', fontSize: '11px', padding: '1px 6px', height: '22px' },
-			title: t('account.reauthTitle'),
-			disabled: accountActionBusy(acc, 'reauth'),
-			onClick: () => void handlers.beginReauth!(acc),
-		}, ...(loadingAction === `reauth:${acc.id}` ? [Spinner(), t('account.reauthing')] : [uiIcon('externalLink', 10, isAuthRequired ? '#ffffff' : 'var(--agy-text-secondary)'), ` ${t('account.reauth')}`])) : null,
 		acc.enabled && !isAuthRequired ? h(Button, {
 			variant: 'default', size: 'sm', className: 'agy-btn',
 			style: { gap: '3px', fontSize: '11px', padding: '1px 6px', height: '22px', justifyContent: 'center' },
@@ -84,21 +95,13 @@ export function renderActionButtons(t: Translator, acc: ManagedAccount, ctx: {
 			: isWarmupQueued
 				? [uiIcon('flame', 10, 'var(--agy-text-tertiary)'), ` ${t('account.warmupQueued')}`]
 				: [uiIcon('flame', 10, 'var(--agy-status-warm, #f97316)'), ` ${t('account.warmup')}`])) : null,
-		h(Button, {
-			variant: isEditingProxy ? 'primary' : 'default', size: 'sm', className: 'agy-btn',
-			style: { gap: '3px', fontSize: '11px', padding: '1px 6px', height: '22px' },
-			title: effectiveProxy || t('proxy.placeholder'),
-			disabled: accountActionBusy(acc, 'proxy'),
-			onClick: () => setEditingProxyId(isEditingProxy ? null : acc.id),
-		}, uiIcon('globe', 10), ` ${t('proxy.button')}`),
-		(showRemove ? h(Button, {
-			variant: 'danger', size: 'sm', className: 'agy-btn',
-			style: { padding: '1px 6px', fontSize: '11px', height: '22px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' },
-			title: t('account.removeTitle'),
-			'aria-label': t('account.removeTitle'),
-			disabled: accountActionBusy(acc, 'remove'),
-			onClick: () => void handlers.removeAccount(acc.id, displayAlias),
-		}, loadingAction === `remove:${acc.id}` ? Spinner() : uiIcon('trash', 11, 'var(--agy-danger-text)')) : null),
+		h(AccountOverflowMenu, {
+			t, acc, accIndex,
+			...(unifiedIndex !== undefined ? { unifiedIndex } : {}),
+			...(unifiedTotal !== undefined ? { unifiedTotal } : {}),
+			accounts, pool, displayAlias, isEditingProxy, isEditingAlias,
+			loadingAction, accountActionBusy, handlers, setEditingProxyId, setEditingAliasId,
+		}),
 	);
 }
 
@@ -182,54 +185,80 @@ export function renderProxyEditor(
 export function renderCardWarmupNote(
 	t: Translator,
 	state: WarmupAccountState | undefined,
-	inLastRun: boolean,
 ): unknown {
-	if (!state?.lastStatus) return null;
-	if ((state.lastStatus === 'ok' || state.lastStatus === 'skipped') && !inLastRun) return null;
-	const isFailed = state.lastStatus === 'failed';
-	const isOk = state.lastStatus === 'ok';
+	if (state?.lastStatus !== 'failed') return null;
 	const rawErr = state.lastError?.trim() ?? '';
 	const compactErr = rawErr.length > 76 ? `${rawErr.slice(0, 75)}…` : rawErr;
-	const label = isFailed
-		? (compactErr ? t('warmup.cardFailedWithError', { error: compactErr }) : t('warmup.cardFailed'))
-		: isOk
-			? t('warmup.cardOk')
-			: t('warmup.cardSkipped', { reason: state.skipReason || '-' });
-	const toneText = isFailed
-		? 'var(--agy-quota-low-text)'
-		: isOk
-			? 'var(--agy-quota-high-text)'
-			: 'var(--agy-text-secondary)';
-	const toneBg = isFailed
-		? 'var(--agy-quota-low-bg)'
-		: isOk
-			? 'var(--agy-quota-high-bg)'
-			: 'var(--agy-bg-subbox)';
-	const toneBorder = isFailed
-		? 'var(--agy-quota-low-border)'
-		: isOk
-			? 'var(--agy-quota-high-border)'
-			: 'var(--agy-border-box)';
+	const label = compactErr ? t('warmup.cardFailedWithError', { error: compactErr }) : t('warmup.cardFailed');
+	const toneText = 'var(--agy-quota-low-text)';
 	return h('div', {
 		key: 'agy-card-warmup-note',
-		className: `agy-card-warmup-note agy-card-warmup-${state.lastStatus}`,
+		className: 'agy-card-warmup-note agy-card-warmup-failed',
 		title: rawErr || label,
 		style: {
 			display: 'flex',
 			alignItems: 'center',
 			gap: '5px',
+			minWidth: 0,
 			margin: '2px 0 5px 0',
 			padding: '3px 7px',
 			borderRadius: '6px',
 			fontSize: '10.5px',
 			fontWeight: 600,
 			color: toneText,
-			background: toneBg,
-			border: `1px solid ${toneBorder}`,
+			background: 'var(--agy-quota-low-bg)',
+			border: '1px solid var(--agy-quota-low-border)',
 			wordBreak: 'break-word',
 		},
 	},
-		uiIcon(isFailed ? 'alert' : isOk ? 'check' : 'flame', 10, toneText),
+		uiIcon('alert', 10, toneText),
 		h('span', null, label),
+	);
+}
+
+export function renderBankedResetsBar(
+	t: Translator,
+	acc: ManagedAccount,
+	loadingAction: string | null,
+	handlers: AccountsPanelHandlers,
+): unknown {
+	const resets = (acc.bankedResets ?? []).filter((r) => (r.remainingCount ?? 0) > 0 || r.claimable === true);
+	if (resets.length === 0) return null;
+	return h('div', {
+		key: 'agy-banked-resets',
+		style: {
+			display: 'flex',
+			flexWrap: 'wrap',
+			alignItems: 'center',
+			justifyContent: 'space-between',
+			gap: '6px',
+			margin: '2px 0 5px 0',
+			padding: '4px 7px',
+			borderRadius: '6px',
+			background: 'var(--agy-bg-subbox)',
+			border: '1px solid var(--agy-border-box)',
+			fontSize: '11px',
+		},
+	},
+		...resets.map((r) => {
+			const busy = loadingAction === `claimReset:${acc.id}:${r.resetId}`;
+			const label = r.displayLabel || t('account.resetCardDefault');
+			const countText = r.remainingCount !== undefined ? ` ×${r.remainingCount}` : '';
+			return h('div', {
+				key: r.resetId,
+				style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flex: '1 1 180px' },
+			},
+				h('span', { style: { color: 'var(--agy-text-primary)', fontWeight: 600 } }, `${label}${countText}`),
+				handlers.claimResetCard ? h(Button, {
+					variant: 'default',
+					size: 'sm',
+					className: 'agy-btn',
+					style: { height: '20px', padding: '1px 7px', fontSize: '10.5px' },
+					disabled: busy || r.claimable === false,
+					title: r.claimable === false ? (r.ineligibleReason || t('account.resetIneligible')) : t('account.resetClaimTitle'),
+					onClick: () => void handlers.claimResetCard!(acc.id, r.resetId),
+				}, ...(busy ? [Spinner(), t('account.resetClaim')] : [uiIcon('zap', 10), ` ${t('account.resetClaim')}`])) : null,
+			);
+		}),
 	);
 }

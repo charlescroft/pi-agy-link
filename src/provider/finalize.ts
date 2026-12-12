@@ -18,24 +18,31 @@
 // state it touches is passed in as a callback or a value, so the adapter keeps
 // being the single owner of activeRuns / failoverBudget / rateLimitFailover /
 // networkStreak.
+import { bindingWatermarks } from './prompt-binding.ts'
 import { confirmedPrefix, type SystemWatermarks } from './system-budget.ts'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import {
   Err,
   extractQuotaErrorModel,
   isAuthoritativeAuthError,
+  isThirdPartyQuotaError,
   isTransientBurstRateLimit,
+  looksLikeAiCreditsLow,
   looksLikeHardRateLimit,
+  looksLikeInvalidGeminiApiKey,
+  looksLikePrepaidBalanceEmpty,
   isModelScopedQuotaFailure,
   parseResetDurationMs,
   shouldMarkAuthRequired,
   type RawUsage,
 } from '../common/types.ts'
-import { effectiveFamilyQuota, type ManagedAccount, type ModelFamily } from '../common/pool-types.ts'
+import { effectiveFamilyQuota, isGeminiKeyAccountId, type ManagedAccount, type ModelFamily, type RouteTier } from '../common/pool-types.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
-import { SENT_IMAGE_IDS_MAX, type SessionBinding, type SessionStore } from '../host/sessions.ts'
+import type { GeminiKeyPoolManager } from '../host/gemini-key-pool.ts'
+import { SENT_IMAGE_IDS_MAX } from '../common/media-types.ts'
+import type { SessionBinding, SessionStore } from '../host/sessions.ts'
 import type { RunRecording } from '../host/recording.ts'
-import type { RunOutcome } from '../host/runner.ts'
+import type { RunOutcome } from '../runtime/agy/process.ts'
 import type { AttemptFailure } from './failure.ts'
 import { parseModelNotRecognized } from './effort-policy.ts'
 import type { LiveQuotaFailoverState } from './quota-failover.ts'
@@ -66,8 +73,10 @@ export interface FinalizeInput {
   failure: AttemptFailure | null
   store: SessionStore
   pool?: AccountPoolManager
+  geminiKeys?: GeminiKeyPoolManager
   account?: ManagedAccount
   family: ModelFamily
+  routeTier?: RouteTier
   persistBinding: boolean
   sessionAccountKey: string
   binding?: SessionBinding
@@ -92,6 +101,8 @@ export interface FinalizeInput {
   sessionKey: string
   /** Live mid-run quota failover triggered by a subagent/tool before exit. */
   quotaFailover?: LiveQuotaFailoverState | null
+  /** Global `useG1Credits` config default at attempt time (for L2 credits cooldown accounting). */
+  useG1CreditsGlobal?: boolean
   /** Families cooled mid-run by subagent/tool quota exhaustion (preserved across soft finish). */
   cooledInLiveFamilies?: ReadonlySet<ModelFamily>
   /** Adapter-private state, injected as callbacks. */
@@ -140,8 +151,14 @@ export async function finalizeAttempt(input: FinalizeInput): Promise<void> {
 // ---- success path ---------------------------------------------------------
 
 function applySuccess(input: FinalizeInput): void {
-  if (input.account && !input.cooledInLiveFamilies?.has(input.family)) {
-    input.pool?.recordSuccess(input.account.id, input.family)
+  if (input.account) {
+    if (input.routeTier === 'gemini_api_key' || isGeminiKeyAccountId(input.account.id)) {
+      input.geminiKeys?.recordSuccess(input.account.id)
+    } else if (input.routeTier === 'pool_credits') {
+      input.pool?.recordCreditsSuccess?.(input.account.id)
+    } else if (!input.cooledInLiveFamilies?.has(input.family)) {
+      input.pool?.recordSuccess(input.account.id, input.family)
+    }
   }
   input.dropFailoverBudget(input.sessionKey)
   input.clearRateLimitFailover(input.sessionKey)
@@ -173,6 +190,13 @@ function writeSuccessBinding(input: FinalizeInput): void {
     messages: input.messages,
   })
   const previous = input.binding?.conversationId === finalId ? input.binding : undefined
+  // The watermark is a HIGH-WATER mark for THIS conversation (issue #273): a
+  // turn whose message list is momentarily shorter (telemetry pruning, an aux
+  // hop's borrowed prefix) must not move it down, or the compaction heuristic
+  // can never trip again and an oversized conversation is resumed forever. A
+  // conversation change starts from zero, because the old mark says nothing
+  // about the new one.
+  const watermarkBaseline = input.binding === undefined || input.binding.conversationId === finalId ? prevCount : 0
   const confirmed = input.rec.getResultEvent()?.ok && !input.outcome.idleGraceTerminated
   const inputTokens = confirmed ? resolveInputTokens(input, previous) : previous?.lastInputTokens
   const oldTokens = previous?.lastInputTokens ?? 0
@@ -182,7 +206,8 @@ function writeSuccessBinding(input: FinalizeInput): void {
   const resolvedCwd = input.binding?.cwd || input.cwd
   input.store.set(input.sessionAccountKey, {
     conversationId: finalId,
-    lastMessageCount: input.messages.length,
+    lastMessageCount: Math.max(watermarkBaseline, input.messages.length),
+    ...bindingWatermarks(input.messages, input.binding),
     updatedAt: Date.now(),
     model: input.activeModel,
     sentImageIds: mergeSentImageIds(input.binding?.sentImageIds, input.newlySentImageIds),
@@ -201,19 +226,101 @@ function applyFailure(input: FinalizeInput, failure: AttemptFailure): void {
   persistFailureBinding(input, failure)
 }
 
+function rotateGeminiKeyOnFailure(input: FinalizeInput, failure: AttemptFailure): void {
+  const { account, geminiKeys, outcome } = input
+  if (!account || !geminiKeys || outcome.aborted) return
+  const qf = input.quotaFailover
+  const resetMs = parseResetDurationMs(input.rawErrText) ?? parseResetDurationMs(failure.message)
+  const serverResetTime = qf?.resetTime ?? (resetMs && resetMs > 0 ? new Date(Date.now() + resetMs).toISOString() : undefined)
+  const invalidKey =
+    failure.code === Err.AUTH ||
+    looksLikeInvalidGeminiApiKey(input.rawErrText) ||
+    looksLikeInvalidGeminiApiKey(failure.message)
+  if (invalidKey) {
+    geminiKeys.markAuthInvalid(account.id, failure.message)
+    return
+  }
+  const transientBurst = !qf && isTransientBurstRateLimit(input.rawErrText)
+  if (!qf?.cooledInLive && !transientBurst && (looksLikeHardRateLimit(input.rawErrText) || failure.code === Err.RATE_LIMIT || failure.code === Err.QUOTA || Boolean(qf))) {
+    geminiKeys.recordFailure(account.id, failure.message, serverResetTime)
+    return
+  }
+  const shouldRotate =
+    input.silentTimeout ||
+    failure.code === Err.ELIGIBILITY ||
+    (failure.code === Err.NETWORK && !input.sharesSingleEgress())
+  if (shouldRotate) {
+    geminiKeys.advanceKey(account.id)
+  }
+}
+
+function rotateCreditsOnFailure(input: FinalizeInput, failure: AttemptFailure): void {
+  const { account, pool, family, outcome } = input
+  if (!account || !pool) return
+  const qf = input.quotaFailover
+  const thirdPartyErr = isThirdPartyQuotaError(input.rawErrText) || isThirdPartyQuotaError(failure.message)
+  const targetFamily: ModelFamily =
+    qf?.family ?? (thirdPartyErr && (family === 'google' || family === 'argon') ? 'anthropic' : family)
+  const resetMs = parseResetDurationMs(input.rawErrText) ?? parseResetDurationMs(failure.message)
+  const serverResetTime = qf?.resetTime ?? (resetMs && resetMs > 0 ? new Date(Date.now() + resetMs).toISOString() : undefined)
+  const transientBurst = !qf && isTransientBurstRateLimit(input.rawErrText)
+  const useG1CreditsGlobal = input.useG1CreditsGlobal ?? true
+  const depleted =
+    failure.code === Err.QUOTA ||
+    looksLikeAiCreditsLow(input.rawErrText) ||
+    looksLikeAiCreditsLow(failure.message) ||
+    looksLikePrepaidBalanceEmpty(input.rawErrText) ||
+    looksLikePrepaidBalanceEmpty(failure.message)
+  const unrecog =
+    failure.code === Err.ELIGIBILITY || failure.code === Err.PROCESS_EXIT || failure.code === Err.AGY_ERROR
+      ? parseModelNotRecognized(failure.message ?? '')
+      : null
+  if (unrecog && typeof (pool as { markModelUnsupported?: (id: string, m: string) => void }).markModelUnsupported === 'function') {
+    ;(pool as { markModelUnsupported: (id: string, m: string) => void }).markModelUnsupported(account.id, unrecog)
+  }
+  if (!outcome.aborted && !qf?.cooledInLive && (depleted || (!transientBurst && (looksLikeHardRateLimit(input.rawErrText) || failure.code === Err.RATE_LIMIT || Boolean(qf))))) {
+    pool.recordCreditsFailure?.(account.id, failure.message, {
+      depleted,
+      ...(serverResetTime !== undefined ? { serverResetTime } : {}),
+      useG1CreditsGlobal,
+      family: targetFamily,
+    })
+  } else if (
+    !outcome.aborted
+    && (input.silentTimeout || failure.code === Err.ELIGIBILITY || failure.code === Err.AUTH || unrecog !== null || (failure.code === Err.NETWORK && !input.sharesSingleEgress()))
+  ) {
+    pool.recordCreditsFailure?.(account.id, failure.message, { advanceOnly: true, useG1CreditsGlobal, family: targetFamily })
+  }
+  if (shouldMarkAuthRequired(failure.code, failure.message)) {
+    const authoritative = isAuthoritativeAuthError(input.rawErrText + ' ' + input.runLogText)
+    if (failure.code === Err.AUTH && !authoritative) pool.noteAuthFailure(account.id, failure.message)
+    else pool.markAuthRequired(account.id, failure.message)
+  }
+}
+
 /**
  * Account rotation / quarantine policy for a failed attempt. Moved verbatim;
  * the ordering of these mutating pool calls is load-bearing.
  */
 function rotateOnFailure(input: FinalizeInput, failure: AttemptFailure): void {
   const { account, pool, family, outcome } = input
+  if (account && (input.routeTier === 'gemini_api_key' || isGeminiKeyAccountId(account.id))) {
+    rotateGeminiKeyOnFailure(input, failure)
+    return
+  }
+  if (account && input.routeTier === 'pool_credits') {
+    rotateCreditsOnFailure(input, failure)
+    return
+  }
   // Cooldown is a costly local penalty (account leaves rotation): only
   // HARD server-issued signatures may trigger it. Soft signals (model
   // overloaded) shape the message above but never cool the account.
   // Caller-aborted runs (stop button / steer preemption) are NOT server
   // rate limits and must never slap a cooldown on the account.
   const qf = input.quotaFailover
-  const targetFamily = qf?.family ?? family
+  const thirdPartyErr = isThirdPartyQuotaError(input.rawErrText) || isThirdPartyQuotaError(failure.message)
+  const targetFamily: ModelFamily =
+    qf?.family ?? (thirdPartyErr && (family === 'google' || family === 'argon') ? 'anthropic' : family)
   const resetMs = parseResetDurationMs(input.rawErrText) ?? parseResetDurationMs(failure.message)
   const serverResetTime = qf?.resetTime ?? (resetMs && resetMs > 0 ? new Date(Date.now() + resetMs).toISOString() : undefined)
   const modelScoped =
@@ -364,6 +471,7 @@ function persistFailureBinding(input: FinalizeInput, failure: AttemptFailure): v
     input.store.set(input.sessionAccountKey, {
       conversationId: finalId,
       lastMessageCount: nextMessageCount,
+      ...bindingWatermarks(input.messages, input.binding),
       updatedAt: Date.now(),
       model: input.activeModel,
       // Images are only "delivered" when the run actually consumed

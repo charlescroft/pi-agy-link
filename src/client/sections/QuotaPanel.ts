@@ -3,11 +3,12 @@
 // so the settings section and the Plugins-page dashboard render IDENTICAL
 // quota visuals from one implementation.
 
-import { effectiveFamilyCooldown, type ManagedAccount } from '../../common/pool-types.ts';
+import { bindVerificationAccountHint } from '../../common/action-url.ts';
+import { effectiveFamilyCooldown, modelFamilyOf, type ManagedAccount, type ModelFamily } from '../../common/pool-types.ts';
 import { isFamilyCooling, isFamilyInCooldown } from '../../common/quota-bench.ts';
 import { computeQuotaPacing } from '../../common/quota-pacing.ts';
 import type { AgyLocaleKey } from '../locales.ts';
-import { h } from '../react.ts';
+import { h, useState } from '../react.ts';
 import { brandIcon, FAMILY_BRAND, uiIcon } from '../icons.ts';
 import { S } from '../styles.ts';
 import { Button } from '../ui/Button.ts';
@@ -124,7 +125,7 @@ function describePacing(
 		: pacing.status === 'surplus' ? t('quota.paceSurplus', { pct: Math.round(Math.abs(pacing.surplus) * 100) })
 		: pacing.status === 'burning_fast' ? t('quota.paceFast', { pct: Math.round(Math.abs(pacing.surplus) * 100) })
 		: pacing.status === 'on_track' ? t('quota.paceOnTrack')
-		: pacing.status === 'unactivated' ? t('quota.unactivated')
+		: pacing.status === 'unactivated' ? t('quota.unactivatedTitle')
 		: '';
 	const tooltipText = typeof rawFraction === 'number'
 		? `${(rawFraction * 100).toFixed(1)}%${paceLabel ? ` · ${paceLabel}` : ''}${rawReset ? ` · reset: ${rawReset}` : ''}`
@@ -194,7 +195,9 @@ const renderLine = (
 				fontSize: '11px',
 				lineHeight: 1.2,
 				cursor: tooltipText ? 'help' : 'default',
-				minWidth: '36px',
+				minWidth: '38px',
+				boxSizing: 'border-box',
+				fontVariantNumeric: 'tabular-nums',
 				textAlign: 'center',
 				flexShrink: 0,
 			},
@@ -212,54 +215,54 @@ const renderLine = (
 			},
 		},
 			pacing?.status === 'unactivated'
-				? h('span', { title: t('quota.unactivated'), style: { color: 'var(--agy-text-tertiary)', fontSize: '10px', fontWeight: 500, whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' } }, t('quota.unactivated'))
+				? h('span', { title: t('quota.unactivatedTitle'), style: { color: 'var(--agy-text-tertiary)', fontSize: '10px', fontWeight: 500, whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' } }, t('quota.unactivated'))
 				: resetStr
-					? h('span', { title: resetStr, style: { color: 'var(--agy-text-secondary)', fontSize: '10.5px', fontWeight: 500, whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' } }, `↻ ${resetStr}`)
+					? h('span', { title: resetStr, style: { color: 'var(--agy-text-secondary)', fontSize: '10.5px', fontWeight: 500, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' } }, `↻ ${resetStr}`)
 					: null,
 		),
 	);
 };
 
-function formatCooldownTip(
+function formatCooldownCountdown(
 	t: (key: AgyLocaleKey, vars?: Record<string, string | number>) => string,
 	familyKey: 'google' | 'argon' | 'anthropic' | 'openai',
 	acc: ManagedAccount,
 	now: number,
-): string {
+): { badge: string; tip: string } {
 	const cd = effectiveFamilyCooldown(acc, familyKey);
 	if (cd && cd.cooldownUntil > now) {
 		const mins = Math.max(1, Math.ceil((cd.cooldownUntil - now) / 60_000));
 		const hours = Math.floor(mins / 60);
 		const rem = mins % 60;
-		const left = hours > 0 ? `${hours}${t('duration.hour')} ${rem}${t('duration.minute')}` : `${mins}${t('duration.minute')}`;
-		return `${cd.reason} · ${left}`;
+		const left = hours > 0 ? `${hours}${t('duration.hour')}${rem}${t('duration.minute')}` : `${mins}${t('duration.minute')}`;
+		return { badge: `${t('status.cooldown')} · ${left}`, tip: `${cd.reason} · ${left}` };
 	}
-	return t('status.cooldown');
+	return { badge: t('status.cooldown'), tip: t('status.cooldown') };
 }
 
 function renderFamilyHeaderActions(
 	t: (key: AgyLocaleKey, vars?: Record<string, string | number>) => string,
 	cooling: boolean,
-	cooldownTip: string,
+	cooldownText: { badge: string; tip: string },
 	familyActions?: FamilyBarActions,
 ): unknown {
 	if (cooling) {
 	return h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', flexShrink: 0 } },
 			h('span', {
 				key: 'cd-badge',
-				title: cooldownTip,
+				title: cooldownText.tip,
 				style: {
 					...S.badgeTag!,
 					background: 'rgba(245, 158, 11, 0.15)',
 					color: '#f59e0b',
-					borderColor: 'rgba(245, 158, 11, 0.4)',
+					border: '1px solid rgba(245, 158, 11, 0.4)',
 					gap: '3px',
 					fontSize: '10px',
 					padding: '1px 5px',
 					fontWeight: 700,
 					whiteSpace: 'nowrap',
 				},
-			}, uiIcon('alert', 10, '#f59e0b'), t('status.cooldown')),
+			}, uiIcon('alert', 10, '#f59e0b'), cooldownText.badge),
 			familyActions?.onClearCooldown ? h(Button, {
 				key: 'clear-cd',
 				variant: 'default',
@@ -267,7 +270,7 @@ function renderFamilyHeaderActions(
 				className: 'agy-btn',
 				style: {
 					color: 'var(--agy-warn-btn-text)',
-					borderColor: 'var(--agy-warn-btn-border)',
+					border: '1px solid var(--agy-warn-btn-border)',
 					background: 'var(--agy-warn-btn-bg)',
 					gap: '3px',
 					fontSize: '10.5px',
@@ -294,7 +297,7 @@ function renderFamilyHeaderActions(
 				...S.badgeTag!,
 				background: familyActions.predicted ? 'rgba(148, 163, 184, 0.14)' : 'rgba(16, 185, 129, 0.12)',
 				color: familyActions.predicted ? 'var(--agy-text-secondary)' : '#10b981',
-				borderColor: familyActions.predicted ? 'var(--agy-border-box)' : 'rgba(16, 185, 129, 0.45)',
+				border: `1px solid ${familyActions.predicted ? 'var(--agy-border-box)' : 'rgba(16, 185, 129, 0.45)'}`,
 				gap: '3px',
 				fontSize: '10px',
 				padding: '1px 5px',
@@ -351,7 +354,9 @@ export function renderFamilyQuotaBar(
 	const now = Date.now();
 	const cooling = isFamilyCooling(acc, familyKey, now);
 	const inLocalCooldown = isFamilyInCooldown(acc, familyKey, now);
-	const cooldownTip = inLocalCooldown ? formatCooldownTip(t, familyKey, acc, now) : t('status.cooldown');
+	const cooldownText = inLocalCooldown
+		? formatCooldownCountdown(t, familyKey, acc, now)
+		: { badge: t('status.cooldown'), tip: t('status.cooldown') };
 
 	// 5-Hour limit
 	const has5h = typeof info?.remainingFraction === 'number' && Number.isFinite(info.remainingFraction);
@@ -382,8 +387,8 @@ export function renderFamilyQuotaBar(
 		// matching localized label text.
 		'data-family': familyKey,
 		style: {
-			margin: '4px 0',
-			padding: '5px 8px',
+			margin: '3px 0',
+			padding: '5px 7px',
 			background: 'var(--agy-bg-subbox)',
 			borderRadius: '6px',
 			border: `1px solid ${borderColor}`,
@@ -407,24 +412,28 @@ export function renderFamilyQuotaBar(
 				brandIcon(FAMILY_BRAND[familyKey], 13),
 				h('span', null, label),
 			),
-			renderFamilyHeaderActions(t, cooling, cooldownTip, familyActions),
+			renderFamilyHeaderActions(t, cooling, cooldownText, familyActions),
 		),
 		// Hide the 5-hour row when a family is weekly-only (e.g. Free-tier Gemini or
 		// dedicated Argon weekly bucket) so the card reflects the real quota structure.
 		(has5h || (!hasWeekly && familyKey !== 'argon')) ? renderLine(t, t('quota.fiveHour'), pct5h, c5h, note5h, FIVE_H_MS, info?.remainingFraction, info?.resetTime, isRefreshing, unactivated5h) : null,
 		renderLine(t, t('quota.weekly'), pctWeekly, cWeekly, noteWeekly, SEVEN_D_MS, info?.weeklyFraction, info?.weeklyResetTime, isRefreshing, unactivatedWeekly),
-		renderModelPauses(t, acc, now),
+		renderModelPauses(t, acc, familyKey, now),
 	);
 }
 
 /**
- * Model buckets that are paused while the family stays healthy — the image
- * model is the common case (`gemini-3.1-flash-image`). Shown under the family
- * bars so "76% but the image model is out" is legible instead of invisible.
+ * Model buckets that are paused while the family stays healthy — scoped strictly
+ * to `familyKey` so Gemini image pauses do not bleed into Claude or GPT-OSS.
  */
-function renderModelPauses(t: (key: AgyLocaleKey) => string, acc: ManagedAccount, now: number): unknown {
+function renderModelPauses(
+	t: (key: AgyLocaleKey) => string,
+	acc: ManagedAccount,
+	familyKey: ModelFamily,
+	now: number,
+): unknown {
 	const paused = Object.entries(acc.modelCooldowns ?? {})
-		.filter(([, cd]) => cd.cooldownUntil > now)
+		.filter(([model, cd]) => cd.cooldownUntil > now && modelFamilyOf(model) === familyKey)
 		.sort(([a], [b]) => a.localeCompare(b));
 	if (paused.length === 0) return null;
 	const label = paused
@@ -476,6 +485,39 @@ function formatSnapshotStamp(ms: number): string {
  * second account is stuck". The numbers stay honest; the freshness does not
  * get to hide.
  */
+function CopyVerifyLinkButton(props: {
+	t: (key: AgyLocaleKey, vars?: Record<string, string | number>) => string;
+	url: string;
+	toneText: string;
+}): unknown {
+	const { t, url, toneText } = props;
+	const [copied, setCopied] = useState(false);
+	const copy = () => {
+		const clip = (globalThis as { navigator?: { clipboard?: { writeText(text: string): Promise<void> } } }).navigator?.clipboard;
+		if (!clip) return;
+		void clip.writeText(url).then(() => {
+			setCopied(true);
+			setTimeout(() => setCopied(false), 1800);
+		}).catch(() => undefined);
+	};
+	return h('button', {
+		type: 'button',
+		onClick: copy,
+		title: t('quota.copyVerifyLink'),
+		style: {
+			background: 'transparent',
+			border: `1px solid ${toneText}`,
+			borderRadius: '4px',
+			color: toneText,
+			cursor: 'pointer',
+			fontSize: '10px',
+			fontWeight: 600,
+			lineHeight: 1.2,
+			padding: '1px 5px',
+		},
+	}, copied ? t('quota.verifyLinkCopied') : t('quota.copyVerifyLink'));
+}
+
 export function renderQuotaUnavailableNote(
 	t: (key: AgyLocaleKey, vars?: Record<string, string | number>) => string,
 	acc: ManagedAccount,
@@ -504,7 +546,8 @@ export function renderQuotaUnavailableNote(
 	const toneText = isCritical ? 'var(--agy-quota-low-text)' : 'var(--agy-quota-med-text)';
 	const toneBg = isCritical ? 'var(--agy-quota-low-bg)' : 'var(--agy-quota-med-bg)';
 	const toneBorder = isCritical ? 'var(--agy-quota-low-border)' : 'var(--agy-quota-med-border)';
-	const actionUrl = typeof state.actionUrl === 'string' && state.actionUrl.startsWith('https://') ? state.actionUrl : undefined;
+	const rawActionUrl = typeof state.actionUrl === 'string' && state.actionUrl.startsWith('https://') ? state.actionUrl : undefined;
+	const actionUrl = rawActionUrl ? bindVerificationAccountHint(rawActionUrl, acc.email) : undefined;
 	return h('div', {
 		key: 'agy-quota-unavailable',
 		style: {
@@ -531,6 +574,9 @@ export function renderQuotaUnavailableNote(
 				rel: 'noopener noreferrer',
 				style: { color: toneText, textDecoration: 'underline', fontWeight: 700 },
 			}, t('quota.verifyNow'))
+			: null,
+		actionUrl
+			? h(CopyVerifyLinkButton, { t, url: actionUrl, toneText })
 			: null,
 		oldest > 0
 			? h('span', { style: { fontWeight: 500, opacity: 0.85 } }, t('quota.unavailableSince', { time: formatSnapshotStamp(oldest) }))

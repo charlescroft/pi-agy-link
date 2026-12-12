@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module'
 import { renderToStaticMarkup } from '../helpers/client-render.ts'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -12,7 +13,9 @@ import type { Route } from '../../src/transport/http/respond.ts'
 import { TranslationService } from '../../src/features/translation/service.ts'
 import { ImageService } from '../../src/features/image/service.ts'
 import { SubagentTracker } from '../../src/features/subagent/tracker.ts'
-import { Semaphore, findSessionLogFile, readSessionImage, resolveSessionGoal, resolveSessionPlanMode, runTranslationStream } from '../../src/host/service-helpers.ts'
+import { Semaphore } from '../../src/common/semaphore.ts'
+import { findSessionLogFile, readSessionImage, resolveSessionGoal } from '../../src/host/dsh-session-bridge.ts'
+import { runTranslationStream } from '../../src/host/host-aux-runners.ts'
 import { defaultConfig } from '../../src/common/types.ts'
 import { R } from '../../src/client/react.ts'
 import { agyIcon, brandIcon, uiIcon } from '../../src/client/icons.ts'
@@ -587,55 +590,6 @@ test('ImageService verifies cached path exists before returning cache hit', asyn
   }
 })
 
-test('resolveSessionGoal tracks edit operations and resolveSessionPlanMode tracks plan state', () => {
-  const goalEvents = [
-    { type: 'goal/change', data: { kind: 'goal/change', operation: 'set', goal: { id: 'g1', revision: 1, phase: 'active' } } },
-    { type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: { id: 'g1', revision: 2, phase: 'paused' } } },
-    { type: 'goal/change', data: { kind: 'goal/change', operation: 'resume', goal: { id: 'g1', revision: 3, phase: 'active' } } },
-    { type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: { id: 'g1', revision: 4, phase: 'paused' } } },
-  ]
-  const ctxGoal = {
-    get: (k: string) => (k === 'sessions' ? { get: () => ({ snapshotEvents: () => goalEvents }) } : undefined),
-  } as never
-  // Latest edit had phase: 'paused' -> must NOT report active armed goal from earlier 'resume'
-  assert.equal(resolveSessionGoal(ctxGoal, 's1'), null)
-
-  const activeEditEvents = [
-    { type: 'goal/change', data: { kind: 'goal/change', operation: 'set', goal: { id: 'g1', revision: 1, phase: 'active' } } },
-    { type: 'goal/change', data: { kind: 'goal/change', operation: 'edit', goal: { id: 'g1', revision: 2, phase: 'active' } } },
-  ]
-  const ctxGoalActive = {
-    get: (k: string) => (k === 'sessions' ? { get: () => ({ snapshotEvents: () => activeEditEvents }) } : undefined),
-  } as never
-  assert.deepEqual(resolveSessionGoal(ctxGoalActive, 's1'), { goalId: 'g1', revision: 2 })
-
-  const planCtx = {
-    get: (k: string) => {
-      if (k === 'agents') {
-        return {
-          get: (id: unknown) =>
-            id === 'pending-on' || id === 'active-only' || id === 'off' ? { id } : undefined,
-        }
-      }
-      if (k === 'planMode') {
-        return {
-          get: (agent: { id: string }) =>
-            agent.id === 'pending-on'
-              ? { active: false, pending: true }
-              : agent.id === 'active-only'
-                ? { active: true }
-                : { active: false, pending: false },
-        }
-      }
-      return undefined
-    },
-  } as never
-  assert.equal(resolveSessionPlanMode(planCtx, 'pending-on'), true)
-  assert.equal(resolveSessionPlanMode(planCtx, 'active-only'), true)
-  assert.equal(resolveSessionPlanMode(planCtx, 'off'), false)
-  assert.equal(resolveSessionPlanMode(planCtx, 'missing'), undefined)
-})
-
 test('AccountsPanel shows collapsed cooling hint, host-synced spinners, explicit-only proxy pill, and WarmupStatusBar states', () => {
   const t = ((k: string, vars?: Record<string, string | number>) =>
     vars ? `${k}:${JSON.stringify(vars)}` : k) as never
@@ -777,9 +731,10 @@ test('AccountsPanel shows collapsed cooling hint, host-synced spinners, explicit
 })
 
 
-// Inline rename: the account label IS the affordance — no separate "Rename"
-// button — and re-login stays available on a healthy account.
-test('AccountsPanel renames by clicking the label itself and always offers re-login', () => {
+// Inline rename: the account label IS the affordance — no separate inline "Rename"
+// button when overflow menu is closed — while re-login is prominent on authRequired
+// accounts and tucked inside the overflow menu on healthy accounts.
+test('AccountsPanel renames by clicking the label itself and offers re-login via overflow menu', async () => {
   const now = Date.now()
   const healthy = {
     id: 'acc_healthy',
@@ -806,7 +761,7 @@ test('AccountsPanel renames by clicking the label itself and always offers re-lo
   }) as never
 
   const edited: Array<string | null> = []
-  const panel = AccountsPanel({
+  const panelProps = {
     t,
     pool: { mode: 'sequential', accounts: [healthy], primaryAccountId: 'acc_primary' } as never,
     accounts: [healthy] as never,
@@ -821,7 +776,7 @@ test('AccountsPanel renames by clicking the label itself and always offers re-lo
     setEditingAliasId: (id: string | null) => { edited.push(id) },
     expandedModels: {},
     toggleExpand: () => {},
-    optimisticActiveId: null,
+    optimisticActiveByFamily: {},
     handlers: {
       moveAccount: async () => {},
       setActiveAccount: async () => {},
@@ -834,12 +789,13 @@ test('AccountsPanel renames by clicking the label itself and always offers re-lo
       saveAlias: async () => {},
       clearCooldown: async () => {},
     },
-  })
+  }
+  const panel = AccountsPanel(panelProps)
 
   const tree = JSON.stringify(panel)
-  assert.equal(tree.includes('RENAME_LABEL_SENTINEL'), false, 'no standalone Rename button may render')
+  assert.equal(tree.includes('RENAME_LABEL_SENTINEL'), false, 'no standalone Rename button renders on the closed card')
   assert.ok(tree.includes('RENAME_TITLE_SENTINEL'), 'the alias span carries the rename hint as its tooltip')
-  assert.ok(tree.includes('REAUTH_LABEL_SENTINEL'), 're-login must render on a healthy (non-authRequired) account')
+  assert.equal(tree.includes('REAUTH_LABEL_SENTINEL'), false, 're-login stays tucked inside overflow menu on healthy accounts')
 
   type El = { props?: { className?: string; onClick?: () => void; children?: unknown } }
   const findAlias = (node: unknown, depth = 0): El | null => {
@@ -861,6 +817,38 @@ test('AccountsPanel renames by clicking the label itself and always offers re-lo
   assert.equal(typeof alias.props?.onClick, 'function', 'the label must carry a click handler')
   alias.props!.onClick!()
   assert.deepEqual(edited, ['acc_healthy'], 'clicking the label opens that account\'s alias editor')
+
+  // Verify re-login IS exposed inside the overflow menu when opened
+  const req = createRequire(import.meta.url)
+  const { JSDOM } = req('jsdom') as { JSDOM: new (html?: string, opts?: Record<string, unknown>) => any }
+  const ReactDOMClient = req('react-dom/client') as any
+  const testUtils = req('react-dom/test-utils') as any
+  const ReactMod = req('react') as { createElement: (type: unknown, props?: unknown, ...children: unknown[]) => unknown }
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' })
+  const prevDoc = (globalThis as any).document
+  const prevWin = (globalThis as any).window
+  const prevAct = (globalThis as any).IS_REACT_ACT_ENVIRONMENT
+  ;(globalThis as any).document = dom.window.document
+  ;(globalThis as any).window = dom.window
+  ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true
+  const container = dom.window.document.createElement('div')
+  dom.window.document.body.appendChild(container)
+  const root = ReactDOMClient.createRoot(container)
+  try {
+    await testUtils.act(async () => {
+      root.render(ReactMod.createElement(AccountsPanel as never, panelProps))
+    })
+    const moreBtn = container.querySelector('button[aria-label="account.moreActions"]') as HTMLButtonElement | null
+    assert.ok(moreBtn)
+    await testUtils.act(async () => { moreBtn.click() })
+    assert.ok((container.textContent ?? '').includes('REAUTH_LABEL_SENTINEL'), 'overflow menu exposes re-login for healthy accounts')
+    await testUtils.act(async () => { root.unmount() })
+  } finally {
+    ;(globalThis as any).document = prevDoc
+    ;(globalThis as any).window = prevWin
+    ;(globalThis as any).IS_REACT_ACT_ENVIRONMENT = prevAct
+    dom.window.close()
+  }
 })
 
 test('AccountsPanel renders unactivated sliding-idle windows without 98% tick, isolates active vs queued warmup, and surfaces card errors', () => {
@@ -1092,4 +1080,77 @@ test('AccountsPanel hides Claude/GPT-OSS expand button and bars when account has
   ])
   assert.ok(claudeOnlyCatalogExpanded.includes('"data-family":"anthropic"'), 'must render Claude bar from catalog')
   assert.equal(claudeOnlyCatalogExpanded.includes('"data-family":"openai"'), false, 'must hide GPT-OSS bar when absent from catalog')
+})
+
+test('AccountsPanel hides the Argon row when a retired cooldown is the only Argon evidence', () => {
+  // Live 2026-12-04: `jack` (Free, catalog = gemini-4-hydrogen only) showed
+  // "Argon · — · 冷却中" because a stale `cooldowns.argon` was treated as a
+  // quota family. A cooldown alone must never materialise the row.
+  const now = Date.now()
+  const t = ((k: string) => k) as never
+  const handlers = {
+    moveAccount: async () => {},
+    setActiveAccount: async () => {},
+    beginReauth: async () => {},
+    removeAccount: async () => {},
+    toggleAccountEnabled: async () => {},
+    refreshQuota: async () => {},
+    warmupAccount: async () => {},
+    saveProxy: async () => {},
+    saveAlias: async () => {},
+    clearCooldown: async () => {},
+  }
+  const render = (acc: Record<string, unknown>, models?: Array<{ id: string; name: string }>) =>
+    JSON.stringify(AccountsPanel({
+      t,
+      pool: { mode: 'sequential', accounts: [acc], primaryAccountId: acc.id } as never,
+      accounts: [acc] as never,
+      accountModels: models ? { [String(acc.id)]: models as never } : undefined,
+      loadingAction: null,
+      proxyInputs: {},
+      setProxyInputs: () => {},
+      editingProxyId: null,
+      setEditingProxyId: () => {},
+      aliasInputs: {},
+      setAliasInputs: () => {},
+      editingAliasId: null,
+      setEditingAliasId: () => {},
+      expandedModels: { [String(acc.id)]: true },
+      toggleExpand: () => {},
+      optimisticActiveId: null,
+      handlers,
+    }))
+
+  const phantom = {
+    id: 'acc_phantom_argon',
+    alias: 'jack',
+    dir: '/tmp/j',
+    enabled: true,
+    createdAt: 1,
+    cooldowns: { argon: { cooldownUntil: now + 48 * 3_600_000, reason: 'Individual quota reached', consecutiveFailures: 2 } },
+    quotas: {
+      google: {
+        weeklyFraction: 0,
+        weeklyResetTime: new Date(now + 48 * 3_600_000).toISOString(),
+        description: 'Models within this group: Gemini 4 Hydrogen',
+        updatedAt: now,
+      },
+      anthropic: { weeklyFraction: 0.98, weeklyResetTime: new Date(now + 24 * 3_600_000).toISOString(), updatedAt: now },
+    },
+  }
+  const phantomTree = render(phantom, [{ id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' }])
+  assert.equal(phantomTree.includes('"data-family":"argon"'), false, 'a stale cooldown alone must not render the Argon row')
+  assert.equal(phantomTree.includes('Argon'), false, 'no Argon label anywhere on the card')
+
+  // Real evidence keeps the row: an actual Argon quota bucket.
+  const realArgon = {
+    ...phantom,
+    id: 'acc_real_argon',
+    cooldowns: {},
+    quotas: {
+      ...phantom.quotas,
+      argon: { weeklyFraction: 0.5, weeklyResetTime: new Date(now + 48 * 3_600_000).toISOString(), updatedAt: now },
+    },
+  }
+  assert.ok(render(realArgon).includes('"data-family":"argon"'), 'an actual Argon quota book must still render its row')
 })

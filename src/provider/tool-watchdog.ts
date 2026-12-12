@@ -2,8 +2,9 @@
 // is genuinely working (#33), keeps a bounded floor for bare generation, and
 // suspends the `root agent idle` reaper while a subagent wake-up is pending
 // (#124). Extracted from attempt.ts so that file stays a coherent recorder.
+import { parsePrintTimeoutMinutes } from '../common/config.ts'
 import type { AgyEvent, PluginConfig } from '../common/types.ts'
-import type { RunningProcess } from '../host/runner.ts'
+import type { RunningProcess } from '../runtime/agy/process.ts'
 
 export interface ToolWatchdog {
   printTimeoutMinutes: number
@@ -11,6 +12,7 @@ export interface ToolWatchdog {
   attach: (proc: RunningProcess | null) => void
   markEvent: () => void
   trackStep: (ev: AgyEvent) => void
+  setInteractiveWait: (active: boolean) => void
   stop: () => void
 }
 
@@ -57,10 +59,10 @@ function resolveWatchdogBudgets(cfg: PluginConfig, isBackgroundAux = false) {
     }
   }
   const longToolIdleMinutes = cfg.longToolIdleMinutes > 0 ? cfg.longToolIdleMinutes : 0
-  let printTimeoutMinutes = Math.max(
-    longToolIdleMinutes > 0 ? longToolIdleMinutes : Math.ceil(cfg.timeoutMs / 60_000),
-    Math.ceil(cfg.timeoutMs / 60_000),
-  )
+  // The CLI's own --print-timeout is independent of the in-process idle budget:
+  // longToolIdleMinutes only governs the tool-step watchdog, not how long agy
+  // itself is allowed to stream.
+  let printTimeoutMinutes = parsePrintTimeoutMinutes(cfg.printTimeout, cfg.printTimeoutMs, 60)
   if (cfg.maxTurnMinutes > 0 && printTimeoutMinutes > cfg.maxTurnMinutes) {
     printTimeoutMinutes = cfg.maxTurnMinutes
   }
@@ -191,6 +193,7 @@ export function createToolWatchdog(
   const { printTimeoutMinutes, longToolIdleMs, generationIdleMs, maxTurnMs } = resolveWatchdogBudgets(cfg, opts?.isBackgroundAux === true)
   let runningProc: RunningProcess | null = null
   let awaitingSubagent = false
+  let interactiveWait = false
   let sawAnyEvent = false
   let lastOutputAt = 0
   const TOOL_HEARTBEAT_MS = 5 * 60_000
@@ -204,13 +207,13 @@ export function createToolWatchdog(
   let idleGraceExempt = false
   const backgroundWaits = createBackgroundWaits(() => syncIdleGraceExempt())
   const syncIdleGraceExempt = (): void => {
-    const next = awaitingSubagent || openToolKeys.size > 0 || backgroundWaits.active
+    const next = awaitingSubagent || interactiveWait || openToolKeys.size > 0 || backgroundWaits.active
     if (next === idleGraceExempt) return
     idleGraceExempt = next
     runningProc?.exemptIdleGrace(next)
   }
   const apply = (): void => {
-    runningProc?.noteActivity(openToolKeys.size > 0 ? longToolIdleMs : generationIdleMs)
+    runningProc?.noteActivity(interactiveWait ? Math.max(longToolIdleMs, 240 * 60_000) : (openToolKeys.size > 0 ? longToolIdleMs : generationIdleMs))
     syncIdleGraceExempt()
   }
   const setAwaitingSubagent = (next: boolean): void => {
@@ -262,9 +265,15 @@ export function createToolWatchdog(
       start,
       stop,
     }),
+    setInteractiveWait: (active) => {
+      if (interactiveWait === active) return
+      interactiveWait = active
+      apply()
+    },
     stop: () => {
       stop()
       awaitingSubagent = false
+      interactiveWait = false
       openToolKeys.clear()
       openToolSince.clear()
       backgroundWaits.clear()

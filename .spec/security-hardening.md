@@ -15,14 +15,19 @@ Each invariant below is enforced in code AND covered by a regression test.
   `dshName`. (test: `test/integration/v02.test.ts`)
 - The bearer token is compared in constant time; request bodies are capped at
   **8 MiB** (`413`). (tests: `test/integration/v02.test.ts`)
+- The stdio bridge bounds loopback HTTP response bodies to **32 MiB**, including
+  chunked responses. On stdin EOF it cancels the catalog watcher and drains
+  previously accepted requests and stdout writes. (test: `test/host/mcp-stdio-lifecycle.test.ts`)
 - `writeMcpConfig()` writes `mcp_config.json` (which embeds `DSH_MCP_TOKEN`) atomically
   with `0600` owner-only permissions and prunes stale `dsh-tools-<deadPort>` entries left
   behind by crashed processes; `syncMcpBridge()` serializes concurrent starts;
   `registerBridgeMcpConfig()` de-duplicates `(bridge, file)` registrations idempotently
   and `teardownBridgeState()` runs/clears all registered restores once. (test: `test/transport/http-contract-*.test.ts`)
+- When `ctx.userQuestions` is mounted and `askQuestionBridge` is enabled, `dsh-tools-*` executes `ask_user_question` directly against `ctx.userQuestions.ask(...)` (stripping the 120s timed-mode `timeout` parameter) while still enforcing step-route binding (`noStep -> 403`) and `mcpToolAllowlist` (`!allows('ask_user_question') -> 403`). For CLI `-p` (`transport: 'cli'`), `startAskQuestionBridge()` runs an ephemeral loopback `POST /ask-question` server (`127.0.0.1:0`, constant-time 256-bit bearer token, `1 MiB` body cap) and `writeHooksConfig()` writes `<agy home>/.gemini/config/hooks.json` (`0600` owner-only, dead `--pid` pruning, byte-exact restore on teardown, internal `dsh-agy-ask-*` keys excluded from pool customization sync). (test: `test/host/user-questions-bridge.test.ts`, `test/features/ecosystem/ecosystem.test.ts`)
 - **4x Schema & Budget Hardening (`src/host/mcp-schema.ts`, `src/host/bridge.mjs`)**:
-  - Every exported tool carries `_meta: { 'antigravity/alwaysLoad': true }` so `agy` never hides large MCP tools behind on-demand discovery.
-  - Tool definitions are budgeted under `AGY_MCP_SAFE_TOKEN_BUDGET` (18,000 tokens, safely below `agy`'s 20,000-token hard drop ceiling) by stripping metadata and progressively trimming verbose descriptions without dropping any tool. Stage order (issue #215): ① strip `title` → ② `stripNestedDescriptions`：剥离所有**嵌套**节点的 `description`/`title`，保留工具自身描述与顶层 schema 描述，参数的 name/type/enum/`required`/`default` 全部保留——一个 194 工具的 SDK 绝大多数字节都是属性级散文，这一步能找回的预算远多于把所有描述截成残句，且不丢任何工具 → ③ 渐进截断描述（320→32）。锚点：`test/host/mcp-schema.test.ts`。
+  - AGY 1.5.26+ receives every tool admitted by the current step, scope and allowlist with its complete sanitized description and parameter schema. Only mode entry points and compact core tools (`run_code`, `tool_search`, `defer_execute_tool`, `read`, `grep`, `send_message`) request preload (`antigravity/alwaysLoad: true`) by default; all other native, plugin, and external `mcp__*` tools default to AGY native lazy loading (`call_mcp_tool`). Explicit `antigravity/alwaysLoad` metadata overrides the per-tool default.
+  - The **1,500-token** eager preload budget (`DEFAULT_EAGER_MCP_TOKEN_BUDGET`) and the hard **5,400 UTF-8 byte** ceiling for the eager set bound modern `alwaysLoad` declarations. The optional per-tool wire-byte cap applies independently to every AGY version and preserves the complete descriptor after removing its preload request. Mode entry points take precedence over other essential tools. Eager overflow falls back to AGY native lazy loading with its full sanitized schema intact.
+  - AGY below 1.5.26 and unknown versions use the legacy 18,000-token preload budget (`DEFAULT_MCP_TOKEN_BUDGET`). The bridge compresses the tools still marked for preload after the per-tool cap, prunes the largest non-core tools, then falls back to essentials. If essentials overflow, the mode entry points are kept together when they fit. If that fallback is unavailable or over budget, `/tools` returns `503 AGY_MCP_BUDGET_EXCEEDED`. Tests: `test/host/mcp-schema.test.ts`, `test/host/mcp-toolbox.test.ts`, `test/host/mcp-always-load-cap.test.ts`.
   - Regex `pattern` constraints are converted from JS `\uXXXX` / surrogate pairs to Go RE2 `\x{...}`; RE2-incompatible lookarounds/backreferences are downgraded into `description` notes so `agy` never crashes in `"building toolbox"`.
   - `$ref` (with cycle guard), `allOf`, nullable `anyOf`/`oneOf`, `const`, empty `enum`, and item-less arrays are flattened; MCP tool results returning images are forwarded as native MCP `image` + `text` content blocks. (test: `test/host/mcp-schema.test.ts`)
   - **`items` 后置不变式（`enforceArrayItems`）**：`prepareMcpTools()` 在清洗之后再走一遍全树，任何 `type: "array"` 缺 `items` 一律补 `{type:"string"}`。原因：Gemini 对 function declaration 的校验是**整轮**失败——`GenerateContentRequest.tools[0].function_declarations[N].parameters.properties[args].items: missing field` 一条就让整个请求 400，而清洗器会因为 `anyOf` 合并、depth 截断、`$ref` 解析失败等路径漏掉节点。`findArraysMissingItems()` 导出为可审计的检查器。
@@ -114,6 +119,8 @@ so they are gated more strictly than the console routes:
     out-of-root / sensitive absolute paths are rejected **before** calling `existsSync`
     (`isDisallowedAbsoluteTarget`), eliminating both outbound Windows SMB/NTLM credential leaks
     and filesystem existence oracles.
+  - `collectWorkspaceRoots()` includes `config.addDirs`: directories explicitly granted to the agent for work are also valid media/open targets. This does not widen to arbitrary paths; all realpath, sensitive-file and cross-origin guards still apply.
+  - `enhanceMediaLinks` (default `true`) controls client-side interception of local image/video/audio links. When `false`, the scanner injects no preview/play chips and the global click handler delegates to DSH's native file/sidebar flow (issue #344).
   - Sensitive credential files across both `SENSITIVE_PATH_RE` and `SECRET_FILE_RE`
     (`.env`, `.npmrc`, `*.pem`, `*.key`, `antigravity-oauth-token`, `.primary-credential.json`,
     `.ssh`, `Keychains`, `key4.db`) are unconditionally blocked (`403`).
@@ -163,6 +170,8 @@ so they are gated more strictly than the console routes:
 - **A rejected exit_plan_mode is decisive**: if the trailing message contains
   `exit_plan_mode is only available in plan mode`, the session is not planning — this
   is the self-correction that stops a false positive from locking a session forever.
+- **Stable active plan mode is `{ active:true, pending:false }` (issue #319)**：`resolveSessionPlanMode()` 必须返回 `pending || active`，不能把 `pending:false` 当作关闭。否则宿主 UI 显示计划模式，插件却按配置的 `skip` 启动 agy。
+- **ACP plan mode is a fail-closed safety contract (issue #319)**: if `session/set_mode` cannot apply `plan`, `applyAcpSessionConfig()` throws before `session/prompt`. The plugin must never continue in an unknown or writable ACP mode while the host displays Plan Mode.
 
 ## agy protobuf step parser (`src/runtime/agy/db/extract.ts`, issue #116)
 
@@ -203,7 +212,13 @@ so they are gated more strictly than the console routes:
   - 两个端点必须共用同一路由：只给 `/call` 路由、`/tools` 不路由，会让**注册在 preset 内的工具**（`present`、`todo_write`、`job_*`、`schedule_*`、`office_*`）在列表里完全消失，即使已加入 `mcpToolAllowlist`——调用能成功、列表却看不见，属于最难排查的一类不一致（issue #150）。
   - 仅当宿主未接入步骤解析器（`resolveStep`）时才回落到 `X-DSH-Session` → agent；已接入却无匹配步骤时目录为空，不回落。回落规则只有一处（`resolveSessionAgent()`）：先按原值查（裸子会话 key 不得改写），查不到且未带 `session-` 前缀时再试一次前缀形式。
 - 启用反向桥的 ACP 会话按路由使用独立的进程。步骤结束后，两端停止接受工具请求，直到宿主为该会话绑定新的有效步骤。
+- `mcpConfigScope: acp` 使用 `dsh-tools-<port>-<12hex>` 作为会话专属服务名，避免同账号的并发会话共享工具描述缓存。工具名压缩、模型路由提示和审批都使用该名称及 64 字符上限。全局和工作区注册沿用 `dsh-tools-<port>`。缺失或无效的服务名头按 12 位会话名预留长度。ACP 会话确认关闭或进程退出后清理该会话的缓存，保留其他使用者仍持有的缓存。桥关闭时清理本端口在注册目录及已用 ACP 账号目录中的缓存，启动时只清扫能够独占绑定对应回环端口的旧缓存。
 - **步骤工具集的跨版本字段名**：`system-prompt/assemble` 在 DSH 0.2.2 给的是 `toolSet`（`ResolvedToolSet`，带 `view(scope)`），0.2.3 改名为 `toolStep`（`ToolStep`，带 `declarations`）。`BridgeSteps.capture()` 必须两种都认，`tools.execute()` 的载荷也要同时带上 `toolSet` 与 `toolStep`（各自版本读自己那个字段）——只认旧字段时 capture 静默不存、步骤永不绑定、agy 进程拿不到 `DSH_MCP_ROUTE`、`/tools` 永远返回空列表（issue #260）。从 `toolStep` 适配出的 `view(scope)` 必须继续拒绝非本 agent 的 scope，不得因为改名而放宽准入边界。测试：`test/host/mcp-bridge-toolstep.test.ts`。
+- **步骤租约跨回放切口必须连续绑定，且「干净接管」不得杀掉在途调用（PR #277 / issue #282）**：`agy_tool` 镜像回放期间 recording 仍存活，租约通过 `hold(rec.whenSettled())` 保持路由，直到 recording settle、回合 abort 或下一步原子接管（先 `active.set(token, step)` 再释放旧租约）。接管时**只有准入工具集真正变化才 abort 旧步骤的 `stop`**——旧 `stop` 同时驱动在途 `/call` 的执行信号，干净接管下 abort 会掐断已开始的 MCP 调用（用户与 HTTP 客户端都没取消）。租约释放分两种：`keepStepAlive`（干净接管，旧 step 的 `stop` 不 abort，仅由 `assembly.signal` 兜底）与普通释放（回合结束/收窄，abort）。
+- **准入工具集要按「名字快照」比较，不能按对象身份（issue #282）**：DSH 0.2.2 每个 `preStep` 都传新的 `ResolvedToolSet`，0.2.3 每步重包 `toolStep`；`capture()` 必须在 toolSet 仍打开时快照 `admittedNames`（排序）并以此比较，否则每个续接步骤都会误吊销租约。
+- **DSH 0.2.2 的 `toolSet.dispose()` 窗口必须读作瞬态 `no-step-binding`（issue #282）**：`step/end` 会先 dispose toolSet，下一个 `preStep` 才 capture 新集合；这期间 `BridgeSteps.resolve()` 若仍返回旧 step，`/tools` 会给出 `[run_code]` 却没有 `reason: no-step-binding`，`bridge.mjs` 因此跳过 `/tools/wait` 并报 `unknown tool`。`resolve()` 对「无 `toolStep` 且快照非空但 `view(agent)` 为空」的步骤返回 `undefined`，让客户端在 `/tools/wait` 上等重新绑定。锚点：`test/host/mcp-bridge-replay-lease.test.ts`（含在途 `/call` 跨接管完成的端到端用例）。
+- `/tools` 的成功响应始终包含当前 `epoch`。若 stdio 的 `tools/list` 曾观察到 `no-step-binding`，首次绑定后发送 `notifications/tools/list_changed`，即使旧的空目录响应晚于 `/tools/wait` 首次拿到绑定后的 epoch，空响应也会触发一次即时核对。测试：`test/host/mcp-bridge-tools-changed.test.ts`。
+- `/tools`、`/tools/version`、`/tools/wait` 和 `/call` 的等待都使用请求的原始 route。步骤绑定与结束仅唤醒同一路由和关联的 ACP 进程监听者，配置和版本变更才会唤醒全部会话。长轮询总上限为 512，每个 route（含空路由）上限为 8。桥接保留最多 1,024 条路由 epoch，优先淘汰最久未使用且没有活跃等待者的条目。被淘汰路由的下一次请求会看到更新的 epoch，从而重新核对工具列表。
 - 测试见 `test/host/mcp-bridge-registry-and-agent.test.ts` 与 `test/features/acp/acp-pool-idle.test.ts`。
 
 ## `--mode auto`、`--sandbox` 与斜杠命令写入边界
@@ -230,3 +245,9 @@ Windows 的 `explorer.exe /select,<路径>` 对**不存在的路径不报错**�
 - `executeOpenInSystem()` 必须先 `existsSync(targetPath)`，缺失就直接返回 `{ ok:false, error:'target does not exist: …' }`，绝不下发打开请求。
 - 打开器（`spawnDetachedOpener`）必须可通过参数注入：测试只能用假打开器，**不得**在开发者机器上真的启动 Explorer/Finder/xdg-open（历史测试因为临时目录在 `finally` 被删，导致每次跑测试都会弹出窗口）。
 - 锚点：`test/transport/media-route.test.ts`（缺失目标不下发、注入假打开器）。
+
+## ACP 审批委派与 CloudCode 端点覆盖（2026-12-05）
+
+- **`mcpUseHostToolPolicy`（默认 false）**：仅在 `mcpBridge && mcpConfigScope === 'acp' && mcpBridgeScope === 'host-only'` 时生效；对当前存活且未中止的 step、匹配的 session、以及 `step.toolSet.view(agent)` 中真实声明的 5 个 DSH 原生子代理工具，向 agy 返回一次 `allow_once`，把执行授权交给 DSH executor（其工具守卫、审批策略与沙箱仍是权威）。文件/终端/第三方 MCP 工具仍走原 ACP 审批路径。拒绝会被归因到对应工具卡并保留原始 AGY 错误。
+- **`cloudCodeUrl`（默认空）**：作为 `CLOUD_CODE_URL` 注入 agy 子进程（模型流量，含 oneshot），用于把请求指向 bili 等兼容端点。空值**不删除**启动环境已有的 `CLOUD_CODE_URL`（那是文档化的透传用法）；quota 探测不注入该变量，避免把配额读取也重定向。`/agy doctor` 会打印生效端点（凭据脱敏）。
+- 锚点：`test/features/acp/host-tool-approval.test.ts`、`test/features/acp/session-mcp.test.ts`、`test/runtime/account-env.test.ts`。

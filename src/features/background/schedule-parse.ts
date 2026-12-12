@@ -1,9 +1,10 @@
 // Pure extraction and formatting helpers for post-turn background wakeups.
 import type { Message } from '@deepseek-ai/dsh-llm'
-import type { ReadableRecordingLike } from '../../common/background-types.ts'
+import type { ReadableRecordingLike, ResolvedBackgroundWork } from '../../common/background-types.ts'
 import type { AgyEvent } from '../../common/types.ts'
 import { isAgyLinkNoticeSource } from '../../common/agy-link-source.ts'
 import { pick, unwrapMcpTool } from '../../provider/mirror/args.ts'
+import { parseBackgroundHandoff } from './handoff-parse.ts'
 
 const BACKGROUND_TOOL_NAMES = new Set([
   'run_command',
@@ -15,6 +16,7 @@ const BACKGROUND_TOOL_NAMES = new Set([
   'invoke_subagent',
   'run_workflow',
   'swarm',
+  'swarm_wait',
 ])
 
 export interface PendingScheduleSignal {
@@ -118,7 +120,6 @@ function isFailedState(state: string | undefined, rawStatus: string | undefined)
   )
 }
 
-const BACKGROUND_HANDOFF_RE = /running as a background task|background task with task id:/i
 const TASK_FINISHED_RE = /(?:finished with (?:result|status)|exited with code \d+|\[exit code \d+\])/i
 
 function normalizeTaskToken(raw: string): string {
@@ -126,8 +127,15 @@ function normalizeTaskToken(raw: string): string {
   return m?.[1]?.toLowerCase() ?? raw.trim().toLowerCase()
 }
 
-function isDetachedBackgroundCall(name: string, input: Record<string, unknown>, output: string): boolean {
-  if (BACKGROUND_HANDOFF_RE.test(output)) return true
+function isDetachedBackgroundCall(
+  name: string,
+  input: Record<string, unknown>,
+  output: string,
+  conversationId?: string,
+): boolean {
+  if (BACKGROUND_TOOL_NAMES.has(name) && parseBackgroundHandoff(output, conversationId) !== null) return true
+  if (name === 'swarm_wait') return true
+  if (name === 'swarm' && (pick(input, 'action', 'Action') ?? '').toLowerCase() === 'add') return true
   if (BACKGROUND_TOOL_NAMES.has(name) && boolArg(input, 'IsDaemon', 'is_daemon', 'run_in_background', 'background')) {
     return true
   }
@@ -135,11 +143,18 @@ function isDetachedBackgroundCall(name: string, input: Record<string, unknown>, 
 }
 
 /** Cheap pre-filter: could this call plausibly start a background job? */
-function hasBackgroundTaskHint(input: Record<string, unknown>, ev: Extract<AgyEvent, { kind: 'step' }>): boolean {
+function hasBackgroundTaskHint(
+  input: Record<string, unknown>,
+  ev: Extract<AgyEvent, { kind: 'step' }>,
+  conversationId?: string,
+): boolean {
   if (typeof input.bgTaskId === 'string') return true
   if (boolArg(input, 'IsDaemon', 'is_daemon', 'run_in_background', 'background')) return true
   const text = typeof ev.tool?.output === 'string' ? ev.tool.output : ev.text
-  if (BACKGROUND_HANDOFF_RE.test(text) || /\b(task-\d+)\b/i.test(text)) return true
+  if (!isStillLive(ev.state, ev.rawStatus)) {
+    return parseBackgroundHandoff(text, conversationId) !== null
+  }
+  if (parseBackgroundHandoff(text, conversationId) !== null || /\b(task-\d+)\b/i.test(text)) return true
   try {
     return /\b(task-\d+)\b/i.test(JSON.stringify(input))
   } catch {
@@ -156,6 +171,8 @@ export function isBackgroundWakeupNotice(msg: Message | undefined): boolean {
 export function extractAttemptBackgroundSignals(
   rec: ReadableRecordingLike,
   now = Date.now(),
+  resolved?: ResolvedBackgroundWork,
+  conversationId?: string,
 ): ExtractedBackgroundSignals {
   const schedules: PendingScheduleSignal[] = []
   const backgroundTools: PendingBackgroundToolSignal[] = []
@@ -192,6 +209,21 @@ export function extractAttemptBackgroundSignals(
         killedAt.set(normalizeTaskToken(taskId), i)
       }
       continue
+    }
+
+    if (name === 'swarm') {
+      const action = (pick(input, 'action', 'Action') ?? '').toLowerCase()
+      if (action === 'kill') {
+        const workerName = pick(input, 'name', 'Name')
+        if (workerName && !isFailedState(ev.state, ev.rawStatus)) {
+          const lower = normalizeTaskToken(workerName)
+          if (lower !== '') {
+            killedAt.set(lower, i)
+            if (!lower.startsWith('swarm:')) killedAt.set(`swarm:${lower}`, i)
+          }
+        }
+        continue
+      }
     }
 
     if (name === 'schedule') {
@@ -249,7 +281,7 @@ export function extractAttemptBackgroundSignals(
 
     // Remember the LAST event of every tool call: its final state decides
     // whether the call was a background job still running when the turn ended.
-    if (BACKGROUND_TOOL_NAMES.has(name) || hasBackgroundTaskHint(input, ev)) {
+    if (BACKGROUND_TOOL_NAMES.has(name) || hasBackgroundTaskHint(input, ev, conversationId)) {
       const prev = toolCalls.get(ev.stepKey)
       toolCalls.set(ev.stepKey, { index: prev?.index ?? i, toolName: unwrapped.tool, name, input, event: ev })
     }
@@ -257,6 +289,7 @@ export function extractAttemptBackgroundSignals(
 
   const finishedInTurn = (taskId: string, afterIndex: number): boolean => {
     const token = normalizeTaskToken(taskId)
+    if (resolved?.tasks?.has(token)) return true
     const killIdx = killedAt.get(token)
     if (killIdx !== undefined && killIdx > afterIndex) return true
     for (let j = afterIndex + 1; j < rec.length; j++) {
@@ -277,12 +310,34 @@ export function extractAttemptBackgroundSignals(
     if (isFailedState(call.event.state, call.event.rawStatus)) continue
     const output = typeof call.event.tool?.output === 'string' ? call.event.tool.output : call.event.text
     const stillLive = isStillLive(call.event.state, call.event.rawStatus)
-    const detached = !stillLive && isDetachedBackgroundCall(call.name, call.input, output)
+    const detached = !stillLive && isDetachedBackgroundCall(call.name, call.input, output, conversationId)
     if (!stillLive && !detached) continue
-    const taskMatch = /\b(task-\d+)\b/i.exec(output) ?? /\b(task-\d+)\b/i.exec(JSON.stringify(call.input))
-    const taskId = taskMatch?.[1] ?? (typeof call.input.bgTaskId === 'string' ? call.input.bgTaskId : undefined)
+    const handoff = parseBackgroundHandoff(output, conversationId)
+    const fallbackTaskMatch =
+      stillLive || boolArg(call.input, 'IsDaemon', 'is_daemon', 'run_in_background', 'background')
+        ? (/\b(task-\d+)\b/i.exec(output) ?? /\b(task-\d+)\b/i.exec(JSON.stringify(call.input)))
+        : undefined
+    const swarmWorker =
+      call.name === 'swarm' && (pick(call.input, 'action', 'Action') ?? '').toLowerCase() === 'add'
+        ? pick(call.input, 'name', 'Name')
+        : undefined
+    const taskId =
+      handoff?.taskToken ??
+      fallbackTaskMatch?.[1] ??
+      (typeof call.input.bgTaskId === 'string'
+        ? call.input.bgTaskId
+        : swarmWorker ? `swarm:${swarmWorker.trim().toLowerCase()}` : undefined)
     if (!BACKGROUND_TOOL_NAMES.has(call.name) && taskId === undefined && !detached) continue
     if (taskId !== undefined && finishedInTurn(taskId, call.index)) continue
+    if (call.name === 'swarm_wait' && resolved?.swarms?.has('swarm_wait')) continue
+    if (taskId !== undefined && taskId.toLowerCase().startsWith('swarm:') && resolved?.swarms?.has(taskId.toLowerCase())) continue
+    if (call.name === 'invoke_subagent' && resolved?.subagents) {
+      const m =
+        /["']?conversation(?:Id|_id)["']?\s*[:=]\s*["']([A-Za-z0-9_-]{4,64})["']/i.exec(output) ??
+        /\bconversationId:\s*([A-Za-z0-9_-]{4,64})/i.exec(output)
+      const subId = m?.[1]
+      if (subId && resolved.subagents.has(subId)) continue
+    }
     const cmd = pick(call.input, 'CommandLine', 'command_line', 'command', 'cmd', 'Role', 'role', 'Description', 'description')
     backgroundTools.push({
       stepKey: call.event.stepKey,
@@ -294,6 +349,7 @@ export function extractAttemptBackgroundSignals(
   }
 
   for (const cand of scheduleCandidates) {
+    if (resolved?.schedules?.has(cand.item.stepKey)) continue
     const elapsed = Math.max(0, now - cand.ts)
     let sawSubstantialLaterWork = false
     for (let j = cand.index + 1; j < rec.length; j++) {
@@ -331,8 +387,14 @@ export function matchesTimerCondition(condition: string, sender: string | undefi
   if (cond.toLowerCase() === 'any') return true
   if (!sender) return false
   const normSender = sender.trim().toLowerCase()
+  if (normSender === '') return false
   const normCond = cond.toLowerCase()
-  return normSender === normCond || normSender.endsWith('/' + normCond) || normSender.includes(normCond)
+  return (
+    normSender === normCond ||
+    normSender.endsWith('/' + normCond) ||
+    normCond.endsWith('/' + normSender) ||
+    normSender.includes(normCond)
+  )
 }
 
 export function buildWakeupMessageText(items: readonly WakeNoticeItem[]): { summary: string; text: string } {

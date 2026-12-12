@@ -71,22 +71,39 @@ Google Cloud Code / Antigravity 风控网关会联合校验 TLS 指纹（Go `cry
 - **摘要被拒时没有可匹配的桶**：免费账号的 `retrieveUserQuotaSummary` 恒 403 PERMISSION_DENIED，`familyQuotas` 为空，于是旧 fallback 把**周读数写进了 5 小时行** —— 屏幕上就是「5 小时额度 100% · 周额度（空白）· 重置 11/30 22:46」外加一个 Pro 徽章，四者描述的都是账号根本没有的桶（实测 2026-11-23/24，主账号）。
 - **规则**：`ingestModelCatalog` 在「该族没有摘要行」时，若读数按上述判据是周窗口，就只写 `weeklyFraction`/`weeklyResetTime`，5 小时槽位保持「未知」；有真 5 小时读数（<6h）才写 5 小时行。摘要权威时行为不变（按 `sameQuotaWindow` 匹配）。
 - **已落盘的错行必须能自愈**：`undoWeeklyInFiveHourSlot()` 把「5 小时行里装着周窗口、且周行缺失或与该窗口同一时刻」的行搬回周行。否则 `mergeFallbackFamilyQuota` 会用它当「last-known-good」把错误和旧时间戳一起永久冻住（面板上的「数据停留在 …」正是这么来的）。
+- **同一窗口的配额分数只降不升（issue #327）**：`agy /usage` 在后台刷新被 print 模式退出取消时可能返回缓存旧值，解析层却会重新盖上 `updatedAt`。CLI 配额持久化前必须经 `keepDrainedWindows()`：reset 边界不变时保留较低的 5h `remainingFraction` 与周 `weeklyFraction`；新 reset 边界、更低传入值或无旧行正常接受。窗口内真实恢复/升级与既有周窗口规则一样等到下次 reset 才体现。
 - **套餐徽章必须与卡片一致**：`isStalePlanTier('pro', ev, quotaUnavailable)` —— 账号处于 `no_summary_access` 且**没有任何 5h 证据**时，持久化的 `pro` 与证据矛盾，按 Free 呈现。有 5h 读数的付费账号不受瞬时拒绝影响（`has5h` 仍成立）。
 
-### Pro / Ultra 判别：配额不区分支档，权威来源为 `agy acp` `_meta.antigravity.tier`（2026-11-24 / 2026-11-29）
+### 订阅档位判别（Free / Plus / Pro Trial / Pro / Ultra / Enterprise）：权威来源为 `agy acp` `_meta.antigravity.tier`（2026-11-24 / 2026-11-29 / 2026-12-07）
 
 实测结论（agy 1.5.15–1.5.18）：
 
 - **所有付费账号的 Gemini 组 description 都枚举 `… Gemini 4 Argon …`**，且 `groups` 里没有独立的 Argon 组；所有账号的模型目录也都列出 argon 模型。于是「description 含 argon / 目录含 argon 模型 ⇒ Ultra（折叠共享池）」这条判据对 **Pro 与 Ultra 同样为真**，把 6 个 Pro 账号全部标成了 Ultra（用户报告：「我大多数都是 pro」）。
-- `/usage` 的 JSON 与 REST 配额接口仍不含任何 tier 字段；本机也没有持久化的用户档位（`jetski_state.pbtxt` 只有 onboarding 状态）。
+- `/usage` 的 JSON 与 REST 配额接口仍不含任何 tier 字段；且 **Free** 与 **Plus** 的 `/usage` 返回完全一致（均为周配额、`Gemini 4 Hydrogen`、无 3P 分组），**Pro · Trial** 亦仅有 `Gemini 4 Hydrogen`、无 3P 分组；本机也没有持久化的用户档位（`jetski_state.pbtxt` 只有 onboarding 状态）。
 - `loadCodeAssist`（cloudcode-pa）在外部直调或缺少 scope 时不能作为节点侧依据，且消费级凭据的 `:fetchLicenses` 在直连时返回 403/404，**绝不在 Node.js 侧直调 `loadCodeAssist` / `fetchLicenses`**。
-- **权威来源（2026-11-29 实测 agy 1.5.18）**：官方 `agy acp` 二进制在 `initialize` 声明 `agentCapabilities._meta.antigravity.tier: true`，并在 `session/new`、`session/resume`、`session/load` 响应中直接返回 `_meta.antigravity.tier`（含 Google Family Group 共享的 Ultra 账号 `q98` → `{"id":"g1-ultra-tier","name":"Google AI Ultra"}`；普通 Pro 账号 `god` → `{"id":"g1-pro-tier","name":"Google AI Pro"}`）。
-- **零风险采集与持久化规则**：
+- **权威来源（实测 agy 1.5.18）**：官方 `agy acp` 二进制在 `initialize` 声明 `agentCapabilities._meta.antigravity.tier: true`，并在 `session/new`、`session/resume`、`session/load` 响应中直接返回 `_meta.antigravity.tier`：`parseAcpPlanTier()` 映射为：
+  - `g1-ultra-tier` / `Google AI Ultra` → `'ultra'`
+  - `g1-pro-tier` / `Google AI Pro` → `'pro'`
+  - `g1-pro-tier` + `name`（或 `id`）含 `Trial`（如 `Google AI Pro · Trial`）→ `'pro-trial'`
+  - `g1-plus-tier`（即使 `name` 为 `Antigravity Starter Quota`）→ `'plus'`
+  - `free-tier` / `legacy` → `'free'`
+  - `enterprise` / `business` / `workspace` / `paygo` / `gcp-*` → `'enterprise'`
+- **零风险采集、陈旧 3P 清理与持久化规则**：
   1. **被动零成本采集**：`AcpProcess.openSession()` 从每次 `session/new` / `session/resume` / `session/load` 响应中解析 `parseAcpPlanTier(r)`；在 `runAcpAttempt()` 通过 Gate 2 身份核验（`assertIdentity`）后，写入 `pool.setAccountPlanTier(account.id, tier, 'acp')`，记录 `planTierSource: 'acp'`。
-  2. **主动 ACP 探针（`src/host/agy-acp-tier.ts`）**：`readAgyAcpPlanTier()` 遵循与 `/usage` 相同的 SSH 隔离 / Windows 凭据槽锁门控（绝不调用 ACP `authenticate`，绝不弹浏览器），仅经 `initialize` → `session/list` → `session/resume`（无可用会话时回退 `session/new`）→ `session/close` 获取 `_meta.antigravity.tier`。在 `/usage` 之后**串行**触发，触发条件为：用户手动点击「同步」（`force = true`）**或**付费账号首次校验（`account.planTierSource !== 'acp' && cliTier === 'pro'`，且未设置 `planTierOverride`）。
-  3. **防误判与防覆盖不变量**：无 `planTierSource === 'acp'` 佐证的历史持久化 `planTier: 'ultra'` 仍由 `isStalePlanTier()` 判为过期并重算回 `'pro'`（保留原防伪规则）；一旦 `planTierSource === 'acp'` 落地，常规配额轮询的保守 `'pro'` 推断（`resolvePlanTierMutation(..., 'inferred')`）不得将其降级，多宿主并发写入时 `PoolStore.persist()` 三方合并同步采纳更新的 `'acp'` 档位；账号被外部换号重登（`resetAccountIdentity`）或明确降级为免费版（`no_summary_access` 且无 5h 证据）时清除 `planTierSource`。
-- **用户手动指定档位**（`planTierOverride` + `/agy plan <id|alias> <pro|ultra|free|enterprise|auto>`，`src/host/commands/pool.ts`）仍拥有最高优先级，不受自动推断与 ACP 探测覆盖。
-- 锚点：`test/domain/plan-tier-and-duplicates.test.ts`、`test/features/acp/acp-plan-tier.test.ts`、`test/features/quota/quota-weekly-window-filing.test.ts`。
+  2. **主动 ACP 探针与负缓存（`src/host/agy-acp-tier.ts`、`src/host/plan-tier-reverify.ts`）**：`readAgyAcpPlanTier()` 遵循与 `/usage` 相同的 SSH 隔离 / Windows 凭据槽锁门控（绝不调用 ACP `authenticate`，绝不弹浏览器），仅经 `initialize` → `session/list` → `session/resume`（无可用会话时回退 `session/new`）→ `session/close` 获取 `_meta.antigravity.tier`。在 `/usage` 之后**串行**触发，触发条件为（未设置 `planTierOverride` 时）：
+     - 用户手动点击「同步」（`force = true`，绕过负缓存）；
+     - 尚未做过 ACP 校验的账号（`account.planTierSource !== 'acp' && cliTier !== undefined`，首次校验区分 Free / Plus / Pro Trial / Pro / Ultra）；
+     - 起步档（`free`/`plus`）与付费档之间发生升降级信号（`tierUpgradedFromStarter` / `tierDowngradedFromPaid`）；
+     - 历史版本已持久化为 ACP `'pro'` 但 `/usage` 呈 Hydrogen-only 且无 `anthropic` 组的账号执行**进程内一次性复核**（及时将旧 `Pro Trial` 从 `pro` 迁移为 `pro-trial`，无需等满 24h）；
+     - 已 ACP 校验账号到达 24h 复核窗口（`ACP_TIER_REVERIFY_MS`）。
+     - **失败负缓存**：仅当实际拉起 `agy acp` 探针并返回 `null`（网络/超时/无字段）时，经 `onProbeFailed` 按账号写入 `ACP_TIER_FAIL_RETRY_MS`（6 小时）负缓存——门控跳过、凭据槽锁竞争或缺失二进制绝不触发 6 小时抑制；若 `initialize` 缺少 `agentCapabilities._meta.antigravity.tier: true`，按 CLI 二进制/版本能力键写入 24 小时能力级负缓存。后台轮询在负缓存窗口内跳过探测，绝不每小时重复拉起失败子进程；手动同步（`force = true`）绕过负缓存，探测成功（`markVerified`）立即同时清除该账号失败负缓存与对应能力级负缓存。
+  3. **陈旧 `anthropic` 清理与按新鲜度裁决**：
+     - **REST 路径**：以显式、完整（每组均含非空 `buckets`）且可识别的权威 `summary.groups` 为事实源（`summaryAuthoritativelyOmitsAnthropic(summary, summaryGroups)`）。当 `thirdPartyFamiliesForGroup()` 给出非空显式成员列表时以该列表为唯一准绳（绝不用通用 `3p-*` bucket 标记覆盖 GPT-only 成员列表）；仅在组元数据无族信息时回退检查显式 `claude`/`anthropic` bucket 标记。当且仅当权威 `summary.groups` 全部完整可识别且不含 `anthropic` 时，`refreshAccountQuotaPipeline()` 同步删除模型回退合成的 `familyQuotas.anthropic` 并调用 `clearQuotaFamily(account.id, 'anthropic')`；摘要失败/缺失（`summary: null`）、空桶组、旧版顶层 `summary.buckets` 合成组或未识别分组分类均保留既有 `anthropic` 缓存。
+     - **CLI 路径**：仅当 `/usage` 为完整结构化 JSON 快照（`authoritative !== false`、存在带非空 `description` 的 `google` 组且每个组均含桶）且省略 `anthropic` 时才清理陈旧 `anthropic` 行；纯文本表回退或残缺/截断快照必须保留原 `anthropic` 缓存，避免误判无 Claude 能力或触发 ACP 会话轮换。降级 ACP 探针通过显式 `downgradeHandled` 边沿状态控制（付费 `/usage` 重新复位、ACP 确认仍属付费档后置位），避免同周期反复探测。
+     - 无 `groups` 时（如 `resolveAccountPlanTier()` 仅读持久化 `acc.quotas`），`collectPlanTierEvidence()` **按 `updatedAt` 新鲜度裁决**：严格更旧的兄弟族行（`sibling.updatedAt < google.updatedAt`）被忽略（防止降级前残留 `anthropic` 把周配额 `google` 翻回 `pro`）；严格更新的兄弟族行（`sibling.updatedAt > google.updatedAt`）以及同时间戳（含双方缺省 `updatedAt` 的旧数据）中真实活跃/带 `resetTime` 的兄弟族 5h 行仍纳入证据（仅忽略无 `resetTime` 的 `100%` 占位行）。
+  4. **防误判与防覆盖不变量**：无 `planTierSource === 'acp'` 佐证的历史持久化 `planTier: 'ultra'` 仍由 `isStalePlanTier()` 判为过期并重算回 `'pro'`（保留原防伪规则）；一旦 `planTierSource === 'acp'` 落地，常规配额轮询的保守 `'pro'`/`'free'` 推断（`resolvePlanTierMutation(..., 'inferred')`）不得在缺少 `no_summary_access`（或明确 `allowDowngrade`）时降级或抹除 `planTierSource`——尤其 ACP `'plus'` 与 Free 共享周配额形态，仅可被 ACP 响应或 `no_summary_access` 降级为 `'free'`（且只读 `isStalePlanTier('plus')` 与写入端保持一致，遇到 `no_summary_access` 时同样判为过期回落 `'free'`）；ACP `'pro-trial'` 同样免受保守 `'pro'` 推断覆盖。多宿主并发写入时 `PoolStore.persist()` 三方合并同步采纳更新的 `'acp'` 档位；账号被外部换号重登（`resetAccountIdentity`）或明确降级为免费版（`no_summary_access` 且无 5h 证据）时清除 `planTierSource`。此外，CLI `/usage` 与摘要 `groups[]` 中的 5h 桶仅剔除 Unix 纪元零值哨兵（`1970-01-01`，#143），绝不把闲置付费账号满血 5h（`100%`、约 5h 后重置）误判成 Free 占位符；无 `groups` 的纯快照占位判定（`isUnmetered5hPlaceholder`）必须锚定 `updatedAt`（缺省时回退 `now`），防止随时间推移从 Free 漂移回 Pro 再被轮询打回。
+- **用户手动指定档位**（`planTierOverride` + `/agy plan <id|alias> <pro|pro-trial|plus|ultra|free|enterprise|auto>`，`src/host/commands/pool.ts`）仍拥有最高优先级，不受自动推断与 ACP 探测覆盖。
+- 锚点：`test/domain/plan-tier-and-duplicates.test.ts`、`test/features/acp/acp-plan-tier.test.ts`、`test/features/quota/plan-tier-reverify.test.ts`、`test/features/quota/quota-weekly-window-filing.test.ts`。
 
 ## 3. Proto3 零值省略与耗尽态解析
 
@@ -103,10 +120,14 @@ Google Cloud Code PA 使用 Proto3 JSON 序列化：当配额耗尽（`remaining
    - `orderByExpiry()` 对处于 `QUOTA_WINDOW_MATCH_TOLERANCE_MS`（5 分钟）内的同周期重置时间视为同一批次，在同批次内优先选择**零异常计数（`authStrikes=0` 且无连续失败）且配额时间盈余比（`remainingFraction - timeRemainingFraction`）更高**的账号，避免被秒级重置时间戳抖动误导去消耗濒临见底的账号。
 2. **`TOS_VIOLATION` 终态识别与防级联传染熔断**：
    - 同时在 CLI 输出流（如 `[warning] This service has been disabled in this account for violation of Terms of Service`）与 HTTP 错误体中识别 `TOS_VIOLATION`（提取 `appeal_url`）和 `VALIDATION_REQUIRED`（提取 `validation_url`）。
+   - **判定模式单一来源（`src/common/upstream-refusal.ts`）**：`UPSTREAM_TOS_RE` / `UPSTREAM_VALIDATION_RE` 与 `detectUpstreamRefusal()`（TOS 优先——终态封禁绝不被同一响应里的 "verify your account" 降级为可恢复挑战）是全库唯一允许书写这两种拒答正则的位置。`isTerminalAuthError` / `isValidationRequiredAuthError`（`pool-health.ts`）、`looksLikeTosViolation` / `looksLikeValidationRequired`（`types/diagnostics.ts`）、`isAuthoritativeAuthError`（`types/failures.ts`）、预热探针 `classifyProbe` 与 `describeWarmupError` 全部委托它，验证短语集对所有消费者一致（`VALIDATION_REQUIRED` / `verify your account` / `account verification required`）。`QuotaUnavailableReason` 与 `QuotaSummaryFailure.kind` 直接复用 `UpstreamRefusalKind`，原因 id 与模式不会漂移。**策略差异保留、不合并**：`looksLikeTosViolation` 的账单排除只属于 CLI 文本策略；`describeWarmupError` 仍把 `service has been disabled in this account` 无排除地视为终态——这是已知分歧，由 `test/common/upstream-refusal.test.ts`（脱敏后的真实错误形态 fixtures + 各消费者判定矩阵）钉住，改动必须单独立项并带预热回归测试。任何逃逸到其他文件的新拒答正则由该测试的 single-home 守卫拒绝。
+   - 提取与展示契约（`src/common/action-url.ts`）：优先提取 `validation_url` / `appeal_url` 与 `accounts.google.com` / `forms.gle` 链接，不误取 `support.google.com` 帮助链接；`provider/failure.ts` 不因 300 字符摘要截断 `validation_url` / `appeal_url`；每次配额刷新拿到新的挑战链接（`plt`）时同步刷新 `account.authError`（而 `AccountsPanel` 亦优先采用最新 `quotaUnavailable.actionUrl`）；渲染指向 `accounts.google.com` 且存在 `acc.email` 时，自动将空 `authuser` 参数绑定为 `acc.email` 并提供一键复制链接按钮。
    - 一旦某轮请求命中 `TOS_VIOLATION`，立即将该账号标记为终态隔离，且**本轮立即终止自动跨号重放（不消耗 failover 预算去连坐池内其余健康账号）**，向用户明确提示封禁原因与申诉链接。
 3. **同模型族严格单一活跃账号锁死（防同出口多号并发与乒乓切号）**：
    - 账号池仅保留顺序耗尽模式（`mode: 'sequential'`），永久移除违反防封原则的 `round-robin` 调度模式；`PoolStore.load()` 与 `/pool/mode` 将历史残留值统一折叠为 `sequential`。
    - 同一个配额族（含 `argonSharesGoogleGroup(acc)` 共享组下的 `google` ↔ `argon`）在同一时刻全池严格只使用一个活跃账号（`activeAccountIds[family]`）；只有不可用或明确不支持当前请求模型时才按顺序轮换；`effectiveFamilyQuota()` 为所有配额门控、排序与展示的唯一真相源，`orderByExpiry()` 使用离散 5 分钟桶键与 `authStrikes` 惩罚确保严格弱序（传递性）。
+   - **未单独钉选的次级模型族优先跟随当前 `google` 锚点账号（`resolveGoogleAnchorAccountId`）**：当用户切换模型（如 Gemini → Claude / GPT-OSS）且对应次级族尚未钉选或刚失效时，优先沿用当前活跃的 `google` 账号（`activeAccountIds.google` / `lastActiveAccountId` / `google` 候选），仅在该账号对该族不可用或不支持（`accountHasFamilyAccess` 为假）时才回退 `orderCandidates` 跨号轮换，避免切模型无故跳号。
+   - **账号级「设为当前」与按族独立漂移共存**：`setActiveAccount(id, 'google')`（Gemini 行「设为当前」或 `/agy use <acc>` 不带族参数）同步钉选该账号上所有当前可用且有权限的模型族（冷却或不支持的族跳过不覆盖）；显式指定非 `google` 族的 `setActiveAccount(id, family)` 仍严格局部生效，任一模型族触发冷却/耗尽仍可单独漂移至其他账号而不强行拖走健康族。
    - 禁止 `stickyAccount()` 越过当前族活跃账号复活已轮换走的旧账号（旧账号 5h 配额恢复后必须留在待命池，直到新活跃号耗尽才轮换），禁止 `isInNarrowestTier` 在同族内按模型能力拆号；除跨模型族与生图单请求局部轮换（`quotaModel` + `findAccount`）外，严禁同代理出口下同族多号同时运行；单模型 429（`modelScoped`）仅写 `recordModelFailure`，不移动族粘性指针。
 4. **上游 Prompt WAF 瞬时裸 429 与 `VALIDATION_REQUIRED` 防护**：
    - 当账号缓存额度健康（`> 50%`），而请求在极短时间内返回无 `resetTime` 的裸 429（或 ≤30s 瞬时突发限流），不对其施加长冷却并避免无意义轮转污染全池账号。
@@ -300,3 +321,21 @@ agy 1.5.x 的 `session/update`（`usage_update`）**只带 `{ used, size }`**—
 - 契约：每个账号维护 `cliUsageSkipUntil`；`readAgyUsage` 返回 `null`（超时/失败）后，**10 分钟内**跳过 CLI 直接走 REST（`CLI_USAGE_TIMEOUT_RETRY_MS`）。一次超时之后，后续同步 ~1-2s。
 - 不要把超时预算调大来「修」慢：探针没有返回，加大预算只会让每次点击更慢；CLI 是防封首选，但连续超时的探针必须暂时让位给 REST。
 - 锚点：`test/features/quota/model-scoped-quota.test.ts` 的「CLI usage negative cache」用例。
+
+## Argon 退役后的幽灵配额行清理（2026-12-05）
+
+- 背景：`agy` 当前目录已无 `gemini-4-argon-*`，但历史 `cooldowns.argon` 可能残留（例如 Free 账号跑过一次 Orchestrator (Argon) 角色模型）。`explainIneligibility` 对 Argon 先判 `accountHasArgon`，所以这种冷却**不影响调度**，却会让账号卡渲染「Argon · — · 冷却中」并污染 `accountKnownFamilies` / `isAccountFullyCooling`。
+- 契约：**只有真实 Argon 证据才算一个 family**——独立的 `quotas.argon` 桶，或 `quotas.google` 的 description/models 明确包含 Argon。单独的 `cooldowns.argon` 不是证据。`AccountsPanel` 的 Argon 行与 `accountKnownFamilies('argon')` 都按此判断。
+- 清理：`shouldReleaseOrphanedCooldown` 增加 `familyImpossible`；quota refresh 在权威快照确认没有 Argon 组、且 `accountHasArgon(account, pool, catalog)` 为假时释放该冷却（CLI 与 REST 两条路径都传）。锚点：`test/features/quota/quota-bench-and-cooldown.test.ts`、`test/client/phase2-client.test.ts`。
+
+## 7. agy 1.5.22+ 新能力与配额安全性补充（2026-12）
+
+- **CLI 优先路径升级**：`agy >= 1.5.22` 优先调用非交互 `agy usage --output-format stream-json`（旧版回退 `agy -p /usage --output-format stream-json`），并经共享 `src/host/cli-slot-gate.ts` 持有凭据槽门控。
+- **AI Credits（`useG1Credits` + `/credits` + 3 级瀑布流隔离）**：`L1 pool_free` 阶段无论全局与账号级 `useG1Credits` 如何设置均强制向 `--settings` 与 ACP `settings.json` 注入 `useG1Credits: false`，确保零免费额度账号误烧积分；仅当 L1 不可用并经 `resolveWaterfallRoute()` 进入 `L2 pool_credits` 时注入 `useG1Credits: true`，且 L2 使用隔离字段 `creditsCooldown` / `activeCreditsAccountId`，L2 失败与耗尽（`AI credits balance is too low` → 1h..6h 退避与 `aiCreditsBalance=0`）均不污染 L1，L2 成功不清除 L1 冷却。余额经 `agy -p /credits --output-format json`（`parseAgyCreditsOutput` / `refreshAccountCredits`）查询。
+- **L3 多密钥 Gemini Developer API 密钥池与零降级约束**：`GeminiKeyPoolManager`（`0o600` 持久化于 `gemini-api-keys.json`，兼容迁移旧 `.secret`）维护 1..N 个按密钥独立 HOME 目录的 Gemini Key（支持专属 `baseUrl` / `proxyUrl` / 退避冷却 / 失效熔断 / `gkey:<hash8>` 非涉密 ACP `settingsTag`）；`buildAgyEnv` 对所有 OAuth 账号显式剔除 `GEMINI_API_KEY` / `GOOGLE_GEMINI_BASE_URL` 防止串味；Claude / Orchestrator / Argon / GPT-OSS 在 L3 严格快速失败（绝不静默降级模型）。
+- **调度顺序策略、统一混排与实时闭环热切（`poolSelectionPolicy` + `credentialOrder` + `RoutingChangeBus`）**：号池支持 `expiry_first`（默认快过期窗口优先）与 `manual_order`（严格按列表顺序），禁止 `round-robin`；在 `pool_fallback` + `manual_order` 下通过 `credentialOrder`（`common/credential-order.ts`）与 `resolveUnifiedManualRoute()` 将 Google OAuth 账号与 Gemini API Key 平行编入同一顺次队列（非 Gemini 模型自动跳过 Key 槽位）；切换 `poolSelectionPolicy` 或写入 `credentialOrder` 时同步两边相对顺序、清空过期 OAuth/Key 置顶指针（`resetActivePointersForPolicyChange` + `geminiKeys.clearActivePin`）并触发 `RoutingChangeBus`，`waitForPoolReset()` 在任何模式/策略/顺序/密钥池/冷却变更或重置卡兑换时毫秒级唤醒并按最新 `getConfig()` 重算。在 `pool_fallback + manual_order` 下若次级族（如 `anthropic`）未单独钉选但 `google` 已被手动钉选至某个 OAuth 账号，非 Gemini 模型亦跟随该 `google` 锚点账号而不越过回头部顺位。控制台彻底解耦「凭证管理」与「路由策略选择」，移除顶部类 Tab 分段模式按钮，OAuth 与 `GeminiKeyCard` 常驻同屏展示，`authMode` 移入 `section.poolSchedule` 下拉选择并禁止在 0 Key 时直接切入 `gemini_api_key`。
+- **Banked Quota Resets（`claimBankedQuotaReset`）**：`parseBankedQuotaResets` 兼容 `banked_resets` / `bankedResets`；不可用提示自动汇总可兑换重置卡数量（`collectBankedResetHints`）；`POST /plugins/agy-link/pool/claim-reset` 经 `claimBankedQuotaReset` 携带唯一幂等 `requestId` 兑换重置卡并直接消费响应里的 `quotaSummary` 刷新快照（绝不调用 `loadCodeAssist`）。
+- **验证锚点**：`test/host/agy-usage.test.ts`、`test/features/quota/banked-resets-and-credits.test.ts`、`test/domain/waterfall-scheduler.test.ts`、`test/domain/cross-family-follow-and-account-pin.test.ts`、`test/host/gemini-key-pool.test.ts`、`test/provider/waterfall-runtime-closed-loop.test.ts`。
+- **预付欠费 403 与 TOS 误判隔离**：`looksLikePrepaidBalanceEmpty`（预付余额耗尽/欠费 403）归类为 `Err.QUOTA`，且 `looksLikeTosViolation` 显式排除预付余额/账单错误，防止把欠费暂停误判成终态 `TOS_VIOLATION` 封禁。
+- **并发与动态轮询修复**：`token-singleflight.ts` 确保同一隔离账号的刷新请求严格 single-flight；`createQuotaPoller` 动态读取最新间隔/配置，不再沿用启动期静态快照。
+- **验证锚点**：`test/host/agy-usage.test.ts`、`test/features/quota/banked-resets-and-credits.test.ts`。

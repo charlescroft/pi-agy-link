@@ -10,19 +10,28 @@ import type { PluginConfig } from '../common/types.ts'
 import type { ModelCatalog } from '../host/models.ts'
 import type { SessionStore } from '../host/sessions.ts'
 import type { AccountPoolManager } from '../host/pool.ts'
+import type { GeminiKeyPoolManager } from '../host/gemini-key-pool.ts'
+import type { RoutingChangeBus } from '../common/routing-bus.ts'
 import type { ModelFamily } from '../common/pool-types.ts'
 import type { RunRecording } from '../host/recording.ts'
 import type { RunRegistry } from '../host/run-registry.ts'
 import type { StreamJsonParser } from '../host/parser.ts'
-import type { ImageRefLike } from '../host/media.ts'
+import type { ImageRefLike } from '../common/media-types.ts'
 import type { AcpSessionNotice, AttemptDeps, AttemptInput, AttemptSlot } from './attempt.ts'
 
 export interface AgyAdapterDeps {
   enterBridgeStep?: (options: AgyGenerateOptions) => BridgeLease | undefined
+  /** Wait briefly for an in-flight MCP bridge startup so the first turn stays scoped. */
+  waitForBridgeReady?: (signal?: AbortSignal) => Promise<void>
+  bindBridgeRoute?: (processRoute: string, stepRoute: string) => () => void
+  /** Active loopback endpoint for CLI `-p` `PostToolUse` `ask_question` interception. */
+  getAskBridge?: () => { url: string; token: string } | null
   getConfig: () => PluginConfig
   catalog: ModelCatalog
   store: SessionStore
   pool?: AccountPoolManager
+  geminiKeys?: GeminiKeyPoolManager
+  routingBus?: RoutingChangeBus
   bin: () => string | null
   /** Shared semaphore for cross-session concurrency (ADR-12). */
   acquire: (signal?: AbortSignal) => Promise<() => void>
@@ -129,4 +138,8 @@ export interface AgyAdapterDeps {
    * account we dispatched.
    */
   reinstallCredentialSlot?: (account: ManagedAccount) => boolean
+  /** True when the session's `agent.inbox.nextStep` holds a human steer waiting to run. */
+  hasPendingHumanSteer?: (sessionKey: string) => boolean
+  /** Subscribe to newly arrived human `next-step` steer messages for a session. */
+  subscribeHumanSteer?: (sessionKey: string, onSteer: () => void) => () => void
 }

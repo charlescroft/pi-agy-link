@@ -1,6 +1,7 @@
 // Failure classification: AUTH vs NETWORK vs server capacity, and the retry
 // schedule / egress facts the adapter needs to decide whether rotating the
 // account is meaningful.
+import { isTosRefusalText, isValidationRequiredText } from '../upstream-refusal.ts'
 
 /**
  * Authoritative OAuth/token states that genuinely prove a login is dead.
@@ -8,11 +9,15 @@
  * error code must NOT flag an account — that used to produce "needs
  * re-login" false positives which a manual quota refresh immediately
  * disproved.
+ *
+ * The two Google account refusals are read through the shared patterns
+ * (`common/upstream-refusal.ts`) so this predicate can never recognise a
+ * wording the pool flag does not.
  */
 export function isAuthoritativeAuthError(message: string): boolean {
-  return /\b(?:invalid_grant|invalid_client|unauthorized_client|token_revoked|account_disabled|user_disabled|TOS_VIOLATION|VALIDATION_REQUIRED|revoked)\b|token has been expired or revoked|violation of Terms of Service|verify your account|account verification required/i.test(
+  return /\b(?:invalid_grant|invalid_client|unauthorized_client|token_revoked|account_disabled|user_disabled|revoked)\b|token has been expired or revoked/i.test(
     message,
-  )
+  ) || isTosRefusalText(message) || isValidationRequiredText(message)
 }
 
 /**
@@ -130,6 +135,46 @@ export function accountsShareSingleEgress(
     if (account.enabled === false) continue
     urls.add((account.proxyUrl ?? '').trim() || fallback)
     if (urls.size > 1) return false
+  }
+  return true
+}
+
+export interface EgressKeyEntry {
+  proxyUrl?: string
+  baseUrl?: string
+  enabled?: boolean
+}
+
+/**
+ * Shared single-egress check across both OAuth accounts and Gemini API Keys
+ * (distinguishing keys by both resolved proxy and upstream `baseUrl`).
+ */
+export function routingPoolSharesSingleEgress(opts: {
+  authMode: 'google_pool' | 'pool_fallback' | 'gemini_api_key'
+  accounts: readonly EgressAccount[]
+  keys?: readonly EgressKeyEntry[]
+  globalProxy?: string
+  geminiBaseUrl?: string
+}): boolean {
+  const fallback = (opts.globalProxy ?? '').trim()
+  if (opts.authMode === 'google_pool' || !opts.keys || opts.keys.length === 0) {
+    return opts.authMode === 'gemini_api_key' ? true : accountsShareSingleEgress(opts.accounts, fallback)
+  }
+  const egresses = new Set<string>()
+  if (opts.authMode !== 'gemini_api_key') {
+    for (const acc of opts.accounts) {
+      if (acc.enabled === false) continue
+      egresses.add(`${(acc.proxyUrl ?? '').trim() || fallback}|`)
+      if (egresses.size > 1) return false
+    }
+  }
+  const globalBase = (opts.geminiBaseUrl ?? '').trim()
+  for (const k of opts.keys) {
+    if (k.enabled === false) continue
+    const proxy = (k.proxyUrl ?? '').trim() || fallback
+    const base = (k.baseUrl ?? '').trim() || globalBase
+    egresses.add(`${proxy}|${base}`)
+    if (egresses.size > 1) return false
   }
   return true
 }

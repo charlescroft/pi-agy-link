@@ -1,12 +1,18 @@
 // Pure derivation of per-account warmup states (unactivated sliding-idle windows
 // and latest warmup outcome) exposed via WarmupService.status().
 import type { ManagedAccount, ModelFamily } from '../../common/pool-types.ts'
+import { isAccountCriticalAuth, isFamilyCooling } from '../../common/quota-bench.ts'
+import type { WarmupWindowMode } from '../../common/types.ts'
 import type { WarmupAccountState } from '../../common/warmup-types.ts'
-import { FOUR_HOURS_MS, SIX_DAYS_MS } from './policy.ts'
+import {
+  FIVE_H_WINDOW_MS,
+  FOUR_HOURS_MS,
+  isWarmupFamilyActive,
+  SEVEN_DAYS_MS,
+  SIX_DAYS_MS,
+  SLIDING_IDLE_TOLERANCE_MS,
+} from './policy.ts'
 
-const FIVE_H_MS = 5 * 3_600_000
-const SEVEN_D_MS = 7 * 24 * 3_600_000
-const SLIDING_IDLE_TOLERANCE_MS = 2 * 60_000
 const TWENTY_FOUR_HOURS_MS = 24 * 3_600_000
 
 const FAMILIES: readonly ModelFamily[] = ['google', 'argon', 'anthropic', 'openai']
@@ -66,17 +72,21 @@ function unactivatedWindowsForAccount(
   slidingIdleKeys: ReadonlySet<string>,
   historyEntries: ReadonlyMap<string, number>,
   now: number,
+  catalogModels?: readonly { id: string }[],
 ): string[] {
+  if (!account.enabled || isAccountCriticalAuth(account)) return []
   const identity = account.email || account.id
   const out: string[] = []
   for (const fam of FAMILIES) {
+    if (!isWarmupFamilyActive(account, fam, catalogModels)) continue
+    if (isFamilyCooling(account, fam, now)) continue
     const q = account.quotas?.[fam]
     if (!q) continue
     if (isWindowSlidingIdle({
       fraction: q.remainingFraction,
       resetIso: q.resetTime,
       updatedAt: q.updatedAt,
-      windowMs: FIVE_H_MS,
+      windowMs: FIVE_H_WINDOW_MS,
       cooldownMs: FOUR_HOURS_MS,
       historyKey: `${identity}:${fam}:5h`,
       slidingIdleKeys,
@@ -89,7 +99,7 @@ function unactivatedWindowsForAccount(
       fraction: q.weeklyFraction,
       resetIso: q.weeklyResetTime,
       updatedAt: q.updatedAt,
-      windowMs: SEVEN_D_MS,
+      windowMs: SEVEN_DAYS_MS,
       cooldownMs: SIX_DAYS_MS,
       historyKey: `${identity}:${fam}:weekly`,
       slidingIdleKeys,
@@ -106,6 +116,7 @@ function historyDerivedOutcome(
   account: ManagedAccount,
   historyEntries: ReadonlyMap<string, number>,
   now: number,
+  catalogModels?: readonly { id: string }[],
 ): AccountWarmupOutcome | undefined {
   const identity = account.email || account.id
   const prefix = `${identity}:`
@@ -115,15 +126,16 @@ function historyDerivedOutcome(
   for (const [key, ts] of historyEntries.entries()) {
     if (!key.startsWith(prefix)) continue
     const suffix = key.slice(prefix.length)
-    if (suffix.endsWith(':parked') || suffix.includes(':parked:')) {
+    const isFailKey = suffix.endsWith(':parked') || suffix.includes(':parked:') || suffix.endsWith(':failed')
+    if (isFailKey) {
+      const famPrefix = suffix.split(':')[0] as ModelFamily
+      if (FAMILIES.includes(famPrefix) && !isWarmupFamilyActive(account, famPrefix, catalogModels)) {
+        continue
+      }
       if (now - ts < TWENTY_FOUR_HOURS_MS && (latestFailAt === undefined || ts > latestFailAt)) {
         latestFailAt = ts
       }
-    } else if (suffix.endsWith(':failed')) {
-      if (now - ts < TWENTY_FOUR_HOURS_MS && (latestFailAt === undefined || ts > latestFailAt)) {
-        latestFailAt = ts
-      }
-    } else if (now - ts < SEVEN_D_MS) {
+    } else if (now - ts < SEVEN_DAYS_MS) {
       if (latestSuccessAt === undefined || ts > latestSuccessAt) {
         latestSuccessAt = ts
       }
@@ -144,13 +156,15 @@ export function deriveWarmupAccountStates(params: {
   slidingIdleKeys: ReadonlySet<string>
   historyEntries: ReadonlyMap<string, number>
   outcomes: ReadonlyMap<string, AccountWarmupOutcome>
+  catalogModelsFor?: (accountId: string) => readonly { id: string }[] | undefined
   now?: number
 }): Record<string, WarmupAccountState> {
-  const { accounts, slidingIdleKeys, historyEntries, outcomes, now = Date.now() } = params
+  const { accounts, slidingIdleKeys, historyEntries, outcomes, catalogModelsFor, now = Date.now() } = params
   const states: Record<string, WarmupAccountState> = {}
   for (const acc of accounts) {
-    const unactivated = unactivatedWindowsForAccount(acc, slidingIdleKeys, historyEntries, now)
-    const outcome = outcomes.get(acc.id) ?? historyDerivedOutcome(acc, historyEntries, now)
+    const catalogModels = catalogModelsFor?.(acc.id)
+    const unactivated = unactivatedWindowsForAccount(acc, slidingIdleKeys, historyEntries, now, catalogModels)
+    const outcome = outcomes.get(acc.id) ?? historyDerivedOutcome(acc, historyEntries, now, catalogModels)
     if (unactivated.length === 0 && !outcome) continue
     states[acc.id] = {
       ...(unactivated.length > 0 ? { unactivatedWindows: unactivated } : {}),

@@ -261,7 +261,7 @@ function buildWidgetState(services: ReturnType<typeof createHostServices>): AgyW
       imageRetries: Number(cfg.imageRetries ?? 1),
       imageOutputDir: cfg.imageOutputDir || '',
       imageTool: Boolean(cfg.imageTool),
-      autoCompactOverride: Number(cfg.autoCompactOverride ?? 0),
+      autoCompactOverride: parseCompactLimitValue(cfg.autoCompactOverride) ?? 0,
       effectiveCompactLimit: effectiveContextWindow,
       modelApiMaxRetries: Number(cfg.modelApiMaxRetries ?? 3),
       slimPromptRules: cfg.slimPromptRules !== false,
@@ -1756,7 +1756,7 @@ export default function (pi: ExtensionAPI): void {
           emitOutput(ctx, 'Usage: /agy compact-limit <tokens|256k|512k|900k|default>', 'error')
           return
         }
-        services.setOverride('autoCompactOverride', next)
+        services.setOverride('autoCompactOverride', next === 0 ? '' : String(next))
         registerAgyProvider()
         publishAgyUi(ctx, services)
         emitOutput(ctx, next === 0 ? 'Auto-compact limit reset to default' : `Auto-compact limit set to ${next}`)

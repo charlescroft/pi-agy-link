@@ -39,7 +39,7 @@ test('parseCompactLimitValue and resolveEffectiveCompactLimit respect precedence
 })
 
 test('buildAgyEnv injects AGY_CLI_AUTO_COMPACT_OVERRIDE and AGY_CLI_MODEL_API_MAX_RETRIES', () => {
-  const cfg = { ...defaultConfig(), autoCompactOverride: 850_000, modelApiMaxRetries: 5 }
+  const cfg = { ...defaultConfig(), autoCompactOverride: '850000', modelApiMaxRetries: 5 }
   const env = buildAgyEnv({ cfg, base: {} })
   assert.equal(env.AGY_CLI_AUTO_COMPACT_OVERRIDE, '850000')
   assert.equal(env.AGY_CLI_MODEL_API_MAX_RETRIES, '5')

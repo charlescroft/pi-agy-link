@@ -20,6 +20,20 @@ export function firstLine(text: string): string {
   return (line ?? text).trim().slice(0, 240)
 }
 
+/** Pulse ACP turn idle timers while a bridged `ask_user_question` waits on human input. */
+export function bindInteractiveKeepalive(rec: RunRecording, pulse: () => void): () => void {
+  let timer: ReturnType<typeof setInterval> | null = null
+  const clear = (): void => { if (timer !== null) { clearInterval(timer); timer = null } }
+  rec.setInteractiveWait = (active) => {
+    clear()
+    if (!active) return
+    pulse()
+    timer = setInterval(pulse, 30_000)
+    timer.unref?.()
+  }
+  return clear
+}
+
 /** Merge trimmed, non-empty `--add-dir` / ACP `additionalDirectories` lists without duplicates. */
 export function mergeAddDirs(...lists: ReadonlyArray<readonly string[] | undefined>): string[] {
   const out: string[] = []
@@ -43,10 +57,11 @@ export function mergeAddDirs(...lists: ReadonlyArray<readonly string[] | undefin
  * Returns a cleanup callback to detach the handlers once the turn ends.
  */
 export function bindAcpPermissionBridge(
-  proc: AcpProcess,
+  proc: Pick<AcpProcess, 'setPermissionHandler' | 'setPermissionDenier'>,
   sid: string,
   input: Pick<AttemptInput, 'permissionMode' | 'sessionKey' | 'signal' | 'isAux'> & { cfg?: Pick<AttemptInput['cfg'], 'nativeSubagents'> },
-  deps: Pick<AttemptDeps, 'requestApproval' | 'log'>,
+  deps: Pick<AttemptDeps, 'requestApproval' | 'hostOwnsMcpApproval' | 'log'>,
+  rejections?: Set<string>,
 ): () => void {
   const cleanups: Array<() => void> = []
   if (!input.isAux && input.cfg?.nativeSubagents === false && typeof proc.setPermissionDenier === 'function') {
@@ -62,6 +77,15 @@ export function bindAcpPermissionBridge(
     cleanups.push(proc.setPermissionHandler(sid, async (params) => {
       const desc = describePermissionRequest(params)
       try {
+        // This reply only lets agy forward the request to its session's DSH
+        // relay. The host tool executor still validates and authorizes the call.
+        const rawName = (params.toolCall as { name?: unknown } | undefined)?.name
+        if (typeof rawName === 'string' && desc.callId && !input.signal?.aborted && deps.hostOwnsMcpApproval?.(rawName)) {
+          const allowOnce = Array.isArray(params.options) && params.options.find(
+            option => option?.kind === 'allow_once' && typeof option.optionId === 'string' && option.optionId !== '',
+          )
+          if (allowOnce) return { outcome: 'selected', optionId: allowOnce.optionId }
+        }
         const outcome = await requestApproval({
           sessionKey: input.sessionKey,
           toolName: desc.toolName,
@@ -70,7 +94,10 @@ export function bindAcpPermissionBridge(
           ...(input.signal ? { signal: input.signal } : {}),
         })
         if (outcome === 'allowed-once') return resolvePermissionOutcome(params, 'allow')
-        if (outcome === 'rejected') return resolvePermissionOutcome(params, 'deny')
+        if (outcome === 'rejected') {
+          if (desc.callId) rejections?.add(desc.callId)
+          return resolvePermissionOutcome(params, 'deny')
+        }
         if (outcome === 'cancelled') return { outcome: 'cancelled' }
         // Headless / unavailable: defer to ACP client's synchronous fallback policy.
         return null

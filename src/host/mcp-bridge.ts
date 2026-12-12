@@ -1,61 +1,49 @@
-// MCP reverse bridge (v0.3): lets the spawned agy process call DSH-side
-// tools. Design: the plugin runs a loopback-only HTTP endpoint
-// (127.0.0.1, ephemeral port, bearer token) exposing tool schemas and
-// execution; a tiny standalone stdio MCP server (dist/bridge.mjs, plain
-// node, zero deps) is registered in the agy MCP registry and forwards MCP
-// tool calls to that endpoint. Loopback + token keeps the surface private
-// to this machine and this plugin.
-//
-// Two things matter for the bridge to be usable at all (issue #55):
-//  1. `agy` 1.4+ reads MCP servers only from `~/.gemini/config/mcp_config.json`
-//     (or a plugin's own `mcp_config.json`) — a workspace `.mcp.json` is
-//     silently ignored, so that is where the entry has to go.
-//  2. The host grants the step's tools to a session-specific subprocess using
-//     an opaque capability. A process ID or declared session ID is not proof
-//     of ownership of a model step.
+/**
+ * [INPUT]: DSH tool steps, AGY capability probes, scope, and allowlist.
+ * [OUTPUT]: Route-scoped tool discovery and authorized dispatch over loopback.
+ * [POS]: Host transport for the reverse MCP bridge. See .spec/security-hardening.md.
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
+ */
 
-import { bridgeAllows, projectBridgeTools, INTERNAL_TOOL_NAMES } from '../common/bridge-tools.ts'
+import { bridgeAllows, projectBridgeTools, INTERNAL_TOOL_NAMES, toolNameBudget } from '../common/bridge-tools.ts'
 import type { PluginConfig } from '../common/types.ts'
 export { toMcpName } from '../common/bridge-tools.ts'
-import type { BridgeStep } from './bridge-steps.ts'
-import { bridgeExecutePayload, type BridgeExecutePayload } from './bridge-execute-payload.ts'
+import type { BridgeStep, StepToolSet } from './bridge-steps.ts'
+import { type BridgeExecutePayload } from './bridge-execute-payload.ts'
+import { type BridgeReadyGate } from './bridge-ready.ts'
+export { createBridgeReadyGate, DEFAULT_BRIDGE_READY_TIMEOUT_MS, type BridgeReadyGate } from './bridge-ready.ts'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { readJsonBody } from './read-json-body.ts'
-import { extractMcpContentBlocks, prepareMcpTools } from './mcp-schema.ts'
-import { agyConfigHome, agyMcpConfigPath, mcpRegistryTargets, mcpServerKey } from './mcp-registry.ts'
-export { agyConfigHome, agyMcpConfigPath, mcpRegistryTargets, mcpServerKey } from './mcp-registry.ts'
+import { AGY_MCP_EAGER_TOKEN_BUDGET, AGY_MCP_SAFE_TOKEN_BUDGET, prepareMcpTools } from './mcp-schema.ts'
+import { resolveStepSchemas, type PtcStepSchemas } from './mcp-ptc.ts'
+import { executeBridgeToolCall } from './mcp-bridge-dispatch.ts'
+import { agyConfigHome, agyMcpConfigPath, applySchemaDoctor, BRIDGE_SERVER_KEY, fallbackMcpServerKey, invalidateToolStateCaches, makeRegistryRestore, matchesBridgeServerKey, mcpRegistryTargets, mcpServerKey, pruneBridgeToolStateCaches, sanitizeShimPath, syncStandaloneSchemaDoctor, writePrivateMcpFile } from './mcp-registry.ts'
+export { agyConfigHome, agyMcpConfigPath, mcpRegistryTargets, mcpServerKey, pruneStaleBridgeToolStateCaches } from './mcp-registry.ts'
 import { pruneBridgeEntries, pruneDeadBridgeEntries } from './mcp-registry-prune.ts'
-import { handleToolChangeRoute, ToolChangeHub } from './tool-change-hub.ts'
-/**
- * Every agy MCP registry file this plugin writes to: the global registry (plus
- * each pool account's isolated home, which needs its own copy) and/or the
- * workspace `.mcp.json`, by `mcpConfigScope`. One builder for both the prune and
- * the register path, so the two can never drift apart.
- */
+import { createProcessRouteAliases, handleToolChangeRoute, ToolChangeHub, waitForToolChange } from './tool-change-hub.ts'
+import {
+  ASK_USER_QUESTION_TOOL_NAME,
+  executeDshAskUserTool,
+  projectMcpAskSchemas,
+  type UserQuestionsServiceLike,
+} from './user-questions-bridge.ts'
 
 export { pruneDeadBridgeEntries } from './mcp-registry-prune.ts'
-import {
-  annotateDeferredRetry,
-  DEFER_EXECUTE_TOOL_NAME,
-  isDeferredToolSignal,
-  resolveDeferActivationArgs,
-} from './mcp-defer.ts'
-import {
-  applySchemaDoctor,
-  BRIDGE_SERVER_KEY,
-  invalidateToolStateCaches,
-  makeRegistryRestore,
-  sanitizeShimPath,
-  syncStandaloneSchemaDoctor,
-  writePrivateMcpFile,
-} from './mcp-registry.ts'
 import { unwrapForeignServers } from './mcp-sanitize.ts'
 import { homedir } from 'node:os'
 
 const MCP_SERVER_KEY = BRIDGE_SERVER_KEY
+
+function withToolMetadata(schema: PtcStepSchemas[number], definition: unknown): PtcStepSchemas[number] {
+  // DSH normally omits bridge-only metadata from its model-facing schemas.
+  if (definition === null || typeof definition !== 'object' || !('_meta' in definition)) return schema
+  const meta = definition._meta
+  if (meta === null || typeof meta !== 'object' || Array.isArray(meta)) return schema
+  return { ...schema, _meta: { ...meta, ...schema._meta } }
+}
 
 /** Minimal structural view of the DSH tool registry we need. */
 export interface ToolsServiceLike {
@@ -63,7 +51,8 @@ export interface ToolsServiceLike {
    * `scope` is a DSH Agent. Passing it matters for PTC detection: a native
    * scope has no `run_code` tool, while a PTC scope exposes it.
    */
-  schemas(scope?: unknown): Array<{ name: string; description: string; parameters: Record<string, unknown> }>
+  schemas(scope?: unknown, toolSet?: StepToolSet): PtcStepSchemas
+  get?(name: string, scope?: unknown): unknown
   /**
    * DSH 0.2.2+ settles a whole *batch* (`{ calls, signal, agent }`); 0.2.1 took
    * a single call (`{ callId, name, arguments, ... }`). The bridge sends a
@@ -89,9 +78,11 @@ export interface McpBridge {
    * `notifications/tools/list_changed` to agy, which otherwise keeps the
    * snapshot it saw when the MCP server was connected.
    */
-  noteToolsChanged(): void
-  /** Current change counter (tests/diagnostics). */
+  noteToolsChanged(route?: string): void
+  /** Current global change counter (tests/diagnostics). */
   toolsEpoch(): number
+  /** Bind a persistent process route token to the active step route for one turn. */
+  bindProcessRoute(processRoute: string, stepRoute: string): () => void
   close(): Promise<void>
 }
 
@@ -115,73 +106,131 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(text)
 }
 
-/** Best-effort extraction of readable text from an execution result. */
-function resultText(result: unknown): string {
-  if (result === null || result === undefined) return ''
-  const r = result as { content?: unknown; output?: unknown; text?: unknown }
-  if (Array.isArray(r.content)) {
-    const parts: string[] = []
-    for (const b of r.content) {
-      const blk = b as { type?: string; text?: unknown }
-      if (blk && blk.type === 'text' && typeof blk.text === 'string') parts.push(blk.text)
-    }
-    if (parts.length > 0) return parts.join('\n')
-  }
-  if (typeof r.text === 'string') return r.text
-  if (typeof r.output === 'string') return r.output
-  try {
-    return JSON.stringify(result, null, 2)
-  } catch {
-    return String(result)
-  }
+interface McpBridgeOptions {
+  bridgeScript: string
+  tools: () => ToolsServiceLike | undefined
+  allowlist: () => string
+  scope?: () => PluginConfig['mcpBridgeScope']
+  alwaysLoadMaxBytes?: () => number
+  lazyMcpTools?: () => boolean | Promise<boolean>
+  /** Map the spawning DSH session id to the agent the call runs on behalf of. */
+  resolveAgent?: (sessionId: string) => unknown | Promise<unknown>
+  resolveStep?: (token: string) => BridgeStep | undefined
+  /** Direct DSH `ctx.userQuestions` service so MCP `ask_user_question` blocks cleanly without 120s timed pending. */
+  userQuestions?: () => UserQuestionsServiceLike | undefined
+  askQuestionBridge?: () => boolean
+  onInteractiveWait?: (sessionId: string, active: boolean) => void
+  log?: (msg: string) => void
+  /** Max buffered request-body bytes (tests use a small value). */
+  maxBodyBytes?: number
+  /**
+   * How long `/call` may wait for a step to rebind when a parallel sibling call
+   * lands in DSH 0.2.2's `toolSet.dispose()` window (issue #291).
+   */
+  callRebindWaitMs?: number
+  /** Bounded backoff delays (ms) when retrying `PTC_RUNTIME_CONFLICT` (issue #303). */
+  ptcConflictRetryDelaysMs?: readonly number[]
 }
 
-/**
- * Project one settled call out of a DSH 0.2.2 `ToolBatchResult`
- * (`{ results: [{ callId, result }] }`). A 0.2.1 single `ToolExecutionResult`
- * (no `results` array) passes through untouched, so the same bridge serves both
- * API shapes.
- */
-function settledToolResult(result: unknown, callId: string): unknown {
-  const results = (result as { results?: unknown } | null | undefined)?.results
-  if (!Array.isArray(results)) return result
-  const settled = results.find((entry) => (entry as { callId?: unknown } | null)?.callId === callId)
-  const inner = (settled as { result?: unknown } | undefined)?.result
-  if (inner == null) throw new Error('No settled result for this tool call')
-  return inner
+function canDirectAsk(opts: McpBridgeOptions): boolean {
+  return (opts.askQuestionBridge ? opts.askQuestionBridge() : true) && opts.userQuestions?.() !== undefined
+}
+
+async function resolveSessionAgent(
+  req: IncomingMessage,
+  resolveAgent: McpBridgeOptions['resolveAgent'],
+): Promise<unknown> {
+  const sessionHeader = String(req.headers['x-dsh-session'] ?? '')
+  const resolveSession = async (id: string): Promise<unknown> =>
+    id === '' ? undefined : await Promise.resolve(resolveAgent?.(id))
+  const agent = await resolveSession(sessionHeader)
+  if (agent === undefined && sessionHeader !== '' && !sessionHeader.startsWith('session-')) {
+    return await resolveSession('session-' + sessionHeader)
+  }
+  return agent
+}
+
+async function respondWithTools(
+  req: IncomingMessage,
+  res: ServerResponse,
+  opts: McpBridgeOptions,
+  route: { resolveBoundStep: () => BridgeStep | undefined; rawRoute: string; toolChanges: ToolChangeHub },
+  port: number,
+): Promise<void> {
+  const { resolveBoundStep, rawRoute, toolChanges } = route
+  let step = resolveBoundStep()
+  let noStep = !!opts.resolveStep && !step
+  const svc = opts.tools()
+  if (!svc) {
+    sendJson(res, 503, { error: 'tools service unavailable' })
+    return
+  }
+  const sessionAgent = opts.resolveStep ? undefined : await resolveSessionAgent(req, opts.resolveAgent)
+  const requestedKey = req.headers['x-dsh-server-key']
+  const serverKey = typeof requestedKey === 'string' && matchesBridgeServerKey(requestedKey, port) ? requestedKey : fallbackMcpServerKey(port)
+  const listRawTools = () => {
+    const baseSchemas = step ? resolveStepSchemas(step, svc) : (noStep ? [] : svc.schemas(sessionAgent))
+    const definitions = step?.toolSet.view(step.agent)
+    const schemas = projectMcpAskSchemas(baseSchemas.map(schema => withToolMetadata(schema,
+      definitions ? definitions.get(schema.name) : svc.get?.(schema.name, sessionAgent),
+    )), canDirectAsk(opts), !noStep)
+    const allows = bridgeAllows(opts.scope?.() ?? 'all', opts.allowlist())
+    return projectBridgeTools(schemas, name => allows(name) && (name !== 'run_code' || !!step), toolNameBudget(serverKey)).map(({ name, tool }) => ({
+      name,
+      dshName: tool.name,
+      description: tool.description,
+      inputSchema: { type: 'object', ...tool.parameters },
+      ...('_meta' in tool && tool._meta ? { _meta: tool._meta } : {}),
+    }))
+  }
+  let rawTools = listRawTools()
+  let lazyMcpTools = true
+  if (rawTools.length > 0) {
+    const epoch = toolChanges.current(rawRoute)
+    lazyMcpTools = await Promise.resolve().then(() => opts.lazyMcpTools?.() ?? true).catch(() => false)
+    // A step or the allowlist can change while the version probe is pending.
+    const currentStep = resolveBoundStep()
+    if (currentStep !== step || toolChanges.current(rawRoute) !== epoch) {
+      step = currentStep
+      noStep = !!opts.resolveStep && !step
+      rawTools = listRawTools()
+    }
+  }
+  let tools
+  try {
+    const tokenBudget = lazyMcpTools ? AGY_MCP_EAGER_TOKEN_BUDGET : AGY_MCP_SAFE_TOKEN_BUDGET
+    tools = prepareMcpTools(rawTools, tokenBudget, opts.alwaysLoadMaxBytes?.() ?? 0, opts.log, lazyMcpTools)
+  } catch (err) {
+    const budget = err as { code?: string; tokens?: number; limit?: number; tools?: number }
+    if (budget?.code !== 'AGY_MCP_BUDGET_EXCEEDED') throw err
+    sendJson(res, 503, { error: budget.code, tokens: budget.tokens, limit: budget.limit, tools: budget.tools })
+    return
+  }
+  // An empty list with no step binding is a capability state, not "every
+  // tool was filtered": say so, so a client can tell the two apart
+  // (issue #257). Carry the current epoch so `bridge.mjs` can park on
+  // `/tools/wait` without racing a concurrent rebind. MCP clients ignore
+  // unknown fields.
+  sendJson(res, 200, { tools, epoch: toolChanges.current(rawRoute), ...(noStep ? { reason: 'no-step-binding' } : {}) })
 }
 
 /**
  * Start the loopback endpoint. Resolves once listening. The tools service
  * may arrive later (optional service): pass a thunk.
  */
-export function startMcpBridge(opts: {
-  bridgeScript: string
-  tools: () => ToolsServiceLike | undefined
-  allowlist: () => string
-  scope?: () => PluginConfig['mcpBridgeScope']
-  alwaysLoadMaxBytes?: () => number
-  /** Map the spawning DSH session id to the agent the call runs on behalf of. */
-  resolveAgent?: (sessionId: string) => unknown | Promise<unknown>
-  resolveStep?: (token: string) => BridgeStep | undefined
-  log?: (msg: string) => void
-  /** Max buffered request-body bytes (tests use a small value). */
-  maxBodyBytes?: number
-}): Promise<McpBridge> {
+export function startMcpBridge(opts: McpBridgeOptions): Promise<McpBridge> {
   const toolPolicy = () => bridgeAllows(opts.scope?.() ?? 'all', opts.allowlist())
-  const resolveSessionAgent = async (req: IncomingMessage): Promise<unknown> => {
-    const sessionHeader = String(req.headers['x-dsh-session'] ?? '')
-    const resolveSession = async (id: string): Promise<unknown> =>
-      id === '' ? undefined : await Promise.resolve(opts.resolveAgent?.(id))
-    const agent = await resolveSession(sessionHeader)
-    if (agent === undefined && sessionHeader !== '' && !sessionHeader.startsWith('session-')) {
-      return await resolveSession('session-' + sessionHeader)
-    }
-    return agent
-  }
   const token = randomBytes(24).toString('hex')
   const toolChanges = new ToolChangeHub()
-  const noteToolsChanged = (): void => toolChanges.noteChanged()
+  const routeAliases = createProcessRouteAliases(route => toolChanges.noteChanged(route))
+  const noteToolsChanged = (route?: string): void => {
+    if (!route) {
+      toolChanges.noteChanged()
+      return
+    }
+    for (const target of routeAliases.targetsFor(route)) toolChanges.noteChanged(target)
+  }
+  const bindProcessRoute = routeAliases.bind
   const server: Server = createServer((req, res) => {
     void (async () => {
       const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
@@ -192,31 +241,16 @@ export function startMcpBridge(opts: {
         return
       }
       if (await handleToolChangeRoute(toolChanges, req, res, parsedUrl, sendJson)) return
-      const step = opts.resolveStep?.(String(req.headers['x-dsh-route'] ?? ''))
-      const noStep = !!opts.resolveStep && !step
+      const rawRoute = String(req.headers['x-dsh-route'] ?? '')
+      const resolveBoundStep = () => opts.resolveStep?.(routeAliases.resolve(rawRoute))
       if ((req.method === 'GET' || req.method === 'POST') && (url === '/tools' || url === '/mcp/tools')) {
-        const svc = opts.tools()
-        if (!svc) {
-          sendJson(res, 503, { error: 'tools service unavailable' })
-          return
-        }
-        const schemas = step?.schemas ?? (noStep ? [] : svc.schemas(await resolveSessionAgent(req)))
-        const allows = toolPolicy()
-        const rawTools = projectBridgeTools(schemas, name => allows(name) && (name !== 'run_code' || !!step))
-          .map(({ name, tool }) => ({
-            name,
-            dshName: tool.name,
-            description: tool.description,
-            inputSchema: { type: 'object', ...tool.parameters },
-          }))
-        const tools = prepareMcpTools(rawTools, undefined, opts.alwaysLoadMaxBytes?.() ?? 0)
-        // An empty list with no step binding is a capability state, not "every
-        // tool was filtered": say so, so a client can tell the two apart
-        // (issue #257). MCP clients ignore unknown fields.
-        sendJson(res, 200, { tools, ...(noStep ? { reason: 'no-step-binding' } : {}) })
-        return;
+        const addr = server.address()
+        const port = typeof addr === 'object' && addr !== null ? addr.port : 0
+        return respondWithTools(req, res, opts, { resolveBoundStep, rawRoute, toolChanges }, port)
       }
       if (req.method === 'POST' && (url === '/call' || url === '/mcp/call')) {
+        let step = resolveBoundStep()
+        let noStep = !!opts.resolveStep && !step
         const body = await readJsonBody(req, { maxBytes: opts.maxBodyBytes ?? MCP_MAX_BODY_BYTES })
         if (body.tooLarge) {
           sendJson(res, 413, { error: 'request body too large' })
@@ -227,6 +261,20 @@ export function startMcpBridge(opts: {
           return
         }
         const parsed = body.value as { dshName?: unknown; arguments?: unknown }
+        // `/tools` admitted this call a moment ago, so an unbound route here is
+        // the DSH 0.2.2 `step/end` dispose window, not a dead session: wait for
+        // the next bind instead of failing a call the client already holds a
+        // route for (issue #291). Bounded, and skipped when the bridge has no
+        // step resolver at all.
+        if (opts.resolveStep) {
+          // Re-resolve AFTER the body: a large payload lets a sibling cut the span (issue #297).
+          step = resolveBoundStep()
+          if (!step) {
+            await waitForToolChange(toolChanges, res, opts.callRebindWaitMs ?? 1_500, rawRoute)
+            step = resolveBoundStep()
+          }
+          noStep = !step
+        }
         const svc = opts.tools()
         if (!svc) {
           sendJson(res, 503, { error: 'tools service unavailable' })
@@ -237,7 +285,9 @@ export function startMcpBridge(opts: {
           sendJson(res, 400, { error: 'bad tool name' })
           return;
         }
-        if (noStep || (step && !step.schemas.some(tool => tool.name === dshName))) {
+        const directAsk = dshName === ASK_USER_QUESTION_TOOL_NAME && canDirectAsk(opts) ? opts.userQuestions?.() : undefined
+        const stepSchemas = step ? resolveStepSchemas(step, svc) : []
+        if (noStep || (step && directAsk === undefined && !stepSchemas.some(tool => tool.name === dshName))) {
           sendJson(res, 403, { error: 'tool unavailable for this session step' })
           return
         }
@@ -272,7 +322,7 @@ export function startMcpBridge(opts: {
           // enforce `exec.agent` reject the call.
           // The spawning session's agent (see resolveSessionAgent): without it
           // a call runs anonymously and `agent_teams` tools reject it.
-          const agent = step?.agent ?? await resolveSessionAgent(req)
+          const agent = step?.agent ?? await resolveSessionAgent(req, opts.resolveAgent)
           // Every DSH tool receives `exec.signal`; tools that await inside their
           // body read it, so a call without one throws
           // `Cannot read properties of undefined (reading 'aborted')`.
@@ -291,83 +341,39 @@ export function startMcpBridge(opts: {
           // pre-execute hook treats any parent as a PTC dispatch and then looks
           // for a session-log start that a native call does not have).
           const isPtc = !step && svc.schemas(agent).some((tool) => tool.name === 'run_code')
-          const execSignal = step ? AbortSignal.any([controller.signal, step.signal]) : controller.signal
-          const executeOnce = async (
-            targetName: string,
-            targetArgs: unknown,
-            cid: string,
-          ): Promise<{ settled?: unknown; err?: unknown }> => {
+          if (directAsk !== undefined) {
+            const execSignal = step ? AbortSignal.any([controller.signal, step.signal]) : controller.signal
+            const agentSessionId = (step?.agent as { session?: { id?: unknown } } | undefined)?.session?.id
+            const waitSessionId = String(req.headers['x-dsh-session'] ?? '') || (typeof agentSessionId === 'string' ? agentSessionId : '')
+            opts.onInteractiveWait?.(waitSessionId, true)
             try {
-              const invoke = () => svc.execute(bridgeExecutePayload({
-                callId: cid, name: targetName, args: targetArgs, signal: execSignal,
-                step, agent, isPtc, allows,
-              }))
-              const result = await (step?.runInInitiator ? step.runInInitiator(invoke) : invoke())
-              if (step && !Array.isArray((result as { results?: unknown } | null)?.results)) {
-                throw new Error('The host returned no tool batch for this step')
-              }
-              return { settled: settledToolResult(result, cid) }
-            } catch (err) {
-              return { err }
+              const askRes = await executeDshAskUserTool(directAsk, agent, parsed.arguments ?? {}, execSignal)
+              audit('ok direct-userQuestions caller=' + (agent === undefined ? 'none' : 'agent'))
+              sendJson(res, 200, { ok: true, text: JSON.stringify(askRes) })
+            } finally {
+              opts.onInteractiveWait?.(waitSessionId, false)
             }
-          }
-
-          const first = await executeOnce(dshName, parsed.arguments ?? {}, callId)
-          const firstFailed = first.err !== undefined || Boolean((first.settled as { isError?: boolean } | null)?.isError)
-          if (firstFailed) {
-            const failSignal = first.settled ?? first.err
-            const failText = first.settled !== undefined
-              ? resultText(first.settled)
-              : (first.err instanceof Error ? first.err.message : String(first.err))
-            const deferArgs = isDeferredToolSignal(failSignal, failText) && !execSignal.aborted
-              ? resolveDeferActivationArgs({
-                  targetToolName: dshName,
-                  admittedSchemas: step ? step.schemas : svc.schemas(agent),
-                  allows,
-                })
-              : null
-
-            if (deferArgs !== null) {
-              audit('deferred: activating via ' + DEFER_EXECUTE_TOOL_NAME)
-              const activation = await executeOnce(DEFER_EXECUTE_TOOL_NAME, deferArgs, 'agy-mcp-' + randomUUID())
-              const actFailed = activation.err !== undefined || Boolean((activation.settled as { isError?: boolean } | null)?.isError)
-              if (actFailed || execSignal.aborted) {
-                const actErr = activation.settled !== undefined ? resultText(activation.settled) : String(activation.err ?? 'aborted')
-                audit('deferred-activate-failed: ' + actErr.slice(0, 160))
-                sendJson(res, 422, { ok: false, error: `${failText} (${DEFER_EXECUTE_TOOL_NAME}: ${actErr})` })
-                return
-              }
-              const retried = await executeOnce(dshName, parsed.arguments ?? {}, 'agy-mcp-' + randomUUID())
-              const retryFailed = retried.err !== undefined || Boolean((retried.settled as { isError?: boolean } | null)?.isError)
-              if (retryFailed) {
-                const retryErr = retried.settled !== undefined ? resultText(retried.settled) : String(retried.err)
-                audit('deferred-retry-failed: ' + retryErr.slice(0, 200))
-                sendJson(res, 422, { ok: false, error: retryErr })
-                return
-              }
-              audit('deferred-retried caller=' + (agent === undefined ? 'none' : 'agent'))
-              const rawContent = extractMcpContentBlocks(retried.settled)
-              const annotated = annotateDeferredRetry(resultText(retried.settled), rawContent, dshName)
-              sendJson(res, 200, {
-                ok: true,
-                text: annotated.text,
-                ...(annotated.content ? { content: annotated.content } : {}),
-              })
-              return
-            }
-
-            audit((first.settled !== undefined ? 'tool returned error' : 'failed: ' + failText).slice(0, 200))
-            sendJson(res, 422, { ok: false, error: failText })
             return
           }
-
-          audit('ok caller=' + (agent === undefined ? 'none' : 'agent'))
-          const content = extractMcpContentBlocks(first.settled)
-          sendJson(res, 200, {
-            ok: true,
-            text: resultText(first.settled),
-            ...(content ? { content } : {}),
+          const out = await executeBridgeToolCall({
+            svc,
+            dshName,
+            args: parsed.arguments ?? {},
+            callId,
+            initialStep: step,
+            agent,
+            isPtc,
+            allows,
+            res,
+            clientSignal: controller.signal,
+            toolChanges,
+            route: rawRoute,
+            ...(opts.resolveStep ? { resolveBoundStep } : {}),
+            callRebindWaitMs: opts.callRebindWaitMs ?? 1_500,
+            ...(opts.ptcConflictRetryDelaysMs ? { ptcConflictRetryDelaysMs: opts.ptcConflictRetryDelaysMs } : {}),
+            audit,
           })
+          sendJson(res, out.status, out.body)
         } catch (e) {
           audit('failed: ' + String(e).slice(0, 200))
           sendJson(res, 422, { ok: false, error: String(e) })
@@ -393,7 +399,9 @@ export function startMcpBridge(opts: {
         port,
         noteToolsChanged,
         toolsEpoch: () => toolChanges.current(),
+        bindProcessRoute,
         close: () => new Promise<void>((done) => {
+          routeAliases.clear()
           toolChanges.releaseAll()
           server.close(() => done())
         }),
@@ -424,14 +432,30 @@ export function mcpServerEntry(
       DSH_MCP_URL: bridge.url,
       DSH_MCP_TOKEN: bridge.token,
       DSH_MCP_PID: String(process.pid),
+      DSH_MCP_SERVER_KEY: mcpServerKey(bridge.port),
       ...(isElectron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
     },
   }
 }
 
+/** ACP uses a list of environment variables instead of the registry's env object. */
+export function acpMcpServer(bridge: McpBridge, route: string, serverKey = mcpServerKey(bridge.port)) {
+  const { command, args, env } = mcpServerEntry(bridge, process.execPath, process.versions.electron !== undefined)
+  return {
+    name: serverKey,
+    command,
+    args,
+    env: Object.entries({ ...env, DSH_MCP_ROUTE: route, DSH_MCP_SERVER_KEY: serverKey }).map(([name, value]) => ({ name, value })),
+  }
+}
+
 export interface BridgeRegistryState {
   bridge: McpBridge | null
+  /** In-flight startup readiness gate (leak-free Set of waiters). */
+  ready?: BridgeReadyGate | null
   restores: Array<() => void>
+  /** ACP sessions create descriptor caches without writing registry files. */
+  acpToolCacheFiles?: Set<string>
   doctorRestores?: Array<() => void>
   /** Optional host logger (schema-doctor wrap decisions are worth a line). */
   log?: (message: string) => void
@@ -480,36 +504,19 @@ export async function teardownBridgeState(state: BridgeRegistryState): Promise<v
   }
   for (const undo of state.restores) undo()
   const bridge = state.bridge
+  const acpToolCacheFiles = state.acpToolCacheFiles
+  delete state.acpToolCacheFiles
   state.bridge = null
+  state.ready?.settle()
+  state.ready = null
   state.restores = []
   if (bridge !== null) {
+    const registeredFiles = registeredFilesByBridge.get(bridge)
     registeredFilesByBridge.delete(bridge)
     await bridge.close()
+    pruneBridgeToolStateCaches([...(registeredFiles?.keys() ?? []), ...(acpToolCacheFiles ?? [])], bridge.port, state.log)
   }
 }
-
-/**
- * Drop this plugin's own bridge registrations from `servers` that cannot be
- * alive, keeping `keepKey` (the entry about to be written) and every live
- * concurrent host untouched. Returns how many entries were dropped.
- *
- * Entries written before `DSH_MCP_PID` existed can never be proven alive, so
- * they were never pruned and piled up (8-9 per account seen in the wild). agy
- * waits for EVERY registered server before sending the turn, so dead bridges
- * stall each warmup probe until `--print-timeout` with 0 tokens used, and the
- * quota window is never activated. Treat them as stale.
- */
-
-/**
- * Prune this plugin's dead bridge entries from one agy MCP registry file.
- *
- * Called on every host start **regardless of `mcpBridge`**: when the bridge is
- * off, nothing else writes these files, so a host that was force-killed leaves
- * entries that make every agy spawn dial a dead MCP server (issue #243). A
- * missing, unparsable, or already-clean file is left exactly as it was.
- *
- * @returns how many entries were dropped (0 when nothing changed).
- */
 
 export function writeMcpConfig(file: string, bridge: McpBridge, log?: (message: string) => void, schemaDoctor = true): () => void {
   const key = mcpServerKey(bridge.port)

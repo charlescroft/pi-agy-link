@@ -10,7 +10,12 @@ import { macFileAuthOnly } from '../common/config.ts'
 import { detectSystemProxy } from './wincred.ts'
 import { resolveAccountPlanTier } from '../common/plan-tier.ts'
 import { findDuplicateEmailGroups } from '../common/account-duplicates.ts'
-import { ensureIsolatedKeychain, purgeStaleIsolatedKeychain, repairMacSystemKeychain } from './runner.ts'
+import {
+  ensureIsolatedKeychain,
+  purgeStaleIsolatedKeychain,
+  quarantineIsolatedKeychain,
+  repairMacSystemKeychain,
+} from './runner.ts'
 import { unwrapGoKeyringPayload } from '../runtime/agy/keychain.ts'
 import { resolvePrimaryCredential, findDuplicateCredentialIdentities } from './credential-slot.ts'
 import { hasRefreshToken, readAccountCredential, saveCredentialBackup } from './credential-backup.ts'
@@ -23,7 +28,13 @@ import type { HostServices } from './services.ts'
  * When the disk token file is absent, recover it from the keychain so the account
  * is not falsely quarantined as auth_required.
  */
-export function restoreTokenFromMacKeychain(accDir: string, tokenFile: string, log?: (msg: string) => void): string | null {
+export function restoreTokenFromMacKeychain(
+  accDir: string,
+  tokenFile: string,
+  log?: (msg: string) => void,
+  run: (file: string, args: readonly string[], env: NodeJS.ProcessEnv) => string = (file, args, env) =>
+    execFileSync(file, args, { encoding: 'utf8', env, timeout: 3000, windowsHide: true }),
+): string | null {
   if (process.platform !== 'darwin' || macFileAuthOnly()) return null
   const candidates = [
     join(accDir, 'Library', 'Keychains', 'login.keychain-db'),
@@ -31,12 +42,10 @@ export function restoreTokenFromMacKeychain(accDir: string, tokenFile: string, l
   ]
   const targetKc = candidates.find((p) => existsSync(p))
   if (!targetKc) return null
+  const env = { ...process.env, HOME: accDir }
   try {
-    const raw = execFileSync('security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w', targetKc], {
-      encoding: 'utf8',
-      timeout: 3000,
-      windowsHide: true,
-    }).trim()
+    run('security', ['unlock-keychain', '-p', '', targetKc], env)
+    const raw = run('security', ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w', targetKc], env).trim()
     if (!raw) return null
     const jsonStr = unwrapGoKeyringPayload(raw)
     if (!hasRefreshToken(jsonStr)) return null
@@ -102,8 +111,10 @@ export function runBootHygiene(services: HostServices): void {
     }
   }
   let kcProvisioned = 0
+  let kcQuarantined = 0
   for (const acc of pool.getAccounts()) {
     if (acc.dir && !acc.systemHome) {
+      if (quarantineIsolatedKeychain(acc.dir)) kcQuarantined++
       purgeStaleIsolatedKeychain(acc.dir)
       if (ensureIsolatedKeychain(acc.dir)) kcProvisioned++
       const tokenFile = join(acc.dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
@@ -120,6 +131,7 @@ export function runBootHygiene(services: HostServices): void {
       }
     }
   }
+  if (kcQuarantined > 0) log('quarantined legacy isolated keychain(s) for ' + kcQuarantined + ' pool account(s) (macFileAuthOnly)')
   if (kcProvisioned > 0) log('provisioned isolated keychains for ' + kcProvisioned + ' pool account(s)')
   // Windows shares ONE process-global credential slot across every agy
   // process. Establish the durable, identity-verified primary credential that

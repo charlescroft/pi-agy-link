@@ -22,6 +22,8 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `macFileAuthOnly` | `DSH_AGY_MAC_FILE_AUTH_ONLY` | `false` | macOS opt-in: use file-based isolated pool credentials only and skip all `security` Keychain calls so SecurityAgent never prompts for the login keychain password; disables system-HOME primary account login/activation. Turning it off again does not re-enable accounts it disabled; re-enable them by hand |
 | `respectExternalSignIn` | `DSH_AGY_RESPECT_EXTERNAL_SIGN_IN` | `true` | Preserve unrecognised external consumer standalone `agy` / Desktop sign-ins in Windows Credential Manager and the WSL disk token instead of re-asserting the saved primary over them. **Since v0.6.124 this is on by default**; set it to `false` to restore the earlier behaviour, where the saved primary was re-asserted over such a sign-in. Non-consumer / GCP Pay-as-you-go credentials and idle/drain slot recovery are always protected, whatever this is set to. |
 | `workspaceRoot` | `DSH_AGY_WORKSPACE_ROOT` | `''` (session cwd) | Workspace root passed to agy |
+| `addDirs` | `DSH_AGY_ADD_DIRS` | `[]` | Extra directories always granted to `agy` (`--add-dir` / ACP `additionalDirectories`) |
+| `slashCommandsEnabled` | `DSH_AGY_SLASH_COMMANDS_ENABLED` | `true` | Register the top-level `/a*` shortcut command suite (`/aplan`, `/agoal`, `/acmd`, …; `/agy` always stays; restart required) |
 
 ## Models and effort
 
@@ -32,7 +34,7 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `poolWideCatalog` | `DSH_AGY_POOL_WIDE_CATALOG` | `false` | Show the union of models supported by **all** enabled accounts in the picker instead of only the active account's models; `selectAccount(family, model)` then routes automatically to an account that can serve the chosen model (issue #107) |
 | `hiddenModels` | `DSH_AGY_HIDDEN_MODELS` | `[]` | Slugs hidden from the model picker (comma separated). Applied **after** `selectedModels`, so it always wins |
 | `selectedModels` | `DSH_AGY_SELECTED_MODELS` | `[]` | Allow-list: only these slugs appear in the model picker (comma separated). Empty means "no restriction" — every model shows. Written by the tick-list in the settings page; a deselected model still resolves for sessions already using it (issue #131) |
-| `fallbackModels` | `—` | agy 1.5.18 lineup: Gemini 4 Carbon, Gemini 4 Neon, Gemini 4 Hydrogen, Gemini 4 Argon, Gemini 3.8 Flash, Gemini 3.7 Flash, Gemini 3.6 Flash, Gemini 3.1 Pro, Claude Opus 5.5, Claude Sonnet 5.5, Orchestrator | Catalog shown before `agy models` succeeds (signed out or offline); mirrors `agy models` exactly, no retired entries. Not pruned to what Antigravity retired on 2026-11-30: one machine's catalog cannot tell a Pro-tier lineup from every plan's |
+| `fallbackModels` | `—` | agy 1.5.20 lineup: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon/Carbon/Argon), Claude Opus 5.5, Claude Sonnet 5.5 | Catalog shown before `agy models` succeeds (signed out or offline); mirrors `agy models` exactly, no retired entries |
 | `autoFallbackModel` | `DSH_AGY_AUTO_FALLBACK_MODEL` | `false` | Retry on a fallback model when the selected one cannot run |
 | `modelsCacheTtlMs` | `—` | `300000` | Model catalog cache lifetime |
 
@@ -45,6 +47,7 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `longToolIdleMinutes` | `DSH_AGY_LONG_TOOL_IDLE_MINUTES` | `240` | Idle budget while a tool step is open; `0` keeps `timeoutMs` so wedged tools fail fast |
 | `idleGraceMinutes` | `DSH_AGY_IDLE_GRACE_MINUTES` | `10` | Grace before the `root agent idle; waiting for N background task(s)` reaper kills the agy tree; `0` disables the reaper (the activity watchdog and `maxTurnMinutes` still bound the turn) |
 | `reapOrphanMcp` | `DSH_AGY_REAP_ORPHAN_MCP` | `true` | Reap MCP servers orphaned by short-lived agy probes. agy forks every server in the MCP registry for `models` / `/usage` / `--version` and does not kill them on exit, so a pool of accounts accumulates them run after run. Only processes whose parent is already dead and that have run for more than five minutes are killed; an unparseable start time never triggers a kill. The sweep runs in the deferred maintenance pass, never on the plugin-load path |
+| `reapStrayAcp` | `DSH_AGY_REAP_STRAY_ACP` | `true` | Reap `agy acp` servers this plugin spawned but no longer tracks. A candidate must prove ownership: its `--log-file` must point inside this plugin's own log directory, so a sibling plugin's `agy acp` in the same DSH host (or a hand-started one) is never killed. A forgotten server still holds the credential slot and its MCP children, so the default stays on; `false` disables the reaper entirely |
 | `backgroundWakeup` | `DSH_AGY_BACKGROUND_WAKEUP` | `false` | Opt-in. When on, idle DSH sessions wake across turns when a one-shot `schedule` timer expires, a detached task/subagent finishes, or a persistent ACP session emits a background completion update. Enable with the settings switch, `/agy config wakeup on`, or `DSH_AGY_BACKGROUND_WAKEUP=1` |
 | `backgroundWakeupTtlMinutes` | `DSH_AGY_BACKGROUND_WAKEUP_TTL_MINUTES` | `30` | Max window (minutes, 1–240) to keep post-turn background watches and one-shot `schedule` timers alive |
 | `backgroundWakeupMaxPerSession` | `DSH_AGY_BACKGROUND_WAKEUP_MAX_PER_SESSION` | `12` | Max automatic background wakeups per session between human turns (1–100) |
@@ -80,6 +83,7 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `mediaMaxBytes` | `—` | `10485760` | Per-image size cap |
 | `mediaMaxFileBytes` | `DSH_AGY_MEDIA_MAX_FILE_BYTES` | `20971520` | Per-file byte cap for non-image multimodal attachments (PDF, audio, video; 20 MiB) |
 | `mediaMaxImages` | `—` | `8` | Images per turn |
+| `builtInMediaPreviewOnly` | `DSH_AGY_BUILTIN_MEDIA_ONLY` | `false` | Always preview local media inside DSH (right sidebar / lightbox) and hide host OS "Open"/"Reveal" actions even on desktop/localhost; remote browsers enforce this automatically |
 
 ## MCP and tools
 
@@ -87,21 +91,55 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | --- | --- | --- | --- |
 | `askTool` | `—` | `false` | Expose the `agy_ask` delegation tool |
 | `mcpBridge` | `DSH_AGY_MCP_BRIDGE` | `false` | Expose the current DSH model step’s tools to agy. Requires a host that supplies the 0.2.2 step tool set. Without a bound step the bridge advertises no tools. |
+| `mcpSchemaDoctor` | `DSH_AGY_MCP_SCHEMA_DOCTOR` | `true` | Auto-wrap third-party `stdio` MCP servers in `agy`'s registry to repair array declarations missing `items` (independent of `mcpBridge`) |
 | `mcpBridgeScope` | `DSH_AGY_MCP_BRIDGE_SCOPE` | `all` | `all` exposes the admitted tools. `host-only` omits basic file and terminal tools such as `read`, `edit` and `bash`. Both respect `mcpToolAllowlist` and keep the host-projected PTC executor `run_code` if allowed. Set the scope in Settings → Runtime controls or the plugin config. |
-| `mcpConfigScope` | `DSH_AGY_MCP_CONFIG_SCOPE` | `global` | `global` / `workspace` / `both` |
+| `mcpConfigScope` | `DSH_AGY_MCP_CONFIG_SCOPE` | `global` | `global` / `workspace` / `both` / `acp`. In `acp` mode, pass the bridge directly to each ACP session and leave on-disk MCP registries untouched. CLI fallback does not expose this bridge. |
 | `mcpConfigPath` | `DSH_AGY_MCP_CONFIG_PATH` | `''` | Explicit agy MCP config path |
 | `mcpToolAllowlist` | `DSH_AGY_MCP_TOOL_ALLOWLIST` | `''` | Only expose these MCP tools (comma separated) |
-| `mcpAlwaysLoadMaxBytes` | `DSH_AGY_MCP_ALWAYS_LOAD_MAX_BYTES` | `0` (disabled) | Opt-in per-tool serialized byte cap for `antigravity/alwaysLoad`. When `0`, every bridged tool is marked `alwaysLoad: true`. When positive (e.g. `600`), larger tools omit `alwaysLoad` so `agy` keeps them lazy (`call_mcp_tool`) instead of dropping them in setups that hit an ACP eager-tool limit |
+| `askQuestionBridge` | `DSH_AGY_ASK_QUESTION_BRIDGE` | `true` | Bridge CLI `-p` `ask_question` (`PostToolUse` hook) and MCP `ask_user_question` directly to DSH's interactive `ctx.userQuestions` UI |
+| `hooksConfigPath` | `DSH_AGY_HOOKS_CONFIG_PATH` | `''` | Explicit agy `hooks.json` path (empty = `<agy home>/.gemini/config/hooks.json`) |
+| `enhanceMediaLinks` | `DSH_AGY_ENHANCE_MEDIA_LINKS` | `true` | Intercept local image/video/audio links and open the agy-link lightbox. Set `false` to delegate clicks to DSH's native file/sidebar handlers. Explicit `addDirs` are always included in media/open confinement. |
+| `mcpUseHostToolPolicy` | `—` | `false` | In `acp` + `host-only` bridge mode, let the live DSH step authorize its five native subagent tools. |
+| `mcpAlwaysLoadMaxBytes` | `DSH_AGY_MCP_ALWAYS_LOAD_MAX_BYTES` | `0` (disabled) | Optional per-tool preload byte cap for all AGY versions. A positive value such as `600` strips the preload flag from larger declarations and preserves their schemas. |
 
 Scope selection takes effect when the bridge is enabled. It applies to discovery, direct calls and the inner tools available to PTC. With an explicit allowlist, include both `run_code` and the inner tools you need. For bridged tools that share an AGY built-in name, the prompt names the session's MCP server and requires that route.
 
+On AGY 1.5.26 or later the bridge advertises every admitted DSH tool with its full sanitized schema. By default it requests eager loading only for mode entry points and compact core tools (`run_code`, `tool_search`, `defer_execute_tool`, `read`, `grep`, `send_message`), bounded by a 1,500-token eager preload budget, a 5,400 UTF-8 byte ceiling for the eager set, and any optional per-tool byte cap. All other tools and any eager overflow stay lazy with their full sanitized schemas intact for AGY's native `call_mcp_tool` flow.
+
+Older or unknown AGY versions apply the 18,000-token legacy overflow guard to tools that still request preload after the per-tool cap. The bridge compresses and prunes those tools, gives priority to the PTC or Deferred entry points if essential tools overflow, and returns `503 AGY_MCP_BUDGET_EXCEEDED` if it cannot fit that fallback. The descriptor for each tool deferred by the per-tool cap remains available, subject to the AGY client's lazy-loading support.
+
+In `acp` mode, each DSH session uses a stable `dsh-tools-<port>-<12hex>` server name. Sessions on the same account keep separate tool descriptor caches. AGY's 64-character tool-name limit includes the full server prefix, which the bridge also uses for routing hints and approvals. Registry modes use `dsh-tools-<port>`. A confirmed ACP session close removes that session's cache once its last owner releases it. On shutdown the bridge removes its port's caches from the affected AGY homes. At startup it also removes stale bridge caches for ports it can reserve on loopback, leaving running instances' caches intact.
+
+At startup or reconnect, the bridge may initially return an empty tool list while it waits for a DSH step. When that step binds, the bridge notifies AGY to refresh the list, including when the bind overlaps the initial watcher handshake. Step changes wake waiters for the affected route and its bound process aliases. Configuration and version changes wake all routes.
+
 When a chat step includes host tools and either `mcpBridge` or `forwardSystemPrompt` is off, the host logs once per distinct set of tools and disabled settings. Both switches off produce an informational message. Exactly one switch off produces a warning. Each message explains how to enable the missing capability. `GET /plugins/agy-link/status` reports the most recent chat step's `bridgeDiagnostic.hostTools` and `bridgeDiagnostic.disabledSettings`. A healthy chat step clears it to `null`. In PTC the diagnostic identifies the projected `run_code` executor. Changing either setting remains an explicit user action.
+
+Third-party `stdio` MCP servers registered directly in `agy`'s own registry (`~/.gemini/config/mcp_config.json`) are automatically wrapped by the plugin's schema doctor to repair array declarations missing `items` that Google's validator rejects. `url`-based (HTTP/SSE) entries cannot be wrapped — remove duplicate foreign entries there and route them through DSH's MCP bridge instead.
+
+### ACP tool approvals in DSH Desktop
+
+In `auto` and `accept-edits` modes, agy can request DSH approval for an MCP call even when the bridge has advertised it. DSH's default Full access preset pairs an unrestricted file sandbox with `approval: never`, so actions that require user approval are automatically declined.
+
+With `mcpUseHostToolPolicy: true`, agy can forward `subagent`, `send_message`, `wait_agent`, `list_agents`, and `list_subagent_models` from the current ACP server to DSH using a one-time relay permission. The bridge still checks its allowlist and the live step's admitted tools. The DSH executor applies its normal tool guards and approval policy before the tool runs. Other ACP tool requests follow their usual approval path. For interactive review, select an approval-enabled preset such as Workspace Write (`/permission workspace-write`).
+
+### Headless permissions (`dsh headless`)
+
+In non-interactive `plan` or `accept-edits` mode, directory or file reads outside the workspace can be automatically denied (`user denied permission`) because no interactive prompt can be answered. To grant narrow read access without opening arbitrary execution:
+
+1. Back up `agy`'s effective settings file (`~/.gemini/antigravity-cli/settings.json` on verified Linux/macOS/Windows setups, preserving existing entries).
+2. Append only the required narrow read rules to `permissions.allow`, for example `read_file(/path/to/dir)`.
+3. Keep `plan` for read-only verification; do not add `command(...)` rules or `--dangerously-skip-permissions` solely to enable directory reads.
 
 ## Network, quota and updates
 
 | Key | Environment | Default | Description |
 | --- | --- | --- | --- |
 | `proxyUrl` | `DSH_AGY_PROXY_URL` | `''` | Global proxy for agy processes; per-account proxies take precedence |
+| `cloudCodeUrl` | `DSH_AGY_CLOUD_CODE_URL` | `''` | Opt-in `CLOUD_CODE_URL` override for model traffic (e.g. a billion-context `/bili/` endpoint). Empty = agy's built-in upstream; an inherited `CLOUD_CODE_URL` is never deleted. Quota probes keep the default upstream |
+| `printTimeout` | `DSH_AGY_PRINT_TIMEOUT` | `'4h'` | agy CLI `--print-timeout` budget (`60m` / `2h` / `3600s` / bare minutes), independent of `longToolIdleMinutes`; clamped by `maxTurnMinutes` |
+| `printTimeoutMs` | `DSH_AGY_PRINT_TIMEOUT_MS` | `14400000` | Numeric fallback for `printTimeout` when it is empty or unparseable |
+| `agyReaper` | `DSH_AGY_REAPER` | `true` | Reap settled/idle CLI `agy` children after a grace window; an active turn is never reclaimed |
+| `agyIdleKillMs` | `DSH_AGY_IDLE_KILL_MS` | `1200000` | Idle reap budget for a silent tracked CLI child (`0` disables only the idle half; `agyReaper: false` disables the sweep) |
 | `quotaPollIntervalMs` | `DSH_AGY_QUOTA_POLL_INTERVAL_MS` | `3600000` | Background quota poll interval (minimum 60 s) |
 | `poolResetWaitMs` | `—` | `900000` | Upper bound on waiting for a temporarily drained pool's next quota/cooldown reset before picking an account again. The wait is abortable (Stop) and streamed into the session; a reset further away still fails the call with the real state and earliest-reset time. `0` restores the old fail-fast behavior. Auxiliary calls (title / compaction / translation) never wait |
 | `quotaViaCli` | `DSH_AGY_QUOTA_VIA_CLI` | `true` | Prefer the agy CLI path for quota queries. The CLI is only spawned once the account's access token has at least two minutes of life left (refreshed up front when it does not); otherwise that round falls back to the REST quota endpoint |
@@ -130,6 +168,7 @@ When a chat step includes host tools and either `mcpBridge` or `forwardSystemPro
 | `translateSkipSameModel` | `—` | `true` | Skip translation when the reply already came from the translate model |
 | `translateBindConversation` | `—` | `true` | One agy conversation per DSH session, persona sent once |
 | `translateMinIntervalMs` | `—` | `3000` | Minimum spacing between automatic translations |
+| `tslEnabled` | `DSH_AGY_TSL_ENABLED` | `true` | Register the `/tsl` slash command (automatic and per-reply button translation still work when `false`; restart required) |
 
 `translateModel` and `translateEffort` are also editable in **DSH Settings → Antigravity**, on the auto-translate row (two dropdowns next to the on/off control). Leaving them on their default option hands the choice back to the fallback chain above.
 
@@ -165,6 +204,7 @@ normal turn uses. `--json` returns the validated artifact (`path`, `mime`,
 
 | Key | Environment | Default | Description |
 | --- | --- | --- | --- |
+| `btwEnabled` | `DSH_AGY_BTW_ENABLED` | `true` | Register the `/atw` (and legacy `/agy-btw`) side-question command (restart required) |
 | `btwModel` | `DSH_AGY_BTW_MODEL` | (empty) | Antigravity model for `/atw` read-only side questions; empty → `defaultModel` → Gemini 4 Hydrogen → Gemini Flash |
 | `btwEffort` | `DSH_AGY_BTW_EFFORT` | `medium` | Reasoning effort for `/atw` (`medium` balanced, `low` faster, `high` deeper) |
 
@@ -187,8 +227,21 @@ Both are editable in **Settings → Antigravity** (in the `/atw Side Questions` 
 | --- | --- | --- | --- |
 | `showHeaderBadge` | `DSH_AGY_SHOW_HEADER_BADGE` | `true` | Show the AGY status badge in the conversation header toolbar; `false` hides it (the console dialog stays reachable from Settings). On viewports ≤ 680 px the badge label is hidden automatically, leaving the status dot |
 | `showTranslateAction` | `DSH_AGY_SHOW_TRANSLATE_ACTION` | `true` | Show the per-reply "translate to plain language" button; `false` hides only that button, not the translation cards or `/tsl` |
+| `showOrchestration` | `DSH_AGY_SHOW_ORCHESTRATION` | `true` | Show the Orchestration header entry, right-sidebar panel, orchestrator model settings, and `gemini-pro-orchestrator*` picker entries (#258) |
+| `nativeSubagents` | `DSH_AGY_NATIVE_SUBAGENTS` | `true` | Allow AGY native subagent tools (`invoke_subagent`, `define_subagent`, `manage_subagents`, `browser_subagent`) and header activity pill (#258) |
 
 Both are opt-out (only an explicit `false` hides anything), settable from **Settings → Antigravity**, and take effect on the next 3 s status poll without a reload. See `.spec/ui-visibility.md`.
+
+## Routing, AI Credits and Gemini API Keys
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `useG1Credits` | `DSH_AGY_USE_G1_CREDITS` | `false` | Allow falling back to Antigravity AI Credits when quota buckets are depleted |
+| `authMode` | `DSH_AGY_AUTH_MODE` | `google_pool` | Primary authentication mode: Google Account Pool (`google_pool`), Pool + AI Credits / Gemini Key Waterfall (`pool_fallback`), or isolated Gemini API Key Pool (`gemini_api_key`) |
+| `poolFallbackOrder` | `DSH_AGY_POOL_FALLBACK_ORDER` | `credits_then_key` | Fallback tier order inside `pool_fallback` mode: AI Credits first (`credits_then_key`) or Gemini API Key first (`key_then_credits`) |
+| `poolSelectionPolicy` | `DSH_AGY_POOL_SELECTION_POLICY` | `expiry_first` | Pool candidate ordering strategy: nearest reset expiry first (`expiry_first`) or explicit list priority order (`manual_order`) |
+| `credentialOrder` | `DSH_AGY_CREDENTIAL_ORDER` | `[]` | Unified mixed priority order across OAuth accounts (`accId`) and Gemini API Keys (`gemini_key:<id>`) |
+| `geminiBaseUrl` | `DSH_AGY_GEMINI_BASE_URL` | `''` | Default `GOOGLE_GEMINI_BASE_URL` endpoint override for Gemini API Key runs when a key entry does not define its own |
 
 ## Diagnostics
 
@@ -196,3 +249,4 @@ Both are opt-out (only an explicit `false` hides anything), settable from **Sett
 | --- | --- | --- | --- |
 | `logRetentionDays` | `DSH_AGY_LOG_RETENTION_DAYS` | `7` | Host log retention |
 | `disableTelemetry` | `DSH_AGY_DISABLE_TELEMETRY` | `true` | Disable outbound telemetry |
+| `autoCompactOverride` | `DSH_AGY_AUTO_COMPACT_OVERRIDE` | `''` | Override agy auto-compact threshold (`AGY_CLI_AUTO_COMPACT_OVERRIDE`, e.g. `'80%'`, `'800K'`, `'700000'`; empty = default) |

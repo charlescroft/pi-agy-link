@@ -10,9 +10,11 @@
 | --- | --- | --- | --- |
 | `showHeaderBadge` | `true` | `conversation.session.header.actions` 里的 AGY 状态徽标 | 徽标不渲染；控制台弹窗 portal 仍保留 |
 | `showTranslateAction` | `true` | `conversation.chat.assistant-actions` 里的单条「译成人话」按钮 | 按钮不渲染；已生成的译文卡片不受影响 |
-| `showOrchestration` | `true` | 会话头部「编排」按钮、右侧「编排」tab 入口、编排角色设置与 `gemini-pro-orchestrator*` 模型 | 隐藏上述 UI 入口与选择器条目；直传显式 ID 解析（`resolveModel`）仍保留 |
+| `showOrchestration` | `true` | 会话头部「编排」按钮、右侧「编排」tab 入口、编排角色设置与 `gemini-pro-orchestrator*` 模型，以及 `/orchestration`、`/tool-seats` 两个只读路由 | 隐藏上述 UI 入口与选择器条目；两个路由改答 `{ ok: true, disabled: true }` 且**不再构建快照**；头部 chip 与工具卡席位徽标停止轮询（issue #269）；直传显式 ID 解析（`resolveModel`）仍保留 |
 | `nativeSubagents` | `true` | 会话头部原生子代理计数胶囊，以及 AGY 原生 `invoke_subagent` / `define_subagent` / `manage_subagents` / `browser_subagent` 权限放行 | 隐藏头部计数胶囊；非辅路回合注入禁用指令、ACP 侧（含 `skip` 模式）拒绝上述未带 `mcp_` 前缀的权限请求，并在首次出现时记一条可见警告 |
 | `translateDisplay` | `card` | 已生成译文的呈现方式 | `replace`：界面上用译文代替被翻译的回复，脚注「查看原文 / 显示译文」可切回 |
+
+`showOrchestration = false` 是**全链路**关闭，不只是隐藏入口：`/orchestration` 与 `/tool-seats` 在禁用时直接回 `{ ok: true, disabled: true, orchestration: null }` / `{ ok: true, disabled: true, seats: {} }`，绝不调用 `snapshotOrchestration()` / `toolSeatsForRun()`（issue #269）。客户端据此**停止轮询**：`useOrchestration(sessionId, enabled)` 的 `enabled` 是 hook 依赖，chip 把自己的可见性判断传进去（此前 hook 在可见性判断之前调用，隐藏状态下仍每 1.2s/5s 拉一次，宿主每轮都在建快照）；收到 `disabled` 时置 `loaded: true` 并清掉定时器，**不**记为失败（不会误报「读取编排状态失败」）；工具卡席位缓存把 `disabled` 记成永不重取的终态，避免空表 TTL 反复请求。
 
 `translateDisplay = replace` 只改显示：会话里的原文不动（模型上下文仍是原话）。DSH 把译文节点排在被翻译回复之后（`anchorSeq + 0.1`），
 样式表用 `[data-chat-flow-kind="assistant-step"]:has(+ [data-chat-flow-kind="agy-translation"] .agy-tsl-card[data-display="replace"][data-show-original="false"])`
@@ -42,11 +44,15 @@
   不在客户端另建缓存或本地开关，避免与宿主状态分叉。
 - 运行时切换无需刷新页面：状态轮询推送新快照，已挂载组件重渲染。
 
-## 窄屏降级（不是开关，是渐进增强）
+## 窄屏降级与三档响应式布局（含 Samsung Galaxy Z Fold 适配）
 
-`src/client/global-css.ts` 在 `max-width: 680px` 下隐藏徽标的文字标签
-（`.agy-session-status-label`）并收紧内边距，只留状态圆点；于是默认开启
-也能缓解窄屏拥挤，需要完全去掉时再关 `showHeaderBadge`。
+- **状态健康单一真相源**：会话顶栏（`SessionStatus`）、控制台面板头（`SettingsSection`）与弹窗标题（`ConsoleDialogHeading`）共用 `src/client/health.ts` 的 `resolveConsoleHealth()`，保证 `google_pool` 与 `gemini_api_key` 在加载、就绪、冷却、ToS/认证异常下的颜色与文案完全一致。弹窗模式（`isModal: true`）跳过重复的 `S.headerCard` 头部卡，仅在嵌入式视图渲染紧凑状态行。
+- **三档响应与 Z Fold 适配（`src/client/responsive-css.ts`）**：
+  - **外屏/窄屏封面模式（`<= 520px` 与超窄 `<= 380px`）**：`SessionStatus` 在 `max-width: 680px` 隐藏 `.agy-session-status-label`；工具栏按钮与 `.agy-seg-group` 允许换行，`.agy-card-email` 单行省略截断，`max-width: 380px` 收紧容器与卡片内边距以维持一屏可读密度。
+  - **内屏展开分屏（`>= 720px`）**：`.agy-account-grid` 切换为双列网格，账号卡次要操作（重命名、原位重登、代理、AI Credits 覆盖/查余、上移/下移、启停、删除）统一收口到按需展开的 `AccountOverflowMenu`（`⋯`，Esc/失焦自动关闭），卡面只留核心动作。
+  - **桌面宽屏弹窗（`>= 960px`）与横屏折弯（`max-height: 720px`）**：弹窗在 `>= 960px` 扩展宽度，在矮横屏（`max-height: 720px`）压缩弹窗垂直留白并保持 `.agy-console-tabs` `position: sticky` 吸顶，悬停缩放规则仅在 `@media (hover: hover)` 启用，避免折叠屏触控粘连。
+- **面板降噪与按需请求**：Tab 1 折叠高级预热规则（`WarmupAdvancedBlock`，开启自动预热但未选模型时显示警示条）；Tab 4 将历史对话存储检查（`ConversationsStorageRow`）默认折叠且挂载期零网络请求，展开点击后再调 `/conversations/*`。
+- **验证锚点**：`test/client/zfold-responsive-and-ui-consistency.test.ts`、`test/client/console-flicker-guard.test.ts`、`test/client/client-account-card-style.test.ts`。
 
 ## 验证
 

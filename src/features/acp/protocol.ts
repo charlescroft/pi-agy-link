@@ -42,6 +42,7 @@ export interface AcpStreamState {
    * billed this call" (issue #158).   */
   lastContextUsed: number
   toolArgsByCallId: Map<string, { name: string; args: unknown }>
+  dshApprovalRejections: Set<string>
 }
 
 export function createAcpStreamState(): AcpStreamState {
@@ -52,6 +53,7 @@ export function createAcpStreamState(): AcpStreamState {
     lastUsage: {},
     lastContextUsed: 0,
     toolArgsByCallId: new Map(),
+    dshApprovalRejections: new Set(),
   }
 }
 
@@ -227,6 +229,7 @@ export function acpUpdateToAgyEvents(
         kind: 'step',
         stepKey: `acp-thought-${state.thoughtSeq}`,
         stepKind: 'thinking',
+        fragment: true,
         text: content.text,
         conversationId: sessionId,
       }]
@@ -282,7 +285,11 @@ export function acpUpdateToAgyEvents(
       state.thoughtSeq++
     }
     const output = stepState !== 'ACTIVE' ? extractAcpToolOutput(update) : undefined
-    const error = stepState === 'ERROR' || stepState === 'CANCELED' ? extractAcpToolError(update, rawStatus) : undefined
+    let error = stepState === 'ERROR' || stepState === 'CANCELED' ? extractAcpToolError(update, rawStatus) : undefined
+    if (stepState !== 'ACTIVE' && state.dshApprovalRejections.delete(callId) && stepState !== 'DONE') {
+      const reason = 'DSH approval rejected this call. The `never` session policy rejects all approval requests. Use an approval-enabled session preset if you want to review future requests.'
+      error = error ? `${reason}\n\n${error}` : reason
+    }
     return [{
       kind: 'step',
       stepKey: callId,

@@ -1,0 +1,92 @@
+// Issue #271 item 2: PTC folds a step's schemas to `run_code` alone. The bridge
+// must unfold the real admitted tools for `/tools` + `/call`, without ever
+// widening past what the step declared.
+import assert from 'node:assert/strict'
+import { stripTypeScriptTypes } from 'node:module'
+import { test } from 'node:test'
+import ts from 'typescript'
+
+import { buildPtcCallProgram, isPtcCollapsedSchemas, resolveBridgeCallTarget, resolveStepSchemas } from '../../src/host/mcp-ptc.ts'
+
+const schema = (name: string) => ({ name, description: '', parameters: { type: 'object', properties: {} } })
+
+function step(overrides: Record<string, unknown> = {}) {
+  const admitted = new Map([['read', {}], ['edit', {}], ['subagent', {}]])
+  return {
+    agent: { session: { id: 's1' } },
+    toolSet: { view: () => admitted },
+    schemas: [schema('run_code')],
+    ...overrides,
+  } as never
+}
+
+test('only a single-run_code list is the PTC-collapsed shape', () => {
+  assert.equal(isPtcCollapsedSchemas([schema('run_code')]), true)
+  assert.equal(isPtcCollapsedSchemas([schema('run_code'), schema('read')]), false)
+  assert.equal(isPtcCollapsedSchemas([schema('read')]), false)
+  assert.equal(isPtcCollapsedSchemas(undefined), false)
+})
+
+test('a collapsed step unfolds through the tools service, filtered to admitted tools', () => {
+  const svc = {
+    schemas: () => [schema('read'), schema('edit'), schema('undeclared_tool')],
+  }
+  const out = resolveStepSchemas(step(), svc)
+  assert.deepEqual(out.map(t => t.name), ['read', 'edit'], 'undeclared tools never become callable')
+})
+
+test('a normal step keeps its declared schemas even when run_code is present', () => {
+  const normal = step({ schemas: [schema('run_code'), schema('read')] })
+  const svc = { schemas: () => [schema('read'), schema('edit')] }
+  assert.deepEqual(resolveStepSchemas(normal, svc).map(t => t.name), ['run_code', 'read'])
+})
+
+test('PTC calls are wrapped in a run_code program; normal calls pass through', () => {
+  const wrapped = resolveBridgeCallTarget(step(), 'read', { path: 'a.txt' })
+  assert.equal(wrapped.name, 'run_code')
+  assert.match((wrapped.args as { code: string }).code, /read/)
+  const passthrough = resolveBridgeCallTarget(step({ schemas: [schema('read')] }), 'read', { path: 'a.txt' })
+  assert.deepEqual(passthrough, { name: 'read', args: { path: 'a.txt' } })
+})
+
+test('issue #303: buildPtcCallProgram emits top-level-return-free JS/Python compatible with scoped-repl and inspect', async () => {
+  const jsProg = buildPtcCallProgram('read', { path: 'a.txt' })
+  const stripped = stripTypeScriptTypes(jsProg.code)
+  const sf = ts.createSourceFile('ptc.ts', stripped, ts.ScriptTarget.ESNext, true)
+  const hasTopLevelReturn = sf.statements.some((st) => ts.isReturnStatement(st))
+  assert.equal(hasTopLevelReturn, false, 'JS PTC program must not emit a top-level return')
+
+  // Execute twice inside one shared async scope (simulating persistent scoped-repl):
+  // must emit via inspect(...) when present, fall back to console.log when absent,
+  // and never re-declare top-level `const __r`.
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
+    ...args: string[]
+  ) => (tools: Record<string, (a: unknown) => Promise<unknown>>, inspect?: (v: unknown) => void, console?: { log: (s: string) => void }) => Promise<void>
+  const runTwice = new AsyncFunction('tools', 'inspect', 'console', `${stripped}\n${buildPtcCallProgram('edit', { ok: true }).code}`)
+  const inspected: unknown[] = []
+  await runTwice(
+    {
+      read: async (a) => ({ kind: 'image', data: 'abc', input: a }),
+      edit: async () => 'edited',
+    },
+    (v) => inspected.push(v),
+    { log: () => { throw new Error('should prefer inspect when defined') } },
+  )
+  assert.deepEqual(inspected, [{ kind: 'image', data: 'abc', input: { path: 'a.txt' } }, 'edited'])
+
+  const logged: string[] = []
+  await runTwice(
+    {
+      read: async () => ({ count: 2 }),
+      edit: async () => undefined,
+    },
+    undefined,
+    { log: (s) => logged.push(s) },
+  )
+  assert.deepEqual(logged, ['{"count":2}'])
+
+  const pyProg = buildPtcCallProgram('read', { path: 'a.txt', ok: true }, 'Python run_code')
+  assert.equal(/\breturn\b/.test(pyProg.code), false, 'Python PTC program must not emit a top-level return')
+  assert.match(pyProg.code, /json\.loads\(/)
+  assert.match(pyProg.code, /inspect/)
+})

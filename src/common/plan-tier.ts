@@ -21,6 +21,8 @@ export interface PlanTierGroupLike {
     name?: string
     displayName?: string
     window?: string
+    remainingFraction?: number
+    resetTime?: string
   }[]
 }
 
@@ -55,15 +57,32 @@ function isGeminiGroup(g: PlanTierGroupLike): boolean {
 function isUnmetered5hPlaceholder(q: FamilyQuotaInfo | undefined, now: number): boolean {
   if (typeof q?.remainingFraction !== 'number' || q.remainingFraction < 0.999) return false
   if (typeof q.resetTime !== 'string' || q.resetTime === '') return false
-  const ms = Date.parse(q.resetTime) - now
+  const refNow = typeof q.updatedAt === 'number' && Number.isFinite(q.updatedAt) && q.updatedAt > 0
+    ? q.updatedAt
+    : now
+  const ms = Date.parse(q.resetTime) - refNow
   return ms > 4.5 * 3_600_000 && ms < 5.2 * 3_600_000
+}
+
+/** True when a resetTime string encodes the Unix epoch-0 sentinel (`1970-01-01`). */
+export function isEpochZeroReset(resetTime?: string): boolean {
+  if (typeof resetTime !== 'string' || resetTime.trim() === '') return false
+  const ms = Date.parse(resetTime)
+  return Number.isFinite(ms) && ms <= 86_400_000
 }
 
 function hasFiveHourBucket(g: PlanTierGroupLike): boolean {
   return (g.buckets ?? []).some((b) => {
     const w = (b.window ?? b.id ?? b.bucketId ?? '').toLowerCase()
-    return w.includes('5h') || w.includes('five_hour') || w.includes('5-hour') || w.includes('five')
+    const is5hName = w.includes('5h') || w.includes('five_hour') || w.includes('5-hour') || w.includes('five')
+    return is5hName && !isEpochZeroReset(b.resetTime)
   })
+}
+
+function isPaidQuota5h(q: FamilyQuotaInfo | undefined, now: number): boolean {
+  if (!q || typeof q.remainingFraction !== 'number') return false
+  if (isEpochZeroReset(q.resetTime)) return false
+  return !isUnmetered5hPlaceholder(q, now)
 }
 
 function hasWeeklyBucket(g: PlanTierGroupLike): boolean {
@@ -95,6 +114,45 @@ export interface PlanTierEvidence {
  * never distinguish the two, so neither can this function: Ultra now requires a
  * real licence read (see `inferAccountPlanTier`).
  */
+function quotaUpdatedAt(q: FamilyQuotaInfo | undefined): number {
+  return typeof q?.updatedAt === 'number' && Number.isFinite(q.updatedAt) && q.updatedAt > 0 ? q.updatedAt : 0
+}
+
+/**
+ * True when a non-Google sibling family row carries genuine 5-hour evidence
+ * that should not be masked by a weekly-only `quotas.google` row:
+ * - Strictly older (`ts < googleTs`): ignored (leftover pre-downgrade row).
+ * - Strictly newer (`ts > googleTs`): any paid 5h reading counts (e.g. Free -> Paid upgrade).
+ * - Equal timestamp (`ts === googleTs`, including legacy rows where both omit `updatedAt`):
+ *   active/dated 5h readings count (`remainingFraction < 0.999` or non-empty `resetTime`),
+ *   while an undated 100% dummy placeholder (`{ remainingFraction: 1 }` on Plus REST summaries) does not.
+ */
+function hasLiveSibling5h(
+  quotas: Partial<Record<ModelFamily, FamilyQuotaInfo>>,
+  now: number,
+): boolean {
+  const googleTs = quotaUpdatedAt(quotas.google)
+  for (const [fam, q] of Object.entries(quotas)) {
+    if (fam === 'google' || !q || !isPaidQuota5h(q, now)) continue
+    const ts = quotaUpdatedAt(q)
+    if (ts > googleTs) return true
+    if (ts === googleTs) {
+      const hasReset = typeof q.resetTime === 'string' && q.resetTime.trim() !== ''
+      if (q.remainingFraction! < 0.999 || hasReset) return true
+    }
+  }
+  return false
+}
+
+function hasLiveSiblingWeekly(quotas: Partial<Record<ModelFamily, FamilyQuotaInfo>>): boolean {
+  const googleTs = quotaUpdatedAt(quotas.google)
+  for (const [fam, q] of Object.entries(quotas)) {
+    if (fam === 'google' || !q || typeof q.weeklyFraction !== 'number') continue
+    if (quotaUpdatedAt(q) >= googleTs) return true
+  }
+  return false
+}
+
 export function collectPlanTierEvidence(input: {
   groups?: readonly PlanTierGroupLike[]
   quotas?: Partial<Record<ModelFamily, FamilyQuotaInfo>>
@@ -113,19 +171,35 @@ export function collectPlanTierEvidence(input: {
     (input.dedicatedGroups?.includes('argon') === true)
 
   const geminiGroup = groups.find(isGeminiGroup)
+  const hasGoogleQuota =
+    typeof quotas.google?.remainingFraction === 'number' ||
+    typeof quotas.google?.weeklyFraction === 'number'
 
   const has5h = geminiGroup
     ? hasFiveHourBucket(geminiGroup)
-    : (typeof quotas.google?.remainingFraction === 'number' && !isUnmetered5hPlaceholder(quotas.google, now)) ||
-      groups.some((g) => hasFiveHourBucket(g)) ||
-      Object.values(quotas).some((q) => typeof q?.remainingFraction === 'number' && !isUnmetered5hPlaceholder(q, now))
+    : groups.length > 0
+      ? groups.some((g) => hasFiveHourBucket(g)) || isPaidQuota5h(quotas.google, now)
+      : hasGoogleQuota
+        ? isPaidQuota5h(quotas.google, now) || hasLiveSibling5h(quotas, now)
+        : Object.values(quotas).some((q) => isPaidQuota5h(q, now))
   const hasWeekly = geminiGroup
     ? hasWeeklyBucket(geminiGroup)
-    : typeof quotas.google?.weeklyFraction === 'number' ||
-      groups.some((g) => hasWeeklyBucket(g)) ||
-      Object.values(quotas).some((q) => typeof q?.weeklyFraction === 'number')
+    : groups.length > 0
+      ? groups.some((g) => hasWeeklyBucket(g)) || typeof quotas.google?.weeklyFraction === 'number'
+      : hasGoogleQuota
+        ? typeof quotas.google?.weeklyFraction === 'number' || hasLiveSiblingWeekly(quotas)
+        : Object.values(quotas).some((q) => typeof q?.weeklyFraction === 'number')
 
   return { argonDedicated, has5h, hasWeekly }
+}
+
+/** True when groups or persisted quotas contain genuine paid 5-hour quota evidence. */
+export function hasPaidFiveHourEvidence(input: {
+  groups?: readonly PlanTierGroupLike[]
+  quotas?: Partial<Record<ModelFamily, FamilyQuotaInfo>>
+  now?: number
+}): boolean {
+  return collectPlanTierEvidence(input).has5h
 }
 
 export function inferAccountPlanTier(input: {
@@ -208,7 +282,13 @@ export function parseAcpPlanTier(payload: unknown): AccountPlanTier | undefined 
   if (/(?:^|[-_])ultra(?:$|[-_])/.test(id) || /\bultra\b/.test(name)) {
     return 'ultra'
   }
-  if (/(?:^|[-_])(?:pro|plus|standard)(?:$|[-_])/.test(id) || /\b(?:pro|plus|standard)\b/.test(name)) {
+  if (/(?:^|[-_])plus(?:$|[-_])/.test(id) || /\bplus\b/.test(name)) {
+    return 'plus'
+  }
+  if (/(?:^|[-_])(?:pro|standard)(?:$|[-_])/.test(id) || /\b(?:pro|standard)\b/.test(name)) {
+    if (/(?:^|[-_])trial(?:$|[-_])/.test(id) || /\btrial\b/.test(name)) {
+      return 'pro-trial'
+    }
     return 'pro'
   }
   if (/(?:^|[-_])(?:free|legacy)(?:$|[-_])/.test(id) || /\b(?:free|legacy)\b/.test(name)) {
@@ -222,12 +302,13 @@ export function parseAcpPlanTier(payload: unknown): AccountPlanTier | undefined 
  * which case the stored value is stale and must be recomputed.
  *
  * Each tier has one defining marker, so an absent marker invalidates the tier:
- *  - `free` requires "no 5-hour window" (Free is weekly-only),
+ *  - `free` and `plus` (Antigravity Starter Quota) require "no 5-hour window",
  *  - `ultra` without `source === 'acp'` is always recomputed (legacy quota-guessed
  *    Ultra badges had no licence proof); ACP-verified Ultra stays valid unless the
  *    account clearly downgraded to free (`no_summary_access` with no 5h window).
- * Pro / Enterprise are never auto-downgraded here: a weaker probe must not erase
- * a tier that a richer probe (CLI `/usage` or `agy acp`) legitimately detected.
+ * Pro / Pro Trial / Enterprise are never auto-downgraded here without
+ * `no_summary_access`: a weaker probe must not erase a tier that a richer probe
+ * (CLI `/usage` or `agy acp`) legitimately detected.
  */
 export function isStalePlanTier(
   tier: AccountPlanTier,
@@ -236,26 +317,32 @@ export function isStalePlanTier(
   source?: AccountPlanTierSource,
 ): boolean {
   if (tier === 'free') return ev.has5h
+  if (tier === 'plus') return ev.has5h || quotaUnavailable?.reason === 'no_summary_access'
   if (tier === 'ultra') {
     return source === 'acp'
       ? quotaUnavailable?.reason === 'no_summary_access' && !ev.has5h
       : true
   }
   // A refused summary on an account with NO 5-hour window is the free-tier
-  // shape, so a persisted "pro" contradicts the evidence in front of us.
-  if (tier === 'pro') return quotaUnavailable?.reason === 'no_summary_access' && !ev.has5h
+  // shape, so a persisted "pro" / "pro-trial" contradicts the evidence in front of us.
+  if (tier === 'pro' || tier === 'pro-trial') return quotaUnavailable?.reason === 'no_summary_access' && !ev.has5h
   return false
 }
 
 /**
  * Resolve how `setAccountPlanTier` mutates `(planTier, planTierSource)`,
- * keeping ACP-verified `'ultra'`/`'enterprise'` safe from conservative `'pro'`
- * quota inference while allowing ACP or real downgrades to update it.
+ * keeping ACP-verified `'ultra'`/`'pro-trial'`/`'plus'`/`'enterprise'` safe from
+ * conservative quota inference while allowing ACP or real downgrades to update it.
  */
 export function resolvePlanTierMutation(
-  current: { planTier?: AccountPlanTier; planTierSource?: AccountPlanTierSource },
+  current: {
+    planTier?: AccountPlanTier
+    planTierSource?: AccountPlanTierSource
+    quotaUnavailable?: QuotaUnavailableState
+  },
   nextTier: AccountPlanTier | undefined,
   source: AccountPlanTierSource = 'inferred',
+  opts?: { allowDowngrade?: boolean },
 ): { changed: boolean; planTier: AccountPlanTier | undefined; planTierSource: AccountPlanTierSource | undefined } {
   const normalized = nextTier === 'unknown' ? undefined : nextTier
   if (source === 'acp') {
@@ -266,13 +353,27 @@ export function resolvePlanTierMutation(
       planTierSource,
     }
   }
+  const hasNoSummaryAccess = current.quotaUnavailable?.reason === 'no_summary_access'
+  const allowDowngrade = opts?.allowDowngrade === true || hasNoSummaryAccess
   if (current.planTierSource === 'acp') {
     if (normalized === current.planTier) {
       return { changed: false, planTier: current.planTier, planTierSource: current.planTierSource }
     }
-    if ((current.planTier === 'ultra' || current.planTier === 'enterprise') && normalized === 'pro') {
-      return { changed: false, planTier: current.planTier, planTierSource: current.planTierSource }
+    if (normalized === 'free') {
+      // Plus shares the exact same weekly-only `/usage` shape as Free; only an
+      // authoritative ACP read or `no_summary_access` proves a Plus -> Free downgrade.
+      const canDowngradeToFree = current.planTier === 'plus' ? hasNoSummaryAccess : allowDowngrade
+      if (canDowngradeToFree) {
+        return { changed: true, planTier: 'free', planTierSource: undefined }
+      }
     }
+    if ((current.planTier === 'free' || current.planTier === 'plus') && (normalized === 'pro' || normalized === 'enterprise')) {
+      return { changed: true, planTier: normalized, planTierSource: undefined }
+    }
+    return { changed: false, planTier: current.planTier, planTierSource: current.planTierSource }
+  }
+  if ((current.planTier === 'pro' || current.planTier === 'pro-trial' || current.planTier === 'enterprise') && normalized === 'free' && !allowDowngrade) {
+    return { changed: false, planTier: current.planTier, planTierSource: current.planTierSource }
   }
   const planTierSource: AccountPlanTierSource | undefined = undefined
   return {

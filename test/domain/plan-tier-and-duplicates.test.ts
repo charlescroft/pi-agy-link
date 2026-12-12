@@ -23,7 +23,7 @@ import {
   findDuplicateEmailGroups,
   siblingAliases,
 } from '../../src/common/account-duplicates.ts'
-import type { ManagedAccount } from '../../src/common/pool-types.ts'
+import type { FamilyQuotaInfo, ManagedAccount, ModelFamily } from '../../src/common/pool-types.ts'
 
 const flashPaid = {
   google: {
@@ -182,7 +182,11 @@ test('parseAcpPlanTier classifies _meta.antigravity.tier payloads and ignores up
     'pro',
   )
   assert.equal(parseAcpPlanTier({ meta: { antigravity: { tier: { id: 'g1-ultra-lite-tier' } } } }), 'ultra')
-  assert.equal(parseAcpPlanTier({ id: 'g1-plus-tier' }), 'pro')
+  assert.equal(parseAcpPlanTier({ id: 'g1-plus-tier' }), 'plus')
+  assert.equal(parseAcpPlanTier({ id: 'g1-plus-tier', name: 'Antigravity Starter Quota' }), 'plus')
+  assert.equal(parseAcpPlanTier({ id: 'g1-pro-tier', name: 'Google AI Pro · Trial' }), 'pro-trial')
+  assert.equal(parseAcpPlanTier({ id: 'g1-pro-trial-tier' }), 'pro-trial')
+  assert.equal(parseAcpPlanTier({ id: 'free-tier', name: 'Antigravity Starter Quota' }), 'free')
   assert.equal(parseAcpPlanTier({ id: 'free-tier' }), 'free')
   assert.equal(parseAcpPlanTier({ id: 'legacy-tier', name: 'Legacy' }), 'free')
   assert.equal(parseAcpPlanTier({ id: 'gcp-enterprise-tier' }), 'enterprise')
@@ -242,7 +246,27 @@ test('resolvePlanTierMutation, PoolAdmin, resetAccountIdentity, and PoolStore pr
   )
   assert.deepEqual(
     resolvePlanTierMutation({ planTier: 'ultra', planTierSource: 'acp' }, 'free', 'inferred'),
+    { changed: false, planTier: 'ultra', planTierSource: 'acp' },
+  )
+  assert.deepEqual(
+    resolvePlanTierMutation({ planTier: 'pro', planTierSource: 'acp' }, 'free', 'inferred'),
+    { changed: false, planTier: 'pro', planTierSource: 'acp' },
+  )
+  assert.deepEqual(
+    resolvePlanTierMutation({ planTier: 'ultra', planTierSource: 'acp' }, 'free', 'inferred', { allowDowngrade: true }),
     { changed: true, planTier: 'free', planTierSource: undefined },
+  )
+  assert.deepEqual(
+    resolvePlanTierMutation(
+      { planTier: 'pro', planTierSource: 'acp', quotaUnavailable: { reason: 'no_summary_access', since: 1, retryAfter: 2 } },
+      'free',
+      'inferred',
+    ),
+    { changed: true, planTier: 'free', planTierSource: undefined },
+  )
+  assert.deepEqual(
+    resolvePlanTierMutation({ planTier: 'ultra', planTierSource: 'acp' }, 'free', 'acp'),
+    { changed: true, planTier: 'free', planTierSource: 'acp' },
   )
 
   const dir = mkdtempSync(join(tmpdir(), 'agy-plan-tier-store-'))
@@ -292,9 +316,19 @@ test('resolvePlanTierMutation, PoolAdmin, resetAccountIdentity, and PoolStore pr
     assert.equal(loadedB.accounts[0]!.planTier, 'pro')
     assert.equal(loadedB.accounts[0]!.planTierSource, 'acp')
 
+    // Plain inferred 'free' cannot clobber ACP-verified 'pro'; allowDowngrade / ACP 'free' can.
     assert.equal(adminB.setAccountPlanTier('q98', 'free', 'inferred'), true)
+    assert.equal(loadedB.accounts[0]!.planTier, 'pro')
+    assert.equal(loadedB.accounts[0]!.planTierSource, 'acp')
+
+    assert.equal(adminB.setAccountPlanTier('q98', 'free', 'inferred', { allowDowngrade: true }), true)
     assert.equal(loadedB.accounts[0]!.planTier, 'free')
     assert.equal(loadedB.accounts[0]!.planTierSource, undefined)
+
+    adminB.setAccountPlanTier('q98', 'pro', 'acp')
+    assert.equal(adminB.setAccountPlanTier('q98', 'free', 'acp'), true)
+    assert.equal(loadedB.accounts[0]!.planTier, 'free')
+    assert.equal(loadedB.accounts[0]!.planTierSource, 'acp')
 
     adminB.setAccountPlanTier('q98', 'ultra', 'acp')
     adminB.resetAccountIdentity('q98', 'other@gmail.com')
@@ -303,4 +337,201 @@ test('resolvePlanTierMutation, PoolAdmin, resetAccountIdentity, and PoolStore pr
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('authoritative groups[] with idle 100% 5h bucket infers Pro while weekly-only + epoch-0 stays Free', () => {
+  const now = Date.now()
+  const reset5h = new Date(now + 5 * 3_600_000).toISOString()
+  const idlePaidGroups = [
+    {
+      name: 'Gemini Models',
+      description: 'Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen',
+      buckets: [
+        { id: 'gemini-5h', window: '5h', remainingFraction: 1, resetTime: reset5h },
+        { id: 'gemini-weekly', window: 'weekly', remainingFraction: 0.999, resetTime: new Date(now + 6 * 86_400_000).toISOString() },
+      ],
+    },
+  ]
+  const idlePaidQuotas = {
+    google: {
+      remainingFraction: 1,
+      resetTime: reset5h,
+      weeklyFraction: 0.999,
+      weeklyResetTime: new Date(now + 6 * 86_400_000).toISOString(),
+      updatedAt: now,
+    },
+  } as never
+  assert.equal(inferAccountPlanTier({ groups: idlePaidGroups, quotas: idlePaidQuotas, now }), 'pro')
+
+  const freeGroupsWithEpochZero = [
+    {
+      name: 'Gemini Models',
+      description: 'Models within this group: Gemini 3.8 Flash',
+      buckets: [
+        { id: 'gemini-5h', window: '5h', remainingFraction: 1, resetTime: '1970-01-01T00:00:00Z' },
+        { id: 'gemini-weekly', window: 'weekly', remainingFraction: 0.95, resetTime: new Date(now + 6 * 86_400_000).toISOString() },
+      ],
+    },
+  ]
+  assert.equal(inferAccountPlanTier({ groups: freeGroupsWithEpochZero, now }), 'free')
+})
+
+test('updatedAt-anchored placeholder check stays stable across wall-clock drift and non-ACP pro resists bare free', () => {
+  const updatedAt = Date.UTC(2026, 11, 6, 18, 0, 0)
+  const snapshotQuotas = {
+    google: {
+      remainingFraction: 1,
+      resetTime: new Date(updatedAt + 4.9 * 3_600_000).toISOString(),
+      weeklyFraction: 0.9,
+      weeklyResetTime: new Date(updatedAt + 6 * 86_400_000).toISOString(),
+      updatedAt,
+    },
+  } as never
+  const atOneMin = inferAccountPlanTier({ quotas: snapshotQuotas, now: updatedAt + 60_000 })
+  const atFortyFiveMin = inferAccountPlanTier({ quotas: snapshotQuotas, now: updatedAt + 45 * 60_000 })
+  assert.equal(atOneMin, 'free')
+  assert.equal(atFortyFiveMin, atOneMin, 'wall-clock drift must not flip a static snapshot between Free and Pro')
+
+  assert.deepEqual(
+    resolvePlanTierMutation({ planTier: 'pro' }, 'free', 'inferred'),
+    { changed: false, planTier: 'pro', planTierSource: undefined },
+  )
+  assert.deepEqual(
+    resolvePlanTierMutation({ planTier: 'enterprise' }, 'free', 'inferred'),
+    { changed: false, planTier: 'enterprise', planTierSource: undefined },
+  )
+  assert.deepEqual(
+    resolvePlanTierMutation({ planTier: 'pro' }, 'free', 'inferred', { allowDowngrade: true }),
+    { changed: true, planTier: 'free', planTierSource: undefined },
+  )
+})
+
+test('collectPlanTierEvidence freshness: fresh google suppresses stale anthropic, but fresh anthropic 5h overrides stale google weekly', () => {
+  // Direction 1 (Pro -> Free downgrade): fresh weekly-only google suppresses older leftover anthropic row.
+  const downgradedQuotas: Partial<Record<ModelFamily, FamilyQuotaInfo>> = {
+    google: {
+      weeklyFraction: 0.99,
+      weeklyResetTime: '2026-12-12T23:34:58Z',
+      description: 'Models within this group: Gemini 4 Hydrogen',
+      updatedAt: 2_000_000,
+    },
+    anthropic: {
+      remainingFraction: 1,
+      weeklyFraction: 0,
+      weeklyResetTime: '2026-12-01T18:41:42Z',
+      description: 'Models within this group: Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B',
+      updatedAt: 1_000_000,
+    },
+  }
+  assert.equal(collectPlanTierEvidence({ quotas: downgradedQuotas }).has5h, false)
+  assert.equal(inferAccountPlanTier({ quotas: downgradedQuotas }), 'free')
+  assert.equal(resolveAccountPlanTier(acc({ quotas: downgradedQuotas, planTier: 'free' })), 'free')
+  assert.equal(resolveAccountPlanTier(acc({ quotas: downgradedQuotas, planTier: 'plus', planTierSource: 'acp' })), 'plus')
+
+  // Same-timestamp snapshot: an undated 100% dummy 3p-5h (Plus REST summary) stays non-5h,
+  // while a genuine active/dated sibling 5h row from the same snapshot still counts as 5h.
+  const equalAgeDummyQuotas: Partial<Record<ModelFamily, FamilyQuotaInfo>> = {
+    google: { weeklyFraction: 0.99, updatedAt: 2_000_000 },
+    anthropic: { remainingFraction: 1, weeklyFraction: 1, updatedAt: 2_000_000 },
+  }
+  assert.equal(collectPlanTierEvidence({ quotas: equalAgeDummyQuotas }).has5h, false)
+
+  const equalAgeLiveSiblingQuotas: Partial<Record<ModelFamily, FamilyQuotaInfo>> = {
+    google: { weeklyFraction: 0.99, updatedAt: 2_000_000 },
+    anthropic: { remainingFraction: 0.85, resetTime: '2026-12-08T05:00:00Z', weeklyFraction: 0.92, updatedAt: 2_000_000 },
+  }
+  assert.equal(collectPlanTierEvidence({ quotas: equalAgeLiveSiblingQuotas }).has5h, true)
+  assert.equal(inferAccountPlanTier({ quotas: equalAgeLiveSiblingQuotas }), 'pro')
+
+  // Legacy data where both google and sibling omit updatedAt (0 === 0):
+  // live consumed/dated sibling 5h still counts, while undated 100% dummy stays non-5h.
+  const legacyNoTimestampLive: Partial<Record<ModelFamily, FamilyQuotaInfo>> = {
+    google: { weeklyFraction: 0.95 },
+    anthropic: { remainingFraction: 0.8, resetTime: '2026-12-08T05:00:00Z', weeklyFraction: 0.9 },
+  }
+  assert.equal(collectPlanTierEvidence({ quotas: legacyNoTimestampLive }).has5h, true)
+  assert.equal(inferAccountPlanTier({ quotas: legacyNoTimestampLive }), 'pro')
+
+  const legacyNoTimestampDummy: Partial<Record<ModelFamily, FamilyQuotaInfo>> = {
+    google: { weeklyFraction: 0.95 },
+    anthropic: { remainingFraction: 1, weeklyFraction: 0 },
+  }
+  assert.equal(collectPlanTierEvidence({ quotas: legacyNoTimestampDummy }).has5h, false)
+  assert.equal(inferAccountPlanTier({ quotas: legacyNoTimestampDummy }), 'free')
+
+  // Direction 2 (Free -> Paid upgrade): stale weekly-only google + strictly newer anthropic 5h row must infer Pro.
+  const upgradedQuotas: Partial<Record<ModelFamily, FamilyQuotaInfo>> = {
+    google: {
+      weeklyFraction: 0.95,
+      weeklyResetTime: '2026-12-12T23:34:58Z',
+      description: 'Models within this group: Gemini 4 Hydrogen',
+      updatedAt: 1_000_000,
+    },
+    anthropic: {
+      remainingFraction: 0.85,
+      resetTime: '2026-12-08T05:00:00Z',
+      weeklyFraction: 0.92,
+      weeklyResetTime: '2026-12-12T23:34:58Z',
+      description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+      updatedAt: 2_000_000,
+    },
+  }
+  assert.equal(collectPlanTierEvidence({ quotas: upgradedQuotas }).has5h, true)
+  assert.equal(inferAccountPlanTier({ quotas: upgradedQuotas }), 'pro')
+  assert.equal(resolveAccountPlanTier(acc({ quotas: upgradedQuotas, planTier: 'free' })), 'pro')
+  assert.equal(resolveAccountPlanTier(acc({ quotas: upgradedQuotas, planTier: 'plus', planTierSource: 'acp' })), 'pro')
+
+  // Plus shares weekly-only /usage with Free: inferred 'free' must not demote ACP 'plus' unless no_summary_access.
+  assert.deepEqual(
+    resolvePlanTierMutation({ planTier: 'plus', planTierSource: 'acp' }, 'free', 'inferred', { allowDowngrade: true }),
+    { changed: false, planTier: 'plus', planTierSource: 'acp' },
+  )
+  assert.deepEqual(
+    resolvePlanTierMutation(
+      { planTier: 'plus', planTierSource: 'acp', quotaUnavailable: { reason: 'no_summary_access', since: 1, retryAfter: 2 } },
+      'free',
+      'inferred',
+    ),
+    { changed: true, planTier: 'free', planTierSource: undefined },
+  )
+  assert.deepEqual(
+    resolvePlanTierMutation({ planTier: 'plus', planTierSource: 'acp' }, 'pro', 'inferred'),
+    { changed: true, planTier: 'pro', planTierSource: undefined },
+  )
+  assert.deepEqual(
+    resolvePlanTierMutation({ planTier: 'plus', planTierSource: 'acp' }, 'free', 'acp'),
+    { changed: true, planTier: 'free', planTierSource: 'acp' },
+  )
+
+  // ACP 'pro-trial' resists conservative inferred 'pro', but allows ACP updates and explicit downgrades.
+  assert.deepEqual(
+    resolvePlanTierMutation({ planTier: 'pro-trial', planTierSource: 'acp' }, 'pro', 'inferred'),
+    { changed: false, planTier: 'pro-trial', planTierSource: 'acp' },
+  )
+  assert.deepEqual(
+    resolvePlanTierMutation({ planTier: 'pro-trial', planTierSource: 'acp' }, 'pro', 'acp'),
+    { changed: true, planTier: 'pro', planTierSource: 'acp' },
+  )
+  assert.equal(
+    isStalePlanTier('pro-trial', collectPlanTierEvidence({ quotas: weeklyOnly }), { reason: 'no_summary_access', since: 1, retryAfter: 2 }, 'acp'),
+    true,
+  )
+  assert.equal(isStalePlanTier('plus', collectPlanTierEvidence({ quotas: flashPaid }), undefined, 'acp'), true)
+  assert.equal(isStalePlanTier('plus', collectPlanTierEvidence({ quotas: weeklyOnly }), undefined, 'acp'), false)
+  // Read-only resolver agrees with mutation path: ACP 'plus' + no_summary_access resolves to 'free'.
+  assert.equal(
+    isStalePlanTier('plus', collectPlanTierEvidence({ quotas: weeklyOnly }), { reason: 'no_summary_access', since: 1, retryAfter: 2 }, 'acp'),
+    true,
+  )
+  assert.equal(
+    resolveAccountPlanTier(
+      acc({
+        quotas: weeklyOnly,
+        planTier: 'plus',
+        planTierSource: 'acp',
+        quotaUnavailable: { reason: 'no_summary_access', since: 1, retryAfter: 2 },
+      }),
+    ),
+    'free',
+  )
 })

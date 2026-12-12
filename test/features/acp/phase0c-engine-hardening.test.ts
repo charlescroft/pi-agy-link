@@ -7,7 +7,7 @@ import { ActiveRunTracker } from '../../../src/host/active-runs.ts'
 import { askQuestionsOfCall, mapAgyQuestions } from '../../../src/host/dsh-ask.ts'
 import { readJsonBody } from '../../../src/host/read-json-body.ts'
 import { RunRegistry } from '../../../src/host/run-registry.ts'
-import { Semaphore } from '../../../src/host/service-helpers.ts'
+import { Semaphore } from '../../../src/common/semaphore.ts'
 import { applyAcpSessionConfig, restoreAcpSession } from '../../../src/features/acp/session-ops.ts'
 import { runAcpTurn } from '../../../src/features/acp/turn.ts'
 import { AcpSessionPool } from '../../../src/features/acp/pool.ts'
@@ -248,4 +248,25 @@ test('Phase 0-C: dsh-ask preserves structured object options and extracts questi
   }] as unknown as Message[]
   const extracted = askQuestionsOfCall('agytc-bridge-ask-1', msgs)
   assert.equal(extracted?.[0]?.question, 'Continue?')
+})
+
+test('issue #319: plan mode fails closed when ACP session/set_mode is rejected', async () => {
+  const calls: string[] = []
+  const host = {
+    request: async (method: string) => {
+      calls.push(method)
+      if (method === 'session/set_mode') throw new Error('unsupported mode')
+      return {}
+    },
+    subscribeSession: () => () => {},
+    rememberModels: () => {},
+    closeSession: async () => {},
+    sessionModelsFor: () => undefined,
+  }
+  await assert.rejects(
+    applyAcpSessionConfig(host, 'sid-plan', undefined, { mode: 'plan', model: '', effort: '' }),
+    /plan mode|set_mode/i,
+    'a read-only contract must never silently fall back to a writable mode',
+  )
+  assert.deepEqual(calls, ['session/set_mode'])
 })

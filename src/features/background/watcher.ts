@@ -10,8 +10,13 @@ import type {
 } from '../../common/background-types.ts'
 import type { PluginConfig } from '../../common/types.ts'
 import { findBrainDir } from '../../runtime/agy/db/paths.ts'
-import { attachAcpWatch, noteAcpReport, type AcpWatchHost } from './acp-watch.ts'
-import { baselineSessionBrain, pollSessionBrainDir, type WatchedTaskLog } from './brain-poll.ts'
+import { attachAcpWatch, deferBrainNoticeForAcp, noteAcpReport, type AcpWatchHost } from './acp-watch.ts'
+import {
+  baselineSessionBrain,
+  pollSessionBrainDir,
+  reconcileSessionBrainOnDirectReport,
+  type WatchedTaskLog,
+} from './brain-poll.ts'
 import { AGY_LINK_NOTICE_KIND, agyLinkNoticeSource } from '../../common/agy-link-source.ts'
 import {
   buildWakeupMessageText,
@@ -24,6 +29,7 @@ import {
   hasStandingBackgroundWork,
   isWatchStateIdle,
   recordStandingSignals,
+  resetWatchState,
   type SessionWatchState,
 } from './watch-state.ts'
 import {
@@ -221,7 +227,7 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
     }
     if (info.superseded || info.failure !== null) return
 
-    const signals = extractAttemptBackgroundSignals(info.recording)
+    const signals = extractAttemptBackgroundSignals(info.recording, undefined, info.resolvedInTurn, info.conversationId ?? undefined)
     if (signals.ignoredRecurringCron && info.transport === 'cli') {
       this.opts.log?.(`[background-wakeup] session=${info.sessionKey}: recurring cron schedule does not persist across CLI -p exit; use one-shot DurationSeconds or ACP transport`)
     }
@@ -230,8 +236,11 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
     const brainDir = info.conversationId ? findBrainDir(info.conversationId, info.accountHome) : null
     if (brainDir) st.brainDir = brainDir
 
-    const aliveSubagents = brainDir ? this.baselineBrainDir(st, brainDir) : false
-    recordStandingSignals(st, signals, info.transport)
+    const alreadyCompletedTasks = new Set<string>()
+    const aliveSubagents = brainDir
+      ? this.baselineBrainDir(st, brainDir, alreadyCompletedTasks, info.resolvedInTurn?.subagents)
+      : false
+    recordStandingSignals(st, signals, info.transport, info.resolvedInTurn, alreadyCompletedTasks)
     const hasStanding = hasStandingBackgroundWork(st)
     const hasPendingTasks = signals.backgroundTools.length > 0 || aliveSubagents || hasStanding
     const maxScheduleDelay = signals.schedules.reduce((m, s) => Math.max(m, s.delayMs), 0)
@@ -250,13 +259,18 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
     st.hasActiveTasks = st.hasActiveTasks || hasPendingTasks
 
     const turnGen = st.generation
+    const scheduleReleased = info.scheduleReleased === true
     for (const s of signals.schedules) {
-      this.armScheduleTimer(st, turnGen, s.stepKey, Math.min(s.delayMs, ttlMs), s.prompt, s.timerCondition, info.transport)
+      this.armScheduleTimer(st, turnGen, s.stepKey, Math.min(s.delayMs, ttlMs), s.prompt, s.timerCondition, info.transport, scheduleReleased)
     }
 
     if (info.transport === 'acp' && info.acpProcess && info.acpSessionId && keepsAcpAlive) {
-      const outstanding = signals.backgroundTools.filter((t) => !t.detached).map((t) => t.stepKey)
-      this.attachAcpWatch(st, info.acpProcess, info.acpSessionId, turnGen, outstanding)
+      if (scheduleReleased && !hasPendingTasks) {
+        this.releaseAcp(st)
+      } else {
+        const outstanding = signals.backgroundTools.filter((t) => !t.detached).map((t) => t.stepKey)
+        this.attachAcpWatch(st, info.acpProcess, info.acpSessionId, turnGen, outstanding)
+      }
     }
 
     if (hasPendingTasks && st.brainDir) {
@@ -291,7 +305,7 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
 
     // Something really is still running: the background wake path owns that
     // turn, and a second continuation here would double-drive the same work.
-    const signals = extractAttemptBackgroundSignals(info.recording)
+    const signals = extractAttemptBackgroundSignals(info.recording, undefined, info.resolvedInTurn, info.conversationId ?? undefined)
     if (signals.backgroundTools.length > 0 || signals.schedules.length > 0 || (info.transport === 'acp' && signals.recurringCrons.length > 0)) return
     if (st.acpOutstanding.size > 0 || hasStandingBackgroundWork(st)) return
 
@@ -309,8 +323,18 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
     this.opts.log?.(`[announcement-nudge] session=${info.sessionKey}: turn ended on a status announcement; continuing once`)
   }
 
-  private baselineBrainDir(st: SessionWatchState, brainDir: string): boolean {
-    return baselineSessionBrain(st, brainDir)
+  private baselineBrainDir(
+    st: SessionWatchState,
+    brainDir: string,
+    outCompletedTasks?: Set<string>,
+    resolvedSubagents?: ReadonlySet<string>,
+  ): boolean {
+    return baselineSessionBrain(st, brainDir, outCompletedTasks, resolvedSubagents)
+  }
+
+  reconcileBrainOnDirectReport(st: SessionWatchState): void {
+    reconcileSessionBrainOnDirectReport(st, (item) => this.cancelMatchingScheduleTimers(st, item))
+    this.stopPollLoopIfIdle()
   }
 
   private armScheduleTimer(
@@ -321,10 +345,11 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
     prompt: string,
     timerCondition: string,
     transport: string,
+    scheduleReleased = false,
   ): void {
     const existing = st.schedules.get(key)
     if (existing) clearTimeout(existing.timer)
-    const effectiveDelay = transport === 'acp' ? delayMs + 2_000 : delayMs
+    const effectiveDelay = transport === 'acp' && !scheduleReleased ? delayMs + 2_000 : delayMs
     const timer = setTimeout(() => {
       st.schedules.delete(key)
       if (this.disposed || st.generation !== turnGen) return
@@ -397,7 +422,8 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
     const delivered = st.acpLastReport === '' ? [] : [st.acpLastReport]
     const res = pollSessionBrainDir(st, brainDir, (item) => {
       if (item.kind === 'task-log' && item.sender) st.detachedTasks.delete(item.sender.toLowerCase())
-      this.enqueueWake(st, item)
+      if (st.acpCleanups.length > 0) deferBrainNoticeForAcp(this, st, st.generation, item)
+      else this.enqueueWake(st, item)
     }, delivered)
     if (res.stoppedByServer) {
       st.hasActiveTasks = false
@@ -525,23 +551,8 @@ export class BackgroundWakeWatcher implements BackgroundTurnObserver, AcpWatchHo
   }
 
   private clearSessionWatches(st: SessionWatchState): void {
-    st.hasActiveTasks = false
-    st.expiresAt = 0
     this.cancelAnnouncementNudge(st)
-    st.acpOutstanding.clear()
-    st.detachedTasks.clear()
-    st.recurringCrons.clear()
-    st.pendingNotices = []
-    st.acpReportText = ''
-    st.acpReportGen = 0
-    st.acpDeferredTools = []
-    if (st.acpReportTimer !== null) { clearTimeout(st.acpReportTimer); st.acpReportTimer = null }
-    if (st.acpToolGraceTimer !== null) { clearTimeout(st.acpToolGraceTimer); st.acpToolGraceTimer = null }
-    if (st.acpIdleTimer !== null) { clearTimeout(st.acpIdleTimer); st.acpIdleTimer = null }
-    for (const s of st.schedules.values()) clearTimeout(s.timer)
-    st.schedules.clear()
-    if (st.coalesceTimer !== null) { clearTimeout(st.coalesceTimer); st.coalesceTimer = null }
-    if (st.deferTimer !== null) { clearTimeout(st.deferTimer); st.deferTimer = null }
+    resetWatchState(st)
     this.releaseAcp(st)
     this.stopPollLoopIfIdle()
   }

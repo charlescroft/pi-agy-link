@@ -1,11 +1,13 @@
 // Domain types and models for the Antigravity Multi-Account Pool & Sequential Drain.
 
+import type { UpstreamRefusalKind } from './upstream-refusal.ts'
 import { EFFORT_SUFFIX_RE } from './reasoning.ts'
+export { GEMINI_KEY_ACCOUNT_ID, GEMINI_KEY_ACCOUNT_PREFIX, extractGeminiKeyId, geminiKeyAccountId, isGeminiKeyAccountId, type RouteTier } from './routing-types.ts'
 
 export type ModelFamily = 'google' | 'argon' | 'anthropic' | 'openai' | 'unknown'
 
 /** Subscription plan tier inferred from quota/model evidence or ACP metadata. */
-export type AccountPlanTier = 'ultra' | 'pro' | 'free' | 'enterprise' | 'unknown'
+export type AccountPlanTier = 'ultra' | 'pro' | 'pro-trial' | 'plus' | 'free' | 'enterprise' | 'unknown'
 
 /** Provenance of `ManagedAccount.planTier`. Only `'acp'` proves Ultra without a user pin. */
 export type AccountPlanTierSource = 'inferred' | 'acp'
@@ -138,6 +140,16 @@ export interface FamilyQuotaInfo {
   models?: ModelQuotaInfo[]
 }
 
+export interface BankedQuotaReset {
+  resetId: string
+  displayLabel?: string
+  expireTime?: string
+  claimable?: boolean
+  ineligibleReason?: string
+  remainingCount?: number
+  bucketIds?: string[]
+}
+
 export interface FamilyCooldownState {
   /** Timestamp when cooldown expires and account becomes available again. */
   cooldownUntil: number
@@ -188,6 +200,8 @@ export interface ManagedAccount {
   authReverifyAttempts?: number
   /** Cooldown state tracked per model family. */
   cooldowns: Partial<Record<ModelFamily, FamilyCooldownState>>
+  /** Dedicated cooldown state for L2 AI Credits overage (isolated from L1 subscription cooldowns). */
+  creditsCooldown?: FamilyCooldownState
   /**
    * Cooldown state tracked per MODEL (base slug), for quota buckets that belong
    * to a single model rather than the family — e.g. `gemini-3.1-flash-image`.
@@ -214,15 +228,24 @@ export interface ManagedAccount {
   dedicatedGroups?: ModelFamily[]
   /** Subscription tier reported by loadCodeAssist (`ULTRA`, `PRO`, `FREE`). */
   subscriptionTier?: string
-  /** Subscription tier (`ultra` | `pro` | `free` | `enterprise`), inferred or read from `agy acp`. */
+  /** Subscription tier (`ultra` | `pro` | `pro-trial` | `plus` | `free` | `enterprise`), inferred or read from `agy acp`. */
   planTier?: AccountPlanTier
   /** How `planTier` was obtained (`'acp'` survives conservative quota refreshes). */
   planTierSource?: AccountPlanTierSource
-  /**
-   * Explicit tier pinned by `/agy plan <id|alias> <tier>`.
+  /** Explicit tier pinned by `/agy plan <id|alias> <tier>`.
    * Outranks both inferred and ACP-detected values in `resolveAccountPlanTier`.
    */
   planTierOverride?: AccountPlanTier
+  /** Timestamp when ACP tier verification was last completed. */
+  planTierVerifiedAt?: number
+  /** Per-account AI Credits overage toggle (`useG1Credits`), overriding global setting when defined. */
+  useG1Credits?: boolean
+  /** Cached remaining AI Credits balance from `/credits`. */
+  aiCreditsBalance?: number
+  /** Timestamp when `aiCreditsBalance` was last queried. */
+  aiCreditsUpdatedAt?: number
+  /** Claimable or banked quota reset passes reported by QuotaSummary. */
+  bankedResets?: BankedQuotaReset[]
   /**
    * Why the last quota refresh produced no authoritative snapshot, and when it
    * may be probed again.
@@ -253,10 +276,12 @@ export type QuotaUnavailableReason =
    * in the poll (issue #137).
    */
   | 'no_summary_access'
-  /** Google requires web verification (`403 PERMISSION_DENIED` + `VALIDATION_REQUIRED`). */
-  | 'validation_required'
-  /** Account suspended (`403 PERMISSION_DENIED` + `TOS_VIOLATION`). */
-  | 'tos_violation'
+  /**
+   * Google account sanctions — web verification (`403 PERMISSION_DENIED` +
+   * `VALIDATION_REQUIRED`) or suspension (`TOS_VIOLATION`). These ARE the
+   * shared refusal kinds, so a reason id can never drift from its pattern.
+   */
+  | UpstreamRefusalKind
   | 'auth'
   | 'unreachable'
   | 'partial'
@@ -539,6 +564,8 @@ export interface AccountPoolData {
   primarySeeded?: boolean
   /** Currently active account id per model family for sticky sequential drain */
   activeAccountIds?: Partial<Record<ModelFamily, string>>
+  /** Active account id while serving L2 AI Credits overage fallback. */
+  activeCreditsAccountId?: string
   /**
    * Account of the most recent agy spawn that belonged to the `google` family.
    *

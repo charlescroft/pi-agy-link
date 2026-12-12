@@ -23,6 +23,13 @@ export interface AcpProcessOptions {
   expectedIsolated?: boolean
 }
 
+export interface AcpStdioMcpServer {
+  name: string
+  command: string
+  args: string[]
+  env: Array<{ name: string; value: string }>
+}
+
 export interface AcpOpenSessionResult {
   sessionId: string
   status: AcpSessionOpenStatus
@@ -37,6 +44,16 @@ export type AcpSessionOpenStatus = 'cached' | 'resumed' | 'loaded' | 'created'
 export function isAuthRpcError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err)
   return looksLikeAuthFailure(msg) || /\bauth_required\b|authentication required|invalid_grant|not logged into antigravity/i.test(msg)
+}
+
+/** JSON-RPC error carrying the numeric ACP `code` (e.g. `-32002` session not found). */
+export class AcpRpcError extends Error {
+  readonly code?: number
+  constructor(message: string, code?: number) {
+    super(message)
+    this.name = 'AcpRpcError'
+    if (code !== undefined) this.code = code
+  }
 }
 
 export interface AcpSessionConfigState {
@@ -64,12 +81,13 @@ export async function restoreAcpSession(
   cwd: string,
   addDirs?: readonly string[],
   signal?: AbortSignal,
+  mcpServers: readonly AcpStdioMcpServer[] = [],
 ): Promise<{ sessionId: string; status: AcpSessionOpenStatus } | null> {
   if (signal?.aborted) throw new Error('ACP session restore aborted')
   const baseParams: Record<string, unknown> = {
     sessionId,
     cwd,
-    mcpServers: [],
+    mcpServers,
     ...(addDirs && addDirs.length > 0 ? { additionalDirectories: [...addDirs] } : {}),
   }
   try {
@@ -79,6 +97,8 @@ export async function restoreAcpSession(
     return { sessionId: sid, status: 'resumed' }
   } catch (err) {
     if (signal?.aborted || isAuthRpcError(err)) throw err
+    // -32002 = session missing/expired: skip redundant session/load replay pass.
+    if (err instanceof AcpRpcError && err.code === -32002) return null
   }
   let replayed = 0
   let cachedReadTokens = 0
@@ -100,7 +120,13 @@ export async function restoreAcpSession(
     const r = await host.request('session/load', baseParams, 30_000, signal)
     const sid = typeof r.sessionId === 'string' && r.sessionId !== '' ? r.sessionId : sessionId
     host.rememberModels(sid, r)
-    if (replayed === 0) await sleepWithAbort(300, signal)
+    const LOAD_REPLAY_STEP_MS = 100
+    const LOAD_REPLAY_MAX_MS = 1500
+    let waitedMs = 0
+    while (replayed === 0 && cachedReadTokens === 0 && waitedMs < LOAD_REPLAY_MAX_MS) {
+      await sleepWithAbort(LOAD_REPLAY_STEP_MS, signal)
+      waitedMs += LOAD_REPLAY_STEP_MS
+    }
     if (signal?.aborted) throw new Error('ACP session/load aborted')
     if (replayed === 0 && cachedReadTokens === 0) {
       void host.closeSession(sid)
@@ -136,6 +162,11 @@ export async function applyAcpSessionConfig(
         .then(() => true)
         .catch(() => false)
       if (signal?.aborted) throw new Error('ACP session config aborted')
+      if (!ok && mode === 'plan') {
+        // Plan mode is a read-only safety contract. Never continue in an unknown
+        // or writable ACP mode when the host could not apply it (issue #319).
+        throw new Error('ACP plan mode could not be enabled (session/set_mode failed); refusing to run with write permissions')
+      }
       if (ok) appliedMode = mode
     } else if (prev?.mode && prev.mode !== 'skip') {
       const ok = await host.request('session/set_mode', { sessionId: sid, modeId: 'default' }, 15_000, signal)
@@ -177,4 +208,29 @@ export async function applyAcpSessionConfig(
     if (ok) appliedEffort = effortToSend
   }
   return { mode: appliedMode, model: appliedModel, effort: appliedEffort }
+}
+
+/** Branch a live ACP session via `session/fork` (agy 1.5.22+). */
+export async function forkAcpSession(
+  host: AcpSessionOpsHost,
+  opts: {
+    sessionId: string
+    cwd: string
+    addDirs?: readonly string[]
+    signal?: AbortSignal
+    mcpServers?: readonly AcpStdioMcpServer[]
+  },
+): Promise<{ sessionId: string } | null> {
+  if (opts.signal?.aborted) throw new Error('ACP session fork aborted')
+  const params: Record<string, unknown> = {
+    sessionId: opts.sessionId,
+    cwd: opts.cwd,
+    mcpServers: opts.mcpServers ?? [],
+    ...(opts.addDirs && opts.addDirs.length > 0 ? { additionalDirectories: [...opts.addDirs] } : {}),
+  }
+  const r = await host.request('session/fork', params, 30_000, opts.signal)
+  const forkedSid = typeof r.sessionId === 'string' && r.sessionId.trim() !== '' ? r.sessionId.trim() : ''
+  if (forkedSid === '') return null
+  host.rememberModels(forkedSid, r)
+  return { sessionId: forkedSid }
 }

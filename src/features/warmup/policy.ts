@@ -2,11 +2,14 @@
 // constants and the pure "which weekly windows are due" planner.
 // Zero direct HTTP endpoints or spoofed headers — probes run exclusively via
 // the official `agy` CLI binary.
-import { argonSharesGoogleGroup, type FamilyQuotaInfo, type ManagedAccount, type ModelFamily } from '../../common/pool-types.ts'
-import type { WarmupWindowMode } from '../../common/types.ts'
+import { extractHttpsActionUrlFromText } from '../../common/action-url.ts'
+import { isValidationRequiredText } from '../../common/upstream-refusal.ts'
+import { argonSharesGoogleGroup, modelFamilyOf, modelMatches, type FamilyQuotaInfo, type ManagedAccount, type ModelFamily } from '../../common/pool-types.ts'
+import { looksLikeTosViolation, type WarmupWindowMode } from '../../common/types.ts'
 import { isFamilyCooling } from '../../common/quota-bench.ts'
 import { PREFERRED_CLAUDE, PREFERRED_GEMINI_HYDROGEN, PREFERRED_OPENAI } from '../../common/model-lineup.ts'
 import { EFFORT_SUFFIXES } from '../../common/reasoning.ts'
+import { quotaDescriptionOmitsFamily } from '../../domain/quota/buckets.ts'
 
 const CLAUDE55_EFFORT_RE = new RegExp(`^(claude-(?:sonnet|opus)-5-5)-(?:${EFFORT_SUFFIXES.join('|')})$`)
 
@@ -29,13 +32,74 @@ function isWarmupNoiseModel(id: string): boolean {
   return /-sonar$/i.test(lower) || /-image(?:$|-)/i.test(lower) || /-tiered(?:$|-)/i.test(lower)
 }
 
+/**
+ * True when `quotas.openai` is a mirror of the shared third-party (`anthropic`)
+ * quota group rather than an independent OpenAI bucket.
+ *
+ * Antigravity meters Claude and GPT-OSS under one 3P group (`3p-5h`/`3p-weekly`),
+ * so warming `anthropic` already activates the shared window; probing `openai`
+ * on top of it double-probes the same bucket (and fails once `gpt-oss-120b-medium`
+ * is retired upstream).
+ */
+export function openaiSharesAnthropicGroup(account: ManagedAccount): boolean {
+  const anthropic = account.quotas?.anthropic
+  const openai = account.quotas?.openai
+  if (!anthropic || !openai) return false
+  const desc = (openai.description ?? '').trim().toLowerCase()
+  if (desc !== '' && desc.includes('claude')) return true
+  const anthDesc = (anthropic.description ?? '').trim().toLowerCase()
+  return desc !== '' && desc === anthDesc
+}
+
+/**
+ * Whether a quota family on `account` should be treated as an active, distinct
+ * warmup target (used by both the planner and warmup account-state derivation).
+ */
+export function isWarmupFamilyActive(
+  account: ManagedAccount,
+  family: ModelFamily,
+  catalogModels?: readonly { id: string }[],
+): boolean {
+  const quotas = account.quotas ?? {}
+  const q = quotas[family]
+  if (!q) return false
+  // Avoid double-probing the same shared Gemini bucket when Argon is folded into google.
+  if (family === 'argon' && argonSharesGoogleGroup(account) && quotas.google !== undefined) return false
+  // Quota description explicitly lists only other families (e.g. Claude-only 3P mirrored onto openai).
+  if (quotaDescriptionOmitsFamily(family, q.description)) return false
+  // Account's own discovered catalog is authoritative for which families this account can run.
+  const hasCatalog = Array.isArray(catalogModels) && catalogModels.length > 0
+  if (hasCatalog && !catalogModels.some((m) => modelFamilyOf(m.id) === family)) return false
+  // Avoid double-probing the shared 3P bucket when anthropic already covers it.
+  if (
+    family === 'openai'
+    && openaiSharesAnthropicGroup(account)
+    && quotas.anthropic !== undefined
+    && (!hasCatalog || catalogModels.some((m) => modelFamilyOf(m.id) === 'anthropic'))
+  ) {
+    return false
+  }
+  return true
+}
+
 /** Select target CLI model for a given family honoring user monitored_models and live account models. */
 export function pickWarmupModelForFamily(
   family: ModelFamily,
   monitoredModels: readonly string[] = [],
   account?: ManagedAccount,
+  catalogModels?: readonly { id: string }[],
 ): string {
+  const catalogFamilyModels = Array.isArray(catalogModels) && catalogModels.length > 0
+    ? catalogModels.map((m) => m.id).filter((id) => modelFamilyOf(id) === family && !isWarmupNoiseModel(id))
+    : []
+
   if (family === 'argon') {
+    if (catalogFamilyModels.length > 0) {
+      const preferred = monitoredModels.find((m) => catalogFamilyModels.some((c) => modelMatches(m, c)))
+      if (preferred) return toCliWarmupModel(preferred)
+      const directArgon = catalogFamilyModels.find((id) => id.toLowerCase().includes('gemini-4-argon'))
+      return toCliWarmupModel(directArgon ?? catalogFamilyModels[0]!)
+    }
     if (account?.quotas?.argon?.models?.length) {
       const m = account.quotas.argon.models.find((x) => x.modelId.includes('argon') && !isWarmupNoiseModel(x.modelId))
       if (m) return toCliWarmupModel(m.modelId)
@@ -43,9 +107,11 @@ export function pickWarmupModelForFamily(
     return 'gemini-4-argon'
   }
   if (family === 'anthropic') {
-    const accountModels = account?.quotas?.anthropic?.models?.map((m) => m.modelId).filter((id) => !isWarmupNoiseModel(id)) ?? []
+    const accountModels = catalogFamilyModels.length > 0
+      ? catalogFamilyModels
+      : (account?.quotas?.anthropic?.models?.map((m) => m.modelId).filter((id) => !isWarmupNoiseModel(id)) ?? [])
     if (accountModels.length > 0) {
-      const preferred = monitoredModels.find((m) => accountModels.includes(m))
+      const preferred = monitoredModels.find((m) => accountModels.some((c) => modelMatches(m, c)))
       if (preferred) return toCliWarmupModel(preferred)
 
       const sonnet = accountModels.find((m) => m.includes('sonnet'))
@@ -58,11 +124,27 @@ export function pickWarmupModelForFamily(
     return toCliWarmupModel(found ?? PREFERRED_CLAUDE)
   }
   if (family === 'openai') {
+    if (catalogFamilyModels.length > 0) {
+      const preferred = monitoredModels.find((m) => catalogFamilyModels.some((c) => modelMatches(m, c)))
+      if (preferred) return toCliWarmupModel(preferred)
+      return toCliWarmupModel(catalogFamilyModels[0]!)
+    }
     const accountModels = account?.quotas?.openai?.models?.map((m) => m.modelId).filter((id) => !isWarmupNoiseModel(id)) ?? []
     const found = monitoredModels.find((m) => m.toLowerCase().includes('gpt'))
     if (found) return toCliWarmupModel(found)
     if (accountModels.length > 0) return toCliWarmupModel(accountModels[0]!)
     return toCliWarmupModel(PREFERRED_OPENAI)
+  }
+  if (catalogFamilyModels.length > 0) {
+    const preferred = monitoredModels.find((m) => {
+      const normalized = toCliWarmupModel(m)
+      return !normalized.toLowerCase().includes('argon') && catalogFamilyModels.some((c) => modelMatches(normalized, c))
+    })
+    if (preferred) return toCliWarmupModel(preferred)
+    const liveHydrogen = catalogFamilyModels.find((id) => id.toLowerCase().includes('hydrogen'))
+    if (liveHydrogen) return toCliWarmupModel(liveHydrogen.replace(/-(?:low|medium|high|xhigh|max)$/i, ''))
+    const nonOrchestrator = catalogFamilyModels.find((id) => !id.toLowerCase().includes('orchestrator'))
+    return toCliWarmupModel((nonOrchestrator ?? catalogFamilyModels[0]!).replace(/-(?:low|medium|high|xhigh|max)$/i, ''))
   }
   const found = monitoredModels.find((m) => m.toLowerCase().includes('gemini') && !m.toLowerCase().includes('argon'))
   if (found) return toCliWarmupModel(found)
@@ -85,8 +167,12 @@ export interface WarmupResult {
   skipped?: boolean
   skipReason?: string
   terminal?: boolean
+  validationRequired?: boolean
 }
 
+export const FIVE_H_WINDOW_MS = 5 * 3_600_000
+export const SEVEN_DAYS_MS = 7 * 24 * 3_600_000
+export const SLIDING_IDLE_TOLERANCE_MS = 2 * 60_000
 export const SIX_DAYS_MS = 6 * 24 * 3600 * 1000
 export const FOUR_HOURS_MS = 4 * 3600 * 1000
 export const THIRTY_DAYS_MS = 30 * 24 * 3600 * 1000
@@ -169,86 +255,46 @@ export function skippedWarmupResult(
   }
 }
 
-function warmupDue(params: {
-  quota: FamilyQuotaInfo
+function windowWarmupDue(params: {
+  resetIso: string | undefined
+  updatedAt: number | undefined
+  windowMs: number
+  cooldownMs: number
   force: boolean
   ignoreFailureBackoff?: boolean
   now: number
   historyKey: string
   slidingIdle?: boolean
   isCoolingDown(key: string, cooldownMs: number): boolean
+  lastRecordedAt?(key: string): number | undefined
 }): { shouldWarm: boolean; failureKey: string } {
-  const { quota, force, ignoreFailureBackoff, now, historyKey, slidingIdle, isCoolingDown } = params
+  const { resetIso, updatedAt, windowMs, cooldownMs, force, ignoreFailureBackoff, now, historyKey, slidingIdle, isCoolingDown, lastRecordedAt } = params
   let shouldWarm = false
-  // `ignoreFailureBackoff` is only sent by the manual warmup button. A user who
-  // clicks "warm up" on a window that is still idle (100%) must get a probe:
-  // the success cooldown only records that a probe ran, not that the window
-  // started, so it must not swallow the click. Active windows never reach here.
-  const hasRecentWarmup = !ignoreFailureBackoff && isCoolingDown(historyKey, SIX_DAYS_MS)
+  const resetTs = resetIso ? Date.parse(resetIso) : Number.NaN
+  const windowExpired = Number.isFinite(resetTs) && now >= resetTs + 15_000
+  const lastSuccessAt = lastRecordedAt?.(historyKey)
+  // An expired reset boundary invalidates a success recorded BEFORE that reset,
+  // allowing expired windows to reactivate promptly on the next tick.
+  const expiredSupersedesCooldown =
+    windowExpired &&
+    lastSuccessAt !== undefined &&
+    lastSuccessAt < resetTs + 15_000
+  const hasRecentWarmup =
+    !ignoreFailureBackoff &&
+    !expiredSupersedesCooldown &&
+    isCoolingDown(historyKey, cooldownMs)
 
   if (force) {
     shouldWarm = true
   } else if (hasRecentWarmup && slidingIdle) {
     shouldWarm = !isCoolingDown(historyKey, SLIDING_IDLE_RETRY_MS)
   } else if (!hasRecentWarmup) {
-    if (slidingIdle) {
-      shouldWarm = true
-    } else if (!quota.weeklyResetTime) {
+    if (slidingIdle || !resetIso || !Number.isFinite(resetTs) || windowExpired) {
       shouldWarm = true
     } else {
-      const resetTs = Date.parse(quota.weeklyResetTime)
-      if (isNaN(resetTs)) {
+      const anchorMs = typeof updatedAt === 'number' && Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : now
+      if (resetTs - anchorMs >= cooldownMs) {
         shouldWarm = true
-      } else {
-        const remainingMs = resetTs - now
-        // Wait 15s past resetTime so probes never fire before the old window actually expires.
-        if (now >= resetTs + 15_000 || remainingMs >= SIX_DAYS_MS) {
-          shouldWarm = true
-        }
-      }
-    }
-  }
-
-  const failureKey = `${historyKey}:failed`
-  if (shouldWarm && !force && !ignoreFailureBackoff && isCoolingDown(failureKey, FAILURE_BACKOFF_MS)) {
-    shouldWarm = false
-  }
-  return { shouldWarm, failureKey }
-}
-
-function warmup5hDue(params: {
-  quota: FamilyQuotaInfo
-  force: boolean
-  ignoreFailureBackoff?: boolean
-  now: number
-  historyKey: string
-  slidingIdle?: boolean
-  isCoolingDown(key: string, cooldownMs: number): boolean
-}): { shouldWarm: boolean; failureKey: string } {
-  const { quota, force, ignoreFailureBackoff, now, historyKey, slidingIdle, isCoolingDown } = params
-  let shouldWarm = false
-  // Manual click: see warmupDue.
-  const hasRecentWarmup = !ignoreFailureBackoff && isCoolingDown(historyKey, FOUR_HOURS_MS)
-
-  if (force) {
-    shouldWarm = true
-  } else if (hasRecentWarmup && slidingIdle) {
-    shouldWarm = !isCoolingDown(historyKey, SLIDING_IDLE_RETRY_MS)
-  } else if (!hasRecentWarmup) {
-    if (slidingIdle) {
-      shouldWarm = true
-    } else if (!quota.resetTime) {
-      shouldWarm = true
-    } else {
-      const resetTs = Date.parse(quota.resetTime)
-      if (isNaN(resetTs)) {
-        shouldWarm = true
-      } else {
-        const remainingMs = resetTs - now
-        // Wait 15s past resetTime so probes never fire before the old 5h window expires.
-        if (now >= resetTs + 15_000 || remainingMs >= FOUR_HOURS_MS) {
-          shouldWarm = true
-        }
       }
     }
   }
@@ -271,13 +317,15 @@ export function planWarmupTargets(params: {
   force: boolean
   ignoreFailureBackoff?: boolean
   configuredModels: readonly string[] | undefined
+  catalogModels?: readonly { id: string }[]
   windows?: WarmupWindowMode
   slidingIdleKeys?: ReadonlySet<string>
   now: number
   isCoolingDown(key: string, cooldownMs: number): boolean
+  lastRecordedAt?(key: string): number | undefined
   hasModelSpecificPark?: (identity: string, family: ModelFamily) => boolean
 }): WarmupPlan {
-  const { account, force, ignoreFailureBackoff, configuredModels, windows = 'weekly', slidingIdleKeys, now, isCoolingDown, hasModelSpecificPark } = params
+  const { account, force, ignoreFailureBackoff, configuredModels, catalogModels, windows = 'weekly', slidingIdleKeys, now, isCoolingDown, lastRecordedAt, hasModelSpecificPark } = params
   const identity = account.email || account.id
 
   if (configuredModels !== undefined && configuredModels.length === 0) {
@@ -292,12 +340,11 @@ export function planWarmupTargets(params: {
   const check5h = windows === '5h' || windows === 'both'
 
   for (const fam of families) {
-    // Avoid double-probing the same shared Gemini bucket when Argon is folded into google.
-    if (fam === 'argon' && argonSharesGoogleGroup(account) && quotas.google !== undefined) continue
+    if (!isWarmupFamilyActive(account, fam, catalogModels)) continue
     const q: FamilyQuotaInfo | undefined = quotas[fam]
     if (!q) continue
     if (!force && isFamilyCooling(account, fam, now)) continue
-    const model = pickWarmupModelForFamily(fam, monitored, account)
+    const model = pickWarmupModelForFamily(fam, monitored, account, catalogModels)
     // Parked: the specific model is gone upstream (see MODEL_UNAVAILABLE_PARK_MS).
     // Switching to another model or clicking manual warmup unblocks immediately;
     // legacy family-only `:parked` entries apply only when no per-model park exists.
@@ -313,7 +360,19 @@ export function planWarmupTargets(params: {
       if (weeklyFrac !== undefined && weeklyFrac >= 0.999) {
         const historyKey = `${identity}:${fam}:weekly`
         const slidingIdle = slidingIdleKeys?.has(historyKey) === true
-        const { shouldWarm, failureKey } = warmupDue({ quota: q, force, ignoreFailureBackoff, now, historyKey, slidingIdle, isCoolingDown })
+        const { shouldWarm, failureKey } = windowWarmupDue({
+          resetIso: q.weeklyResetTime,
+          updatedAt: q.updatedAt,
+          windowMs: SEVEN_DAYS_MS,
+          cooldownMs: SIX_DAYS_MS,
+          force,
+          ignoreFailureBackoff,
+          now,
+          historyKey,
+          slidingIdle,
+          isCoolingDown,
+          lastRecordedAt,
+        })
         if (shouldWarm) {
           const target: WarmupTarget = { family: fam, model, historyKey, failureKey, window: 'weekly', ...(slidingIdle ? { slidingIdle: true } : {}) }
           targets.push(target)
@@ -327,7 +386,19 @@ export function planWarmupTargets(params: {
       if (fiveHFrac !== undefined && fiveHFrac >= 0.999) {
         const historyKey = `${identity}:${fam}:5h`
         const slidingIdle = slidingIdleKeys?.has(historyKey) === true
-        const { shouldWarm, failureKey } = warmup5hDue({ quota: q, force, ignoreFailureBackoff, now, historyKey, slidingIdle, isCoolingDown })
+        const { shouldWarm, failureKey } = windowWarmupDue({
+          resetIso: q.resetTime,
+          updatedAt: q.updatedAt,
+          windowMs: FIVE_H_WINDOW_MS,
+          cooldownMs: FOUR_HOURS_MS,
+          force,
+          ignoreFailureBackoff,
+          now,
+          historyKey,
+          slidingIdle,
+          isCoolingDown,
+          lastRecordedAt,
+        })
         if (shouldWarm) {
           const existing = byFamilyModel.get(`${fam}:${model}`)
           if (existing) {
@@ -344,7 +415,7 @@ export function planWarmupTargets(params: {
   }
 
   if (targets.length === 0 && force) {
-    const fallbackModel = pickWarmupModelForFamily('google', monitored, account)
+    const fallbackModel = pickWarmupModelForFamily('google', monitored, account, catalogModels)
     targets.push({
       family: 'google',
       model: fallbackModel,
@@ -376,15 +447,17 @@ export interface WarmupErrorInfo {
  */
 export function describeWarmupError(status: number, body: string): WarmupErrorInfo {
   const detail = body.trim().slice(0, 2000)
+  const parsedActionUrl = extractHttpsActionUrlFromText(body)
   const appealUrl =
     /"appeal_url"\s*:\s*"([^"]+)"/.exec(body)?.[1] ??
-    /(https:\/\/forms\.gle\/[A-Za-z0-9_-]+)/.exec(body)?.[1]
+    /(https:\/\/forms\.gle\/[A-Za-z0-9_-]+)/.exec(body)?.[1] ??
+    (parsedActionUrl?.startsWith('https://forms.gle/') ? parsedActionUrl : undefined)
   const validationUrl =
+    (parsedActionUrl && !parsedActionUrl.startsWith('https://forms.gle/') && !parsedActionUrl.startsWith('https://support.google.com/') ? parsedActionUrl : undefined) ??
     /"validation_url"\s*:\s*"([^"]+)"/.exec(body)?.[1] ??
     /(https:\/\/accounts\.google\.com\/[^\s"')]+)/.exec(body)?.[1]
-  const terminal =
-    /TOS_VIOLATION|violation of Terms of Service|service has been disabled in this account/i.test(body)
-  const isValidation = !terminal && /VALIDATION_REQUIRED|verify your account/i.test(body)
+  const terminal = looksLikeTosViolation(body)
+  const isValidation = !terminal && isValidationRequiredText(body)
   const suffix = appealUrl
     ? ` Appeal: ${appealUrl}`
     : isValidation && validationUrl

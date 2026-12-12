@@ -37,8 +37,13 @@ export interface OrchestrationButtonProps {
 export function OrchestrationButton(props: OrchestrationButtonProps): unknown {
   const { status } = useAgyStatus()
   const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
-  const { snapshot, unavailable } = useOrchestration(sessionId)
-  if (!isUiVisible(status, 'showOrchestration') || !canOpenOrchestrationTab(status)) return null
+  // Pass the visibility decision INTO the hook: calling it unconditionally kept
+  // a 1.2s/5s `/orchestration` poll alive while the chip itself was hidden
+  // (issue #269). `enabled` is a hook dependency, so flipping the toggle starts
+  // or stops the loop without remounting.
+  const visible = isUiVisible(status, 'showOrchestration') && canOpenOrchestrationTab(status)
+  const { snapshot, unavailable } = useOrchestration(sessionId, visible)
+  if (!visible) return null
   const liveRunning = Math.max(0, Math.floor(props.liveRunning ?? 0))
   const style = { padding: '2px 8px', fontSize: '11px', gap: '4px' } as const
   const open = (): void => {
@@ -46,6 +51,10 @@ export function OrchestrationButton(props: OrchestrationButtonProps): unknown {
   }
   const count = (n: number): unknown =>
     h('span', { style: { color: EXECUTOR, fontSize: '10.5px', fontWeight: 700 } }, String(n))
+  const orchLabel = (() => {
+    const v = props.t('orch.btn');
+    return v === 'orch.btn' ? '编排' : v;
+  })();
   if (snapshot === null) {
     return h(
       Button,
@@ -59,7 +68,7 @@ export function OrchestrationButton(props: OrchestrationButtonProps): unknown {
         onClick: open,
       },
       h('span', { style: { color: liveRunning > 0 ? EXECUTOR : 'var(--agy-text-secondary)', fontSize: '11px' } }, liveRunning > 0 ? '◐' : '◈'),
-      h('span', { style: { color: 'var(--agy-text-secondary)', fontSize: '10.5px' } }, '编排'),
+      h('span', { style: { color: 'var(--agy-text-secondary)', fontSize: '10.5px' } }, orchLabel),
       liveRunning > 0 ? count(liveRunning) : null,
     )
   }
@@ -85,7 +94,7 @@ export function OrchestrationButton(props: OrchestrationButtonProps): unknown {
       onClick: open,
     },
     h('span', { style: { color, fontSize: '11px' }, title: live ? '本轮进行中' : '上一轮已结束' }, live ? '◐' : '◈'),
-    h('span', { style: { color: 'var(--agy-text-secondary)', fontSize: '10.5px' } }, active === undefined ? '编排' : LABEL[active.role] ?? '编排'),
+    h('span', { style: { color: 'var(--agy-text-secondary)', fontSize: '10.5px' } }, active === undefined ? orchLabel : LABEL[active.role] ?? orchLabel),
     active !== undefined && active.short !== ''
       ? h('span', { style: { color, fontWeight: 700, fontSize: '10.5px' } }, active.short)
       : null,

@@ -18,7 +18,7 @@ import type { LlmFailure, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { isAgyFailureBanner, isAgyQuotaBannerLine, isNonConsumableResultError, type AgyEvent, type RawUsage } from '../../common/types.ts'
 import { type CompactionNotice, renderCompactionMarker } from '../../common/compaction.ts'
 import { buildGoalCompleteToolCallBlock, buildPlanExitToolCallBlock, type GoalContext, type HostToolSupport } from '../../host/dsh-goal.ts'
-import { askSynthesisChunks, isAcpAskStep, type AskStepLike } from '../../host/dsh-ask.ts'
+import { askSynthesisChunks, trailingAskQuestions, type AskStepLike } from '../../host/dsh-ask.ts'
 import { composeThinkingText } from './thoughts.ts'
 import { splitPendingEmbedFragment, splitPendingMarkdownLink, splitPendingWarn, stripQuotaBannerLines, suffixDelta } from './text.ts'
 import { formatAssistantText } from './text-format.ts'
@@ -94,6 +94,8 @@ export interface EventMapperOptions {
   supportsAskUser?: HostToolSupport
   /** Compaction notice to emit at the beginning of the turn if history was compacted. */
   compactionNotice?: CompactionNotice
+  /** Starting block index (offset past any pre-spawn status notice block). */
+  initialBlockIdx?: number
 }
 
 export class EventMapper {
@@ -122,6 +124,7 @@ export class EventMapper {
   // file:// → / rewrite sees a complete link instead of half of one.
   private pendingLinkFrag = ''
   private pendingWarnFrag = ''
+  private pendingLeadingWs = ''
   private readonly toolCallStates = new Map<string, ToolCallState>()
   private emittedCompactionNotice = false
   /** The span's last tool step: a trailing `ask_question` becomes the host's question card. */
@@ -129,6 +132,9 @@ export class EventMapper {
 
   constructor(private readonly opts: EventMapperOptions) {
     this.sawTextStep = opts.initialSawText === true
+    if (opts.initialBlockIdx !== undefined && Number.isSafeInteger(opts.initialBlockIdx) && opts.initialBlockIdx >= 0) {
+      this.blockIdx = opts.initialBlockIdx
+    }
   }
 
   /** Whether a terminal finish chunk has been emitted. */
@@ -146,28 +152,28 @@ export class EventMapper {
     const raw = this.pendingWarnFrag
     this.pendingWarnFrag = ''
     if (dropQuotaBanner && (isAgyQuotaBannerLine(raw) || isAgyFailureBanner(raw))) return
+    const text = this.pendingLeadingWs + raw
+    this.pendingLeadingWs = ''
     this.sawTextStep = true
     yield* this.ensureBlock('text')
-    const d = this.appendDelta(formatAssistantText(raw, this.opts.mediaBaseUrl))
+    const d = this.appendDelta(formatAssistantText(text, this.opts.mediaBaseUrl))
     if (d) yield d
   }
 
   private *flushPendingEmbed(): Generator<StreamChunk> {
     yield* this.flushPendingWarn(true)
-    if (this.pendingLinkFrag !== '') {
-      // No more chunks are coming: emit the held link tail so nothing is lost.
-      const tail = this.pendingLinkFrag
-      this.pendingLinkFrag = ''
+    for (const tail of [this.pendingLinkFrag, this.pendingEmbedFrag]) {
+      if (tail === '') continue
+      const text = this.pendingLeadingWs + tail
+      this.pendingLeadingWs = ''
+      this.sawTextStep = true
       yield* this.ensureBlock('text')
-      const d = this.appendDelta(formatAssistantText(tail, this.opts.mediaBaseUrl))
+      const d = this.appendDelta(formatAssistantText(text, this.opts.mediaBaseUrl))
       if (d) yield d
     }
-    if (this.pendingEmbedFrag === '') return
-    const raw = this.pendingEmbedFrag
+    this.pendingLinkFrag = ''
     this.pendingEmbedFrag = ''
-    yield* this.ensureBlock('text')
-    const d = this.appendDelta(formatAssistantText(raw, this.opts.mediaBaseUrl))
-    if (d) yield d
+    this.pendingLeadingWs = ''
   }
 
   private *ensureBlock(type: 'text' | 'reasoning'): Generator<StreamChunk> {
@@ -236,12 +242,6 @@ export class EventMapper {
     const d = this.appendDelta(composeThinkingText(thoughtTokens, text, bannerAlreadyShown))
     if (d) yield d
   }
-
-  /**
-   * Map one event. `absIndex` is the event's position in the run recording;
-   * it mints the mirror callId and is what continuation detection parses
-   * back out of the DSH message list.
-   */
 
   /**
    * Flush any thinking prose that resolved in the DB after its banner-only
@@ -327,6 +327,7 @@ export class EventMapper {
           yield* this.emitThinking(ev.stepKey, absIndex, thoughtTokens, true)
         }
         let d: StreamChunk | null = null
+        const atSpanTextStart = this.openType !== 'text' && this.totalTextOutput === ''
         if (ev.fragment === true) {
           // Sequential fragment (text_delta): hold incomplete `⚠` quota banners
           // and `<agent-embed>` tags across chunk boundaries.
@@ -339,18 +340,24 @@ export class EventMapper {
             const linkSplit = splitPendingMarkdownLink(this.pendingLinkFrag + embedSplit.ready)
             this.pendingLinkFrag = linkSplit.pending
             if (linkSplit.ready !== '') {
-              this.sawTextStep = true
-              yield* this.ensureBlock('text')
-              const processedText = formatAssistantText(linkSplit.ready, this.opts.mediaBaseUrl)
-              const acc = (this.emittedByKey.get(ev.stepKey) ?? '') + processedText
-              this.emittedByKey.set(ev.stepKey, acc)
-              d = this.appendDelta(processedText)
+              if (atSpanTextStart && linkSplit.ready.trim() === '') {
+                if (this.pendingLeadingWs.length < 256) this.pendingLeadingWs += linkSplit.ready
+              } else {
+                const rawText = this.pendingLeadingWs + linkSplit.ready
+                this.pendingLeadingWs = ''
+                this.sawTextStep = true
+                yield* this.ensureBlock('text')
+                const processedText = formatAssistantText(rawText, this.opts.mediaBaseUrl)
+                const acc = (this.emittedByKey.get(ev.stepKey) ?? '') + processedText
+                this.emittedByKey.set(ev.stepKey, acc)
+                d = this.appendDelta(processedText)
+              }
             }
           }
         } else {
           // Cumulative snapshot: emit only the grown suffix (without agy quota banners).
           const cleaned = stripQuotaBannerLines(ev.text)
-          if (cleaned !== '') {
+          if (cleaned !== '' && !(atSpanTextStart && cleaned.trim() === '')) {
             this.sawTextStep = true
             yield* this.ensureBlock('text')
             const processedText = formatAssistantText(cleaned, this.opts.mediaBaseUrl)
@@ -386,8 +393,9 @@ export class EventMapper {
             if (d) yield d
           } else {
             const prev = this.emittedByKey.get(ev.stepKey) ?? ''
-            const delta = suffixDelta(prev, ev.text)
-            this.emittedByKey.set(ev.stepKey, ev.text)
+            // ACP thought chunks are deltas; snapshots still use suffixDelta (issue #322).
+            const delta = ev.fragment === true ? ev.text : suffixDelta(prev, ev.text)
+            this.emittedByKey.set(ev.stepKey, ev.fragment === true ? prev + ev.text : ev.text)
             const d = this.appendDelta(delta)
             if (d) yield d
           }
@@ -446,7 +454,7 @@ export class EventMapper {
         this.announcedTools.add(ev.stepKey)
         // agy's question becomes the host's own card at the result: let the span run on
         // instead of cutting a mirror card that would ask the same thing twice.
-        if (this.opts.supportsAskUser && isAcpAskStep(ev)) return
+        if (this.opts.supportsAskUser && trailingAskQuestions(ev) !== null) return
         if (!this.canCutOnTool()) return // auxiliary calls or unavailable agy_tool mirror: do not emit doomed tool-call
         yield* this.flushBannerOnlyThoughts()
         yield* this.flushPendingEmbed()

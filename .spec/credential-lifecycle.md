@@ -29,12 +29,12 @@
 
 `isAuthoritativeAuthError(message)`（`src/common/types/failures.ts`）**仅匹配精确的 OAuth / 账号撤销错误码**：
 
-- 匹配：`invalid_grant`、`invalid_client`、`unauthorized_client`、`token_revoked`、`account_disabled`、`user_disabled`、`token has been expired or revoked`、`TOS_VIOLATION`。
+- 匹配：`invalid_grant`、`invalid_client`、`unauthorized_client`、`token_revoked`、`account_disabled`、`user_disabled`、`token has been expired or revoked`、`TOS_VIOLATION`；以及 Google 账号拒答 `VALIDATION_REQUIRED` / `verify your account` / `account verification required`——这三类拒答的模式统一由 `src/common/upstream-refusal.ts` 定义（见 [quota-and-risk-control.md](quota-and-risk-control.md) §4.2），本判定、`pool-health.ts` 的 `isTerminalAuthError` / `isValidationRequiredAuthError` 与 `diagnostics.ts` 的 `looksLike*` 都只是它的别名，因此不会出现「号池已标记需验证、对话报错却归类成别的东西」的脑裂。
 - **严禁裸匹配宽泛词 `disabled`**：`agy` 运行日志中常含 `auto-update disabled`、`telemetry disabled`、`sandbox disabled`，或普通报错含 `model is disabled`；裸匹配 `/disabled/i` 会短路 `looksLikeAuthVerificationJitter()` 并绕过 `AUTH_CONFIRM_STRIKES = 2` 直接将健康账号打入 `authRequired`！
 - **同秒日志增量读取（`src/host/agy-log.ts`）**：`snapshotAgyLogs()` 记录 `Map<filename, byteOffset>` 而非仅文件名集合；同一秒内多次 `agy` 进程共享同一 `cli-YYYYMMDD_HHMMSS.log` 时，`readAgyRunLogText()` 按字节偏移读取新增尾部，确保 `keyringAuth: timed out` 等网络抖动证据永不丢失（issue #71 深化）。
 - **第三方 MCP 鉴权错误隔离**：stderr 中明确带 MCP 服务前缀的鉴权报错不归因于 Google Antigravity 账号登出。
 - **Windows 凭据槽瞬时网络错误与文件缺失解耦**：`resolvePrimaryCredentialAt` 因网络不可达无法在线核验主账号身份时，抛可重试瞬时错误而非把当前调度的辅账号标为 `authRequired`；仅当账号自身凭据文件确实缺失或损坏时才标 `authRequired`。
-- **macOS 启动钥匙串自愈无损化（`boot-hygiene.ts` / `keychain.ts`）**：`security` 命令超时不删除隔离钥匙串文件；`restoreTokenFromMacKeychain` 复用统一的 `unwrapGoKeyringPayload`（同时兼容 `go-keyring-base64:` 与明文 JSON）。
+- **macOS 启动钥匙串自愈无损化（`boot-hygiene.ts` / `keychain.ts`）**：`security` 命令超时不删除隔离钥匙串文件；`restoreTokenFromMacKeychain` 复用统一的 `unwrapGoKeyringPayload`（同时兼容 `go-keyring-base64:` 与明文 JSON）。启用 `macFileAuthOnly` 时，`quarantineIsolatedKeychain()` 仅针对非 `systemHome` 的隔离账号目录、在不调用 `security` 且不跟随符号链接的前提下，将遗留的 `Library/Keychains/login.keychain-db` 重命名隔离为 `login.keychain-db.quarantine-*`（保留最近 2 份并完整保留 `antigravity-oauth-token`，issue #333）。
 - **Windows 槽位必须是「解信封后的文档」（issue #203）**：AGY 桌面版通过 Go `keyring` 写入 `gemini:antigravity` 的内容带 `go-keyring-base64:` 前缀。`parseCredentialDoc()` 必须先 `unwrapGoKeyringPayload()` 再 `JSON.parse`，否则真实槽位被当成垃圾 → `credentialFingerprint()` 返回 null → `isExternalSlotSignIn()` 恒为 false → `respectExternalSignIn` 失效、主账号覆盖外部登录。信封知识只存在于 `src/common/go-keyring.ts`，`domain/credentials` 不依赖 `runtime/`。
 - **macOS/Linux `systemHome` 与 OS 钥匙串互不踩踏（`token.ts` / `services.ts`）**：
   - 隔离池账号使用各自目录的 `Library/Keychains/login.keychain-db`（macOS）与 `.gemini/antigravity-cli/antigravity-oauth-token`，绝不触碰系统默认钥匙串；仅 `systemHome`（`acc_primary`）与 `Antigravity.app` / 系统终端 `agy` 共用单一钥匙串项（`service=gemini, account=antigravity`）。
@@ -48,7 +48,7 @@
 | 状态原因 | 判定特征 | 自动恢复语义 | UI 呈现 |
 | --- | --- | --- | --- |
 | `tos`（终态封禁） | `TOS_VIOLATION` / `violation of Terms of Service`（含 `appeal_url`） | **粘性隔离（#114）**：`clearAuthRequired(id, false)`、`needsAuthReverify()` 与配额自愈均不清除；仅用户显式重新授权/导入（`force = true`）可解除 | 红标「已封禁 (ToS)」+ 可点击 `appeal_url` |
-| `validation`（临时人机/手机验证） | `VALIDATION_REQUIRED` / `Verify your account`（含 `validation_url`） | 允许后台重验与验证完成后恢复；配额成功**不**清标（token 仍有效，issue #114 同理） | 红标「需安全验证」+ 可点击 `validation_url`，不误导重走 OAuth |
+| `validation`（临时人机/手机验证） | `VALIDATION_REQUIRED` / `Verify your account`（含 `validation_url`） | 仅权威配额恢复（`retrieveUserQuotaSummary` 成功或 `agy -p /usage` 权威成功）可解除；`healAuthFlagsFromQuota()` 零网络缓存不自动清标（token 仍有效，issue #114 同理） | 红标「需安全验证」+ 可点击/复制的 `validation_url`（优先最新 `quotaUnavailable.actionUrl`、自动将空 `authuser` 绑定至 `acc.email`），不误导重走 OAuth |
 | `relogin`（凭据过期/撤销） | 权威 `invalid_grant` / `revoked` / `unauthorized_client`，或连续 2 次非权威确认后升级 | 任意有效请求/配额成功即自动 `clearAuthRequired(id, false)`；快速复核窗口 2m（见下） | 红标「需重新登录」 |
 | `review`（待复核，非权威标记） | `authRequired` 且 `authError` 不含权威 OAuth 码、不是 TOS/验证（典型：agy 裸 "not signed in" 横幅、身份无法证明） | 后台快速复核（2m→30m 退避）或任何更新的配额快照即可清除 | **黄标**「认证复核中」，tooltip 说明无需重新登录；账号仍暂时不参与轮换 |
 
@@ -125,3 +125,9 @@
 - **`oauth-personal` 消费级兼容**：`isNonConsumerCredential()` 在无 `project_id` / `wif_provider` 时将 `'consumer'` 与 `agy 1.5.20` 的 `'oauth-personal'` 同视为消费级凭据；`hasRefreshToken()` 先解包 `go-keyring-base64:` 再校验，`saveCredentialBackup()` 走原子替换写 `.bak`。
 - **锁顺序与幂等释放**：`AsyncMutex` 与 `SlotLease.release()` 严格幂等；`.credential-slot.lock` 仅在实际读写校验槽位时持有（绝不跨 `resolvePrimaryCredentialAt` 网络请求或 `drainPrimaryFastRuns` 持有），且使用 `nonce` + rename-verify 消除陈旧锁清理 TOCTOU；`recoverPrimarySlotAt`、`QuotaService.readCliUsageFamilies` 与 `probeCliPlanTierWithGate` 统一持有 `credentialSlotMutex` + `.credential-slot.lock`。
 - **锚点**：`test/domain/phase1-pool-quota-warmup-catalog.test.ts`。
+
+## 6. Gemini API Key 独立鉴权模式（`authMode: 'gemini_api_key'`）
+
+- **密钥隔离落盘**：明文密钥通过 `writeGeminiApiKey()` 原子写入 `stateDir()/gemini-api-key.secret`（权限 `0o600`），与 `settings.json` / `runtime-overrides.json` 及各 OAuth 账号目录完全隔离；HTTP `/status`、`/config/gemini-key`、`/agy gemini-key` 等所有出站响应仅允许暴露 `{ configured, masked, baseUrl }`，**严禁**回显原始密钥。
+- **专属 HOME 与环境变量注入**：`ensureGeminiKeyHome()` 在 `stateDir()/gemini-key-home/.gemini/antigravity-cli/settings.json` 原地维护 `"modelProvider": "gemini"`；仅当 `cfg.authMode === 'gemini_api_key'` 且密钥存在时，`buildAgyEnv()` 注入 `GEMINI_API_KEY`（及非空 `cfg.geminiBaseUrl` 对应的 `GOOGLE_GEMINI_BASE_URL`）。
+- **调度与槽位绕过**：`selectSessionAccount()` 在 `gemini_api_key` 模式下直选 `buildGeminiKeyAccount()`（`GEMINI_KEY_ACCOUNT_ID`，缺失密钥即抛 `Err.AUTH`），所有 `isGeminiKeyAccountId(id)` 路径均跳过 Windows 凭据槽、`ensureFreshToken` 与 OAuth 令牌校验。锚点：`test/host/gemini-key-mode.test.ts`。

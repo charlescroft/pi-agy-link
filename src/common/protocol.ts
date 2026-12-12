@@ -35,7 +35,19 @@ export interface BridgeLease {
   serverName: string
   bind(owner: string): string
   resume(): void
-  close(): void
+  /**
+   * Keep the bound route alive across a mid-turn continuation cut (e.g.
+   * `agy_tool` mirroring replay) until `until` settles, the host turn aborts,
+   * or the next step takes over.
+   */
+  hold?(until: Promise<void>): void
+  /** Release the route. Returns true when it released synchronously. */
+  close(): boolean
+  /**
+   * Wait (bounded) for an in-flight PTC dispatch owned by this step to finish
+   * emitting its session events before the host closes the turn (issue #304).
+   */
+  drain?(): Promise<void>
 }
 
 export type AgyGenerateOptions = Omit<GenerateOptions, 'purpose'> & {
