@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.1.0 (2026-12-12)
+
+### English
+
+- **Pi Tool Isolation & Reverse MCP Bridge Cleanup (`src/pi/index.ts`, `src/pi/pi-types.d.ts`)**:
+  - **Native `agy_tool` Hiding**: Registered `agy_tool` with `defaultActive: false` and `prepareLoadout: () => ({ hiddenDeclarations: ['agy_tool'] })` (and `agy_ask` with `defaultActive: cfg.askTool`) so mirror tools are completely invisible to all LLM tool declarations (zero schema tokens) while remaining callable by Pi's tool dispatcher.
+  - **Non-AGY History Sanitization**: Added `pi.on('context')` rewriting of historical `agy_tool` `toolCall`/`toolResult` records into deterministic plain-text summaries folded into the preceding `assistant` message (strict `user`/`assistant` alternation preserved, 1600-char summary cap), preventing third-party models from hallucinating `agy_tool` calls after mid-session provider switches.
+  - **Reverse MCP Bridge Safe Default & Auto-Pruning**: Defaulted `mcpBridge: false` in Pi (preventing `no active ExtensionToolContext` deadlocks and stale `dsh-tools-*` accumulation), added automatic `pruneStaleDshBridgeConfigs()` cleanup on boot/disable, and excluded native-overlapping base tools (`read/write/edit/bash/find/grep/ls`) if manually enabled.
+  - **Custom Plugin Source Install**: Added `/agy plugin install <path|git-url>` via `installAgyPluginSource()` (`src/host/agy-plugins.ts`).
+- **Sync upstream `dsh-agy-link` (`v0.6.127` → `v0.6.159`)**:
+  - **ACP Stability, Thinking & Usage (`v0.6.128`–`v0.6.151`)**: Pool-local single-owner ACP resume with real OS exit confirmation (PR #316); incremental thinking chunk concatenation (issue #322); stable plan mode and rejection of cumulative usage envelopes (issues #319, #320); automatic retry on transient ACP executor step-mismatch banners (PR #317); ACP cache hit-rate optimization, `scheduleRelease` wakeup fix, macOS keychain prompt fix, and human-steer async hold yield (`v0.6.141`); async hold exemption for `IsDaemon`/cron tasks and cancelled/expired timer hang fix (`v0.6.140`, `v0.6.144`); post-tool thinking-only empty-turn self-heal (`v0.6.128`); stray reaper ownership checks (`reapStrayAcp`, PR #280).
+  - **Quota, Routing & macOS Keychain Isolation (`v0.6.135`–`v0.6.157`)**: Quarantine legacy `login.keychain-db` on macOS when `macFileAuthOnly` is active (issue #333); preserve readable model names and self-heal placeholder catalog cache (`v0.6.154`); monotonic CLI quota window clamping (PR #328); Plus/Pro Trial tier detection and stale 3P quota cleanup (PR #309); third-party quota exhaustion no longer cools Google/Argon (PR #312); 3-tier waterfall routing, AI Credits (`useG1Credits`), and cross-family active account following (`v0.6.139`); stop probing retired GPT-OSS (PR #284); retire phantom Argon cooldown rows and add idle CLI reaper (`agyReaper`/`agyIdleKillMs`) + decoupled `printTimeout` (`v0.6.135`).
+  - **Compaction, Session Bindings & Media (`v0.6.131`–`v0.6.159`)**: Detect compaction that does not shrink message count (issue #286); isolate aux/borrowed-session one-shot calls from corrupting session watermarks/bindings (issues #273, #275); honor `addDirs` and `enhanceMediaLinks` for media links (issue #344); preserve backward-compatible numeric `autoCompactOverride` in Pi widget state.
+
+### 中文
+
+- **Pi 工具彻底隔离与反向 MCP 桥清理（`src/pi/index.ts`、`src/pi/pi-types.d.ts`）**：
+  - **Pi 原生 `agy_tool` 隐藏**：为 `agy_tool` 启用 `defaultActive: false` 与 `prepareLoadout: () => ({ hiddenDeclarations: ['agy_tool'] })`（`agy_ask` 同步配置 `defaultActive: cfg.askTool`），使镜像工具对所有 LLM 请求的工具声明 100% 不可见（零 schema token 占用），同时仍可被 Pi 工具分发器正常调度渲染卡片。
+  - **非 `agy-link` 模型历史清洗**：新增 `pi.on('context')` 钩子，切到第三方模型时自动将历史中的 `agy_tool` `toolCall`/`toolResult` 确定性折叠进上一条 `assistant` 文本摘要（严格保持 `user`/`assistant` 角色交替，单条结果上限 1600 字符），彻底杜绝第三方模型模仿幻觉调用 `agy_tool`。
+  - **反向 MCP 桥默认关闭与僵尸清理**：Pi 侧默认 `mcpBridge: false`，启动/关闭时自动通过 `pruneStaleDshBridgeConfigs()` 清理所有 `mcp_config.json` 中遗留的僵尸 `dsh-tools-*` 条目与缓存；即使手动开启也排除与 `agy` 原生重叠的 `read/write/edit/bash/find/grep/ls`。
+  - **自定义插件源安装**：新增 `/agy plugin install <path|git-url>`（`src/host/agy-plugins.ts`）。
+- **跟进上游 `dsh-agy-link`（`v0.6.127` → `v0.6.159`）**：
+  - **ACP 稳定性、思考流与用量（`v0.6.128`–`v0.6.151`）**：Pool 级单一所有者 ACP resume 与真实 OS 退出确认（PR #316）；增量 `thinking` 分片拼接（issue #322）；稳定遵守 plan mode 并拒绝累计 usage envelope 误报上下文占用（issues #319, #320）；瞬态 ACP executor step-mismatch 横幅自动重试（PR #317）；ACP 缓存命中率优化、`scheduleRelease` 唤醒、macOS Keychain 弹窗修复与用户插话主动让出 async hold（`v0.6.141`）；async hold 豁免 `IsDaemon`/cron 任务及修复已取消/过期定时器挂起（`v0.6.140`, `v0.6.144`）；工具调用后仅思考空回合自愈（`v0.6.128`）；stray reaper 归属校验（`reapStrayAcp`, PR #280）。
+  - **配额、路由与 macOS 凭证隔离（`v0.6.135`–`v0.6.157`）**：macOS 开启 `macFileAuthOnly` 时自动隔离旧 `login.keychain-db`（issue #333）；ACP 目录采集保留可读模型名并自愈占位符缓存（`v0.6.154`）；CLI 配额窗口单调防回跳（PR #328）；Plus/Pro Trial 订阅等级识别与过期 3P 配额清理（PR #309）；第三方配额耗尽不再错误冷却 Google/Argon（PR #312）；3-tier waterfall 路由、AI Credits（`useG1Credits`）与跨家族账号跟随（`v0.6.139`）；停止探测已退役 GPT-OSS（PR #284）；清理退役 Argon 幽灵行并新增闲置 CLI 子进程清理（`agyReaper`/`agyIdleKillMs`）与独立 `printTimeout`（`v0.6.135`）。
+  - **压缩检测、会话绑定与媒体链接（`v0.6.131`–`v0.6.159`）**：检测不缩短消息长度的上下文压缩（issue #286）；隔离 aux 与借用会话的 one-shot 避免破坏主会话 watermark/binding（issues #273, #275）；媒体链接尊重 `addDirs` 并支持 `enhanceMediaLinks`（issue #344）；Pi widget 状态保持 `autoCompactOverride` 数字兼容。
+
 ## 2.0.0 (2026-12-03)
 
 ### English
