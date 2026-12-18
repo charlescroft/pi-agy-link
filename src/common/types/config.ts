@@ -208,6 +208,11 @@ export interface PluginConfig {
    */
   selectedModels: readonly string[]
   askTool: boolean
+  /**
+   * Default effort for `agy_ask` calls that name no level (argument or model
+   * word). Empty = use `defaultEffort` like every other call.
+   */
+  askDefaultEffort: string
   /** Directory where inbound images are staged for agy (path-based multimodal). */
   mediaDir: string
   /** Images older than this are swept from mediaDir. */
@@ -227,6 +232,10 @@ export interface PluginConfig {
   mcpConfigPath: string
   /** Comma-separated tool-name allowlist for the MCP bridge (empty = all non-internal). */
   mcpToolAllowlist: string
+  /** Comma-separated extra tool names to request eager on AGY 1.5.26+ and protect from legacy size pruning. */
+  mcpEagerTools: string
+  /** Run the startup agy version/catalog probe in the background (default: true). */
+  bootProbeEnabled: boolean
   /** Bridge CLI `ask_question` (`PostToolUse` hook) and MCP `ask_user_question` directly to DSH `ctx.userQuestions` (default: true). */
   askQuestionBridge: boolean
   /** Absolute override for the agy hooks registry file. Empty = <agy home>/.gemini/config/hooks.json */
@@ -411,10 +420,9 @@ export interface PluginConfig {
    * detached background task/subagent, or persistent ACP update finishes
    * after the turn ends.
    *
-   * Opt-in (default false): a session that speaks on its own after the turn is
-   * a behaviour change no existing install asked for. Turn it on in Settings →
-   * Runtime controls, with `/agy config wakeup on`, or with
-   * `DSH_AGY_BACKGROUND_WAKEUP=1`.
+   * On by default so scheduled timers and background tasks stay consistent with
+   * native agy / DSH behavior. Turn it off in Settings → Runtime controls, with
+   * `/agy wakeup off`, or with `DSH_AGY_BACKGROUND_WAKEUP=0`.
    */
   backgroundWakeup: boolean
   /** Max lifetime (minutes) to retain post-turn background watches/timers (default 30). */
@@ -443,6 +451,12 @@ export interface PluginConfig {
   autoCompactOverride: string
   /** Global AI Credits overage toggle synced to `settings.json` (`useG1Credits`). */
   useG1Credits: boolean
+  /**
+   * Proactively cool down / bench a model family when cached 5h quota <= 10%
+   * or weekly quota <= 5% (default: true). Disable to keep using the account
+   * until an actual upstream 429 occurs.
+   */
+  lowQuotaCooldown: boolean
   /** Primary auth backend: Google Pool, Pool + Key Fallback, or Gemini API Key only. */
   authMode: AuthMode
   /** Fallback order inside `pool_fallback` mode (`credits_then_key` vs `key_then_credits`). */

@@ -18,15 +18,17 @@ import { AuthHelper } from './auth.ts'
 import { BridgeSteps } from './bridge-steps.ts'
 import { createCachedConfigResolver } from './config-cache.ts'
 import { readAccountCredential } from './credential-backup.ts'
-import { collectSessionCwds, readSessionImage, resolveSessionGoal } from './dsh-session-bridge.ts'
+import { collectSessionCwds, readSessionImage, resolveSessionGoal, sessionWorkingCwd } from './dsh-session-bridge.ts'
 import { createEffortUnsupportedStore } from './effort-unsupported-store.ts'
 import { GeminiKeyPoolManager } from './gemini-key-pool.ts'
 import { createCatalogDiscoverFn, readGeminiApiKey } from './gemini-key-store.ts'
 import { createForcedPlanGuard } from './host-aux-runners.ts'
 import { agyMcpConfigPath, registerBridgeMcpConfig, type BridgeRegistryState } from './mcp-bridge.ts'
+import { isStaleAccountCatalog } from '../domain/models/catalog-merge.ts'
 import { defaultMediaDir } from './media.ts'
 import { ModelCatalog } from './models.ts'
 import { setRuntimeAgyVersion } from './oauth.ts'
+import { resolveVersionWithCache } from './version-cache.ts'
 import { optionalService } from './optional-service.ts'
 import { StreamJsonParser } from './parser.ts'
 import { AccountPoolManager } from './pool.ts'
@@ -34,7 +36,7 @@ import { PoolAuthFlow } from './pool-auth.ts'
 import { QuotaService } from './quota.ts'
 import { buildCliQuotaDeps } from './quota-cli-deps.ts'
 import { RunRegistry } from './run-registry.ts'
-import { isolatedHomeEnv, parseVersion, probeProcess, resolveAgyBin } from './runner.ts'
+import { healAgyBinAfterFailedUpdate, isolatedHomeEnv, parseVersion, probeProcess, resolveAgyBin } from './runner.ts'
 import { ACP_REPORT_RECORD_TYPE, createSessionRecords } from './session-records.ts'
 import { SessionStore } from './sessions.ts'
 import {
@@ -88,7 +90,21 @@ function createCoreHostHelpers(ctx: Context, entryConfig: Record<string, unknown
     try { ctx.emit('llm/adapters-updated') } catch { /* host optional */ }
   }
   const bin = (): string | null => {
-    if (state.binCache === undefined || state.binCache === null) state.binCache = resolveAgyBin(getConfig())
+    if (state.binCache === undefined || state.binCache === null) {
+      state.binCache = resolveAgyBin(getConfig())
+      if (state.binCache === null) {
+        // agy's own updater can rename the running exe away and fail to swap
+        // the staged build back in (see self-heal.ts). Restore the newest
+        // backup that proves it runs before giving up with AGY_NOT_INSTALLED.
+        const healed = healAgyBinAfterFailedUpdate(getConfig())
+        if (healed.bin !== null) {
+          log('[agy-bin] restored agy ' + (healed.version ?? 'unknown') + ' from ' + (healed.from ?? '?') +
+            ' after an interrupted self-update' +
+            (healed.quarantined === null ? '' : ' (quarantined staged update at ' + healed.quarantined + ')'))
+          state.binCache = healed.bin
+        }
+      }
+    }
     return state.binCache
   }
   const version = () => state.versionCache
@@ -104,9 +120,11 @@ function createCoreHostHelpers(ctx: Context, entryConfig: Record<string, unknown
     if (state.versionCache !== null) return Promise.resolve(state.versionCache)
     const b = bin()
     if (!b) return Promise.resolve(null)
-    versionProbe ??= probeProcess(b, ['--version'], 10_000, undefined, undefined, getConfig().suppressAgyAutoUpdate)
-      .then((v) => {
-        const parsed = parseVersion(v.stdout)
+    versionProbe ??= resolveVersionWithCache({
+      bin: b,
+      cacheFile: join(stateDir(), 'agy-version-cache.json'),
+      probe: async () => parseVersion((await probeProcess(b, ['--version'], 10_000, undefined, undefined, getConfig().suppressAgyAutoUpdate)).stdout),
+    }).then((parsed) => {
         const previous = state.versionCache
         state.versionCache = parsed
         if (parsed) {
@@ -135,6 +153,7 @@ function wirePoolAndAccountRuntime(opts: {
   const pool = new AccountPoolManager()
   const geminiKeys = new GeminiKeyPoolManager()
   pool.setPolicyGetter(() => getConfig().poolSelectionPolicy)
+  pool.setLowQuotaCooldownGetter(() => getConfig().lowQuotaCooldown)
   pool.onChange = () => routingBus.notify()
   geminiKeys.onChange = () => routingBus.notify()
   setGeminiApiKeyReader(readGeminiApiKey)
@@ -177,14 +196,7 @@ function wirePoolAndAccountRuntime(opts: {
   const isArchived = (sid: string) => isSessionArchivedInCtx(ctx, sid)
   const acpPool = new AcpSessionPool({
     bin, cfg: getConfig, log, isArchived,
-    onDrainExpired: (info) => {
-      for (const target of info.targets) {
-        appendAcpNotice(target.sessionKey, {
-          kind: 'acp-drain-aborted',
-          text: '因账号切换，旧账号上仍在运行的后台任务已被中止。\nBackground tasks on the previous account were stopped because the credential slot switched accounts.',
-        })
-      }
-    },
+    onDrainExpired: info => log(`[acp] drain overdue (${info.reason}); preserving background work`, 'warn'),
     onDrainClosed: () => { void restorePrimarySlot('drain-closed') },
     onIdle: () => { void restorePrimarySlot('idle') },
   })
@@ -243,13 +255,22 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
     bin, effortUnsupported: () => effortStore.read(), onEffortUnsupported: rememberEffortGuarded,
     isBusy: () => (adapterRef?.activeRunCount() ?? 0) > 0,
   })
-  pool.onQuotaUpdated = (acc) => { warmup.observeAccountQuotas(acc) }
+  pool.onPlanTierChanged = (acc) => {
+    if (catalog.invalidateAccount(acc.id)) {
+      notifyPicker()
+      if (pool.getActiveAccountId('google') === acc.id) void catalog.forceRefreshAndNotify(acc.id).catch(() => undefined)
+    }
+  }
+  pool.onQuotaUpdated = (acc) => {
+    if (isStaleAccountCatalog(acc, catalog.getAccountCatalog(acc.id)) && catalog.invalidateAccount(acc.id)) {
+      notifyPicker()
+    }
+    warmup.observeAccountQuotas(acc)
+  }
 
   const semaphore = new Semaphore(() => getConfig().maxConcurrent)
-  const sessionWorkspace = (sessionId: string): string | undefined => {
-    const sessions = ctx.get('sessions') as { get(id: unknown): { header?: { cwd?: string } } | undefined } | undefined
-    return sessions?.get(sessionId)?.header?.cwd
-  }
+  const sessionWorkspace = (sessionId: string): string | undefined =>
+    sessionWorkingCwd(ctx, sessionsSvc(), sessionId)
   const sessionAuto = new Map<string, boolean>()
   const bridgeSteps = new BridgeSteps()
   const runs = new RunRegistry()
@@ -302,7 +323,8 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
     get lastRun() { return state.lastRun }, get lastParser() { return state.lastParser },
     mediaDir: (): string => { const cfg = getConfig(); return cfg.mediaDir !== '' ? cfg.mediaDir : defaultMediaDir(stateDir()) },
     bridgeState, askBridgeState, bridgeSteps, webServerPort,
-    activeCwds: (): string[] => collectSessionCwds(sessionsSvc()),
+    mcpToolReport: () => bridgeState.bridge?.toolReport?.() ?? null,
+    activeCwds: (): string[] => collectSessionCwds(sessionsSvc(), ctx),
     connection: () => safeCtxGet<{ requestRejection(req: { readonly headers: Record<string, string | string[] | undefined> }): 401 | 403 | undefined }>(ctx, 'connection'),
     hostDir: '', setMirrorToolCheck: (fn: (sessionId?: string) => boolean): void => { mirrorToolCheck = fn },
     onConfigWritten: (_key: string, _value: unknown): void => undefined,

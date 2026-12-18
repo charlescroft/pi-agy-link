@@ -15,7 +15,7 @@ import type { ImageRefLike } from '../common/media-types.ts'
 import { resolveModelSlug } from '../domain/models/parse.ts'
 import type { CallContext } from './call-context.ts'
 import type { DeliverContextOptions } from './context-delivery.ts'
-import { textOf } from './prompt-text.ts'
+import { isToolResultMessage, textOf, type ForeignSource } from './prompt-text.ts'
 import { clearStaleFamilyModelBindings } from './stale-model-bindings.ts'
 
 /** Projection of a live AgyAdapter run needed for binding adoption. */
@@ -46,6 +46,8 @@ export interface PromptPlanDeps {
 export interface ResolvedPromptBinding {
   binding: SessionBinding | undefined
   compactionNotice: CompactionNotice | undefined
+  /** Measured fixed context overhead from the pre-compaction binding (#373). */
+  contextOverheadTokens?: number
   /**
    * The call borrowed the sessionId but cannot be a continuation of it (a
    * third-party one-shot). The caller must not persist a binding for it.
@@ -87,17 +89,38 @@ export interface ResolveBindingInput {
   deps: PromptPlanDeps
 }
 
+function blockText(b: unknown): string {
+  if (!b || typeof b !== 'object') return ''
+  const blk = b as { type?: unknown; text?: unknown; content?: unknown }
+  if (typeof blk.text === 'string') return blk.text
+  if (blk.type === 'tool-result' && Array.isArray(blk.content)) {
+    return blk.content.map(blockText).join('')
+  }
+  return ''
+}
+
 /** Flatten one message's blocks to text (compaction-artifact sniffing only). */
 function messageText(m: unknown): string {
   const content = (m as { content?: unknown }).content
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
-  return content
-    .map((b) => (b && typeof b === 'object' && typeof (b as { text?: unknown }).text === 'string' ? (b as { text: string }).text : ''))
-    .join('')
+  return content.map(blockText).join('')
 }
 
-const COMPACTION_ARTIFACT_RE = /<compacted-summary>|compact-checkpoint/i
+const COMPACTION_SUMMARY_BLOCK_RE = /^<compacted-summary>[\s\S]*?<\/compacted-summary>/im
+
+/** Strip Markdown fenced code examples so quoted snippets never look like artifacts (#373). */
+function stripFencedCode(text: string): string {
+  if (!text.includes('```') && !text.includes('~~~')) return text
+  return text.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, '')
+}
+
+function isCompactionArtifactMessage(m: Message, text: string): boolean {
+  if (isToolResultMessage(m)) return false
+  const kind = (m as unknown as ForeignSource).source?.kind
+  if (kind === 'compact-checkpoint') return true
+  return COMPACTION_SUMMARY_BLOCK_RE.test(stripFencedCode(text))
+}
 
 export interface CompactionSurface {
   /** Total characters of every message text DSH handed us this turn. */
@@ -113,6 +136,11 @@ export interface CompactionSurface {
  * move, so a count-only watermark sees nothing. `key` catches a small
  * compaction that replaces one summary and drops a couple of nodes: the count
  * stays within 20% but the artifact identity rotates.
+ *
+ * Tool-result messages (`read_file` of `context-transfer/<session>/*.md`, source files,
+ * etc.) still count toward `chars` so in-place pruning is detected, but they
+ * NEVER supply `key` — otherwise reading a digest containing an old
+ * `<compacted-summary>` would trigger a false compaction loop on the next turn.
  */
 export function compactionSurface(messages: readonly Message[]): CompactionSurface {
   let chars = 0
@@ -122,12 +150,18 @@ export function compactionSurface(messages: readonly Message[]): CompactionSurfa
     if (!m) continue
     const text = messageText(m)
     chars += text.length
-    if (key === undefined && COMPACTION_ARTIFACT_RE.test(text)) {
+    if (key === undefined && isCompactionArtifactMessage(m, text)) {
       const id = (m as { id?: unknown }).id
       key = `${typeof id === 'string' ? id : '#' + i}:${text.length}`
     }
   }
   return { chars, ...(key === undefined ? {} : { key }) }
+}
+
+interface CompactionDetection {
+  compacted: boolean
+  keyRotated: boolean
+  countDropped: boolean
 }
 
 /**
@@ -138,19 +172,24 @@ export function compactionSurface(messages: readonly Message[]): CompactionSurfa
  * A growing history never matches any of them, so ordinary turns keep the
  * conversation. Legacy bindings carry neither new watermark and are adopted.
  */
-function detectCompaction(binding: SessionBinding, messages: readonly Message[]): boolean {
+function classifyCompaction(binding: SessionBinding, messages: readonly Message[]): CompactionDetection {
   const surface = compactionSurface(messages)
-  if (binding.lastCompactionKey !== undefined && surface.key !== undefined &&
-    binding.lastCompactionKey !== surface.key) return true
+  const keyRotated = binding.lastCompactionKey !== undefined && surface.key !== undefined &&
+    binding.lastCompactionKey !== surface.key
   const before = binding.lastSurfaceChars
   // Below this floor a percentage is meaningless: a 12-message fixture losing
   // one 2-char message is a 9% "drop" but no compaction (issue #273 invariant).
   // Real histories that matter are 100K+ characters.
-  if (typeof before === 'number' && before >= 4_000 && before - surface.chars >= 400 &&
-    surface.chars < before * 0.92) return true
-  return (messages.length <= 4 && binding.lastMessageCount >= 5) ||
+  const surfaceShrank = typeof before === 'number' && before >= 4_000 && before - surface.chars >= 400 &&
+    surface.chars < before * 0.92
+  const countDropped = (messages.length <= 4 && binding.lastMessageCount >= 5) ||
     (binding.lastMessageCount > 10 && messages.length < Math.floor(binding.lastMessageCount * 0.8)) ||
     (binding.lastMessageCount <= 10 && messages.length < binding.lastMessageCount - 2)
+  return {
+    compacted: keyRotated || surfaceShrank || countDropped,
+    keyRotated,
+    countDropped,
+  }
 }
 
 /**
@@ -169,16 +208,51 @@ export function bindingWatermarks(
 }
 
 /**
- * Whether the list carries evidence of a real compaction: a non-user message or
- * an explicit `<compacted-summary>` block. A bare user list never qualifies —
- * it is a one-shot caller that borrowed the sessionId, not a compacted history
- * (issue #275).
+ * Whether the list carries evidence of a real compaction: a non-user message
+ * (excluding tool results) or an explicit compaction checkpoint. A bare user
+ * list never qualifies — it is a one-shot caller that borrowed the sessionId,
+ * not a compacted history (issue #275).
  */
 function hasCompactionArtifact(messages: readonly Message[]): boolean {
   return messages.some((m) => {
+    if (isToolResultMessage(m)) return false
     const role = (m as { role?: string }).role
-    return (role !== undefined && role !== 'user') || /<compacted-summary>/i.test(messageText(m))
+    return (role !== undefined && role !== 'user') || isCompactionArtifactMessage(m, messageText(m))
   })
+}
+
+function buildCompactionNotice(
+  binding: SessionBinding,
+  messages: readonly Message[],
+  detection: CompactionDetection,
+): CompactionNotice {
+  const beforeTokens = typeof binding.lastInputTokens === 'number' && binding.lastInputTokens > 0
+    ? binding.lastInputTokens
+    : Math.round(binding.lastMessageCount * 750)
+  const items = Math.max(0, binding.lastMessageCount - messages.length)
+  let extractedSummary: string | undefined
+  // Only scrape `<compacted-summary>` when a new/rotated checkpoint or message
+  // drop occurred — an in-place tool prune (`!keyRotated && !countDropped`)
+  // keeps the old checkpoint untouched and must not re-display a stale summary.
+  if (detection.keyRotated || detection.countDropped) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i]
+      if (!msg || isToolResultMessage(msg)) continue
+      const txt = textOf(msg)
+      if (!isCompactionArtifactMessage(msg, txt)) continue
+      const m = /<compacted-summary>([\s\S]*?)<\/compacted-summary>/i.exec(stripFencedCode(txt))
+      if (m && m[1]) {
+        extractedSummary = m[1].trim()
+        break
+      }
+    }
+  }
+  return {
+    beforeTokens,
+    afterTokens: 0,
+    items,
+    ...(extractedSummary ? { summary: extractedSummary } : {}),
+  }
 }
 
 /**
@@ -256,32 +330,14 @@ export function resolvePromptBinding(input: ResolveBindingInput): ResolvedPrompt
   const lastCompactedAt = sessionKey ? deps.recentlyCompactedSessions.get(sessionKey) : undefined
   const now = Date.now()
   // Every branch requires the artifact, not just a short list (issue #275).
-  const isCompacted = binding !== undefined && hasCompactionArtifact(messages) &&
-    (!lastCompactedAt || now - lastCompactedAt > 60_000) &&
-    detectCompaction(binding, messages)
+  const contextOverheadTokens = binding?.lastContextOverheadTokens
+  const detection = binding !== undefined && hasCompactionArtifact(messages) &&
+    (!lastCompactedAt || now - lastCompactedAt > 60_000)
+    ? classifyCompaction(binding, messages)
+    : undefined
   let compactionNotice: CompactionNotice | undefined = undefined
-  if (persistBinding && binding !== undefined && isCompacted) {
-    const beforeTokens = typeof binding.lastInputTokens === 'number' && binding.lastInputTokens > 0
-      ? binding.lastInputTokens
-      : Math.round(binding.lastMessageCount * 750)
-    const items = Math.max(1, binding.lastMessageCount - messages.length)
-    let extractedSummary: string | undefined = undefined
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i]
-      if (!msg) continue
-      const txt = textOf(msg)
-      const m = /<compacted-summary>([\s\S]*?)<\/compacted-summary>/i.exec(txt)
-      if (m && m[1]) {
-        extractedSummary = m[1].trim()
-        break
-      }
-    }
-    compactionNotice = {
-      beforeTokens,
-      afterTokens: 0,
-      items,
-      ...(extractedSummary ? { summary: extractedSummary } : {}),
-    }
+  if (persistBinding && binding !== undefined && detection?.compacted) {
+    compactionNotice = buildCompactionNotice(binding, messages, detection)
     if (sessionKey) {
       deps.recentlyCompactedSessions.set(sessionKey, now)
       if (deps.recentlyCompactedSessions.size > 200) {
@@ -302,5 +358,9 @@ export function resolvePromptBinding(input: ResolveBindingInput): ResolvedPrompt
   // No watermark update on a non-compaction shrink (issue #273): lowering it
   // raises the compaction threshold forever and pins an oversized conversation.
 
-  return { binding, compactionNotice }
+  return {
+    binding,
+    compactionNotice,
+    ...(typeof contextOverheadTokens === 'number' && contextOverheadTokens >= 0 ? { contextOverheadTokens } : {}),
+  }
 }

@@ -32,6 +32,7 @@ export interface SessionBinding {
   sentSnapshotHashes?: Record<string, string>
   /** Earliest expiry of a referenced system/snapshot archive. */
   prefixFilesExpireAt?: number
+  prefixDirectoryHash?: string
   /**
    * The last turn on this conversation was cut mid-flight (Stop button, steer
    * preemption, idle watchdog). agy's server-side turn has no finalized reply,
@@ -42,6 +43,13 @@ export interface SessionBinding {
   interrupted?: boolean
   /** Last measured per-call context input tokens for this session. */
   lastInputTokens?: number
+  /**
+   * Estimated fixed context overhead (agy system prompt + built-in and DSH MCP
+   * tool schemas) measured on the last confirmed turn as
+   * `lastInputTokens - estimatePromptTokens(prompt)`. Used by the compaction
+   * card to estimate afterTokens without dropping the fixed overhead (#373).
+   */
+  lastContextOverheadTokens?: number
   /** Original working directory where this agy conversation was opened (preserves prompt cache on resume). */
   cwd?: string
 }

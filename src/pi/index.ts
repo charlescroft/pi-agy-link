@@ -275,6 +275,8 @@ function buildWidgetState(services: ReturnType<typeof createHostServices>): AgyW
       respectExternalSignIn: cfg.respectExternalSignIn !== false,
       showOrchestration: cfg.showOrchestration !== false,
       scheduleReleaseSeconds: Number(cfg.scheduleReleaseSeconds ?? 10),
+      lowQuotaCooldown: cfg.lowQuotaCooldown !== false,
+      bootProbeEnabled: cfg.bootProbeEnabled !== false,
       transport: cfg.transport || 'acp',
       acpActiveProcesses: Number(acpSt.activeProcesses ?? 0),
       acpSessions: Number(acpSt.sessions ?? 0),
@@ -675,11 +677,13 @@ export default function (pi: ExtensionAPI): void {
     },
   }
 
-  // Reverse MCP bridge defaults OFF in Pi: agy uses its own native file/shell
-  // tools and Pi handles ask_user_question via direct stream interception.
-  // Users can still opt in with `/agy mcp-bridge on` if desired.
+  // Reverse MCP bridge and DSH cross-turn backgroundWakeup default OFF in Pi:
+  // agy uses its own native file/shell tools, Pi handles ask_user_question via
+  // direct stream interception, and Pi does not expose DSH's autonomous wakeup
+  // channel. Users can still opt in via overrides if desired.
   const services = createHostServices(mockCtx as unknown as Parameters<typeof createHostServices>[0], {
     mcpBridge: false,
+    backgroundWakeup: false,
   })
   const pruneStaleDshBridgeConfigs = (): void => {
     try {
@@ -1961,6 +1965,38 @@ export default function (pi: ExtensionAPI): void {
         services.setOverride('mcpSchemaDoctor', on)
         publishAgyUi(ctx, services)
         emitOutput(ctx, `mcpSchemaDoctor ${on ? 'enabled' : 'disabled'}`)
+        return
+      }
+      if (sub === 'low-quota-cooldown') {
+        const val = (rest[0] || '').trim().toLowerCase()
+        if (!val || val === 'status' || val === 'show') {
+          emitOutput(ctx, `lowQuotaCooldown: ${services.getConfig().lowQuotaCooldown ? 'on' : 'off'} (usage: /agy low-quota-cooldown <on|off>)`)
+          return
+        }
+        if (val !== 'on' && val !== 'off' && val !== 'true' && val !== 'false') {
+          emitOutput(ctx, 'Usage: /agy low-quota-cooldown <on|off|status>', 'error')
+          return
+        }
+        const on = val === 'on' || val === 'true'
+        services.setOverride('lowQuotaCooldown', on)
+        publishAgyUi(ctx, services)
+        emitOutput(ctx, `lowQuotaCooldown ${on ? 'enabled' : 'disabled'}`)
+        return
+      }
+      if (sub === 'boot-probe') {
+        const val = (rest[0] || '').trim().toLowerCase()
+        if (!val || val === 'status' || val === 'show') {
+          emitOutput(ctx, `bootProbeEnabled: ${services.getConfig().bootProbeEnabled ? 'on' : 'off'} (usage: /agy boot-probe <on|off>)`)
+          return
+        }
+        if (val !== 'on' && val !== 'off' && val !== 'true' && val !== 'false') {
+          emitOutput(ctx, 'Usage: /agy boot-probe <on|off|status>', 'error')
+          return
+        }
+        const on = val === 'on' || val === 'true'
+        services.setOverride('bootProbeEnabled', on)
+        publishAgyUi(ctx, services)
+        emitOutput(ctx, `bootProbeEnabled ${on ? 'enabled' : 'disabled'}`)
         return
       }
       if (sub === 'mcp-always-load-max-bytes') {

@@ -2,7 +2,7 @@ import type { BridgeLease } from '../common/protocol.ts'
 import { randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
-import { drainPtcQueue, isPtcCollapsedSchemas, resolveStepSchemas, type PtcToolsServiceView } from './mcp-ptc.ts'
+import { drainPtcQueue, resolveStepSchemas, type PtcToolsServiceView } from './mcp-ptc.ts'
 
 export type StepSchemas = NonNullable<GenerateOptions['tools']>
 export interface StepToolSet {
@@ -14,6 +14,8 @@ export interface StepToolSet {
  * `ToolStep` (`toolStep`) whose admitted entries are `declarations`.
  */
 export interface StepToolSelection {
+  readonly agent?: object
+  declares?(entry: { name: string }): boolean
   readonly declarations: readonly { name: string }[]
 }
 interface AssemblyStep {
@@ -32,9 +34,30 @@ interface AssemblyStep {
   admittedNames?: readonly string[]
 }
 export interface BridgeStep extends AssemblyStep {
+  /** Assembly lifetime across agy_tool cuts. The execution signal is step-local. */
+  readonly turnSignal?: AbortSignal
   schemas: StepSchemas
   /** Re-enter the host driver's initiator scope for this validated live step. */
   runInInitiator?: <T>(fn: () => T) => T
+}
+
+/** A disposed set can temporarily hide the step. Never transfer a grant to
+ * another turn, even when the host reuses the account's route token. */
+export interface TurnOwner {
+  readonly agent: BridgeStep['agent']
+  readonly turnSignal?: AbortSignal
+  readonly valid?: () => boolean
+}
+export function captureTurn(resolve: () => BridgeStep | undefined, owner: TurnOwner | undefined = resolve()): () => boolean {
+  if (!owner) return () => false
+  const { agent, turnSignal } = owner
+  let valid = true
+  return () => {
+    if (!valid || turnSignal?.aborted || owner.valid?.() === false) return false
+    const current = resolve()
+    if (current && (current.agent !== agent || (turnSignal && current.turnSignal !== turnSignal))) valid = false
+    return valid
+  }
 }
 
 /**
@@ -52,6 +75,7 @@ function stepToolsOf(context: {
   const declared = context.toolStep
   const toolStep = declared && Array.isArray(declared.declarations) ? declared : undefined
   const agent = context.agent
+  if (toolStep?.agent && toolStep.agent !== agent) return undefined
   // A transitional host may carry both; keep the 0.2.2 view and still forward
   // the 0.2.3 selection rather than silently dropping one of them.
   if (context.toolSet) {
@@ -100,6 +124,11 @@ function sameAdmittedTools(
   next: { toolSet: StepToolSet; toolStep?: StepToolSelection; admittedNames?: readonly string[] },
 ): boolean {
   if (!prev) return false
+  if (next.toolStep?.declares && prev.toolStep) {
+    const current = next.toolStep
+    return current.declarations.length === prev.toolStep.declarations.length &&
+      prev.toolStep.declarations.every(entry => current.declares?.(entry))
+  }
   if (prev.toolSet === next.toolSet) return true
   // Names, not object identity: DSH 0.2.2 hands a fresh ResolvedToolSet on every
   // step, and 0.2.3 re-wraps its toolStep (issue #282/#277).
@@ -181,6 +210,7 @@ export class BridgeSteps {
     const signal = AbortSignal.any([assembly.signal, stop.signal])
     const step: BridgeStep & { stop: AbortController } = {
       ...assembly,
+      turnSignal: assembly.signal,
       schemas: options.tools ?? [],
       signal,
       stop,
@@ -250,14 +280,22 @@ export class BridgeSteps {
       // Abort the superseded step only when the admitted set really narrowed:
       // `prevActive.stop` also drives in-flight `/call` execution signals, so a
       // clean continuation handoff must let those calls finish (issue #282).
-      if (prevActive && prevActive !== step && !sameNames(prevActive.admittedNames ?? [], step.admittedNames ?? [])) {
+      if (prevActive && prevActive !== step && !sameAdmittedTools(prevActive, step)) {
         prevActive.stop.abort()
       }
       releaseHandoff(true)
       onChange?.(token)
       return token
     }
-    return { bind, hold, close, drain: () => drainPtcQueue(agent, 3_000), resume: () => {
+    // Identity survives a disposed step, but never a new assembly signal or route.
+    const owner = (): TurnOwner => {
+      const route = token
+      if (!route || released) throw new Error('Bridge lease is not bound')
+      return Object.freeze({ agent: assembly.agent, turnSignal: assembly.signal, valid: () =>
+        !assembly.signal.aborted && this.assemblies.get(agent)?.signal === assembly.signal &&
+        this.owners.get(agent)?.token === route && this.active.get(route)?.turnSignal === assembly.signal })
+    }
+    return { bind, hold, close, owner, drain: () => drainPtcQueue(agent, 3_000), resume: () => {
       const owner = this.owners.get(agent)
       if (owner) bind(owner.key)
     } }
@@ -282,9 +320,10 @@ export class BridgeSteps {
     return step
   }
 
-  /** The live tool set captured for `agent` (used to expand PTC-collapsed schemas). */
-  toolSetOf(agent: object): StepToolSet | undefined {
-    return this.assemblies.get(agent)?.toolSet
+  /** Use the same step projection for prompt routing and reverse MCP. */
+  routingTools(agent: object, schemas: StepSchemas, svc?: PtcToolsServiceView): StepSchemas {
+    const assembly = this.assemblies.get(agent)
+    return assembly ? resolveStepSchemas({ ...assembly, schemas }, svc) : []
   }
 }
 
@@ -355,19 +394,9 @@ export function enterHostStep(
   const runInInitiator = agent !== undefined ? boundaryFor(agents, agent, options.sessionId) : undefined
   const lease = steps.enter(agent, options, runInInitiator, onChange)
   if (!lease) return
-  // Under Programmatic Tool Calling the step's `schemas` list is folded down to
-  // `run_code` alone (issue #271). Passing that through leaves agy blind to the
-  // real toolbox and `/call` admits only `run_code`, so expand it back through
-  // the live tool set for this agent. Non-PTC steps pass their declared list
-  // through untouched.
-  let bridgeTools: StepSchemas | undefined = options.tools
-  if (agent && options.tools && isPtcCollapsedSchemas(options.tools)) {
-    const toolsSvc = ctx.get('tools') as PtcToolsServiceView | undefined
-    const toolSet = steps.toolSetOf(agent)
-    if (toolsSvc && toolSet) {
-      bridgeTools = resolveStepSchemas({ agent, toolSet, schemas: options.tools }, toolsSvc)
-    }
-  }
+  const bridgeTools = agent && options.tools
+    ? steps.routingTools(agent, options.tools, ctx.get('tools') as PtcToolsServiceView | undefined)
+    : undefined
   return { ...lease, serverName, ...(bridgeTools ? { bridgeTools } : {}) }
 }
 

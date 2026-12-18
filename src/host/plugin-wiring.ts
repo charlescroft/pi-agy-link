@@ -22,6 +22,7 @@ import {
   pruneBridgeRegistryTargets,
   pruneStaleBridgeToolStateCaches,
   registerBridgeMcpConfig,
+  retryPendingBridgeRestores,
   sanitizeShimPath,
   startMcpBridge,
   syncStandaloneSchemaDoctor,
@@ -39,14 +40,13 @@ import { compareVersions, isolatedHomeEnv, MIN_AGY_VERSION } from './runner.ts'
 import type { HostServices } from './services.ts'
 import { tslCommandDefinition } from './tsl-command.ts'
 
-const BOOT_PROBE_DELAY_MS = 4_000
+const BOOT_PROBE_DELAY_MS = 0
 const BOOT_PROBE_RETRY_MS = 20_000
 
 /** Mount boot binary/version/catalog probes and periodic catalog refresh. */
 export function mountBootProbes(
   ctx: Context,
   services: HostServices,
-  setVersionProbePromise: (p: Promise<void> | null) => void,
 ): void {
   const { getConfig, log, bin, catalog, notifyPicker } = services
   let bootProbeTimer: ReturnType<typeof setTimeout> | null = null
@@ -81,7 +81,6 @@ export function mountBootProbes(
         log('version probe failed — continuing with fallback catalog')
       }
     })()
-    setVersionProbePromise(vp)
     await vp
     if (services.status.dormantReason !== null) return
 
@@ -97,6 +96,7 @@ export function mountBootProbes(
   const scheduleBootProbe = (delayMs: number): void => {
     if (bootProbeStopped) return
     bootProbeTimer = setTimeout(() => {
+      if (!getConfig().bootProbeEnabled) return
       if (bootProbeAttempts < 30 && services.adapter.activeRunCount() > 0) {
         bootProbeAttempts++
         scheduleBootProbe(BOOT_PROBE_RETRY_MS)
@@ -354,9 +354,11 @@ export function mountMcpBridgeController(
         const bridge = await startMcpBridge({
           bridgeScript: bridgeScriptPath,
           tools: () => (ctx.get('tools') as ToolsServiceLike | undefined),
+          readImage: ref => services.readSessionImage(ref),
           allowlist: () => getConfig().mcpToolAllowlist,
           scope: () => getConfig().mcpBridgeScope,
           alwaysLoadMaxBytes: () => getConfig().mcpAlwaysLoadMaxBytes,
+          eagerTools: () => getConfig().mcpEagerTools,
           lazyMcpTools: createLazyMcpCapability({ version: () => services.status.version, resolveVersion: services.resolveVersion }),
           resolveStep: (token) => services.bridgeSteps.resolve(token),
           ...mcpBridgeUserQuestionsOpts(ctx, { getConfig, resolveAgent: resolveSessionAgent, activeRun: (id) => adapter.activeRun(id) }),
@@ -389,6 +391,13 @@ export function mountMcpBridgeController(
     const targets = cfg.enabled ? registryTargets(cfg) : []
     pruneBridgeRegistryTargets(targets, log)
     const want = cfg.mcpBridge && cfg.enabled
+    // A pending restore from an earlier teardown is retried on every sync,
+    // including while the bridge stays disabled/absent or has no registry
+    // targets (registerBridgeMcpConfig, its other retry caller, is skipped
+    // then and prune cannot drop our own live-pid entry).
+    if (bridgeState.bridge === null || (want && targets.length === 0)) {
+      retryPendingBridgeRestores(bridgeState)
+    }
     if (!want && bridgeState.bridge !== null) {
       void teardownBridgeState(bridgeState).then(() => { if (!isDisposed()) applyStandaloneDoctor() })
     } else {

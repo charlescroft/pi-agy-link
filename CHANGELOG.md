@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.2.0 (2026-12-19)
+
+### English
+
+- **New Pi & PiCrust Config APIs (`src/pi/index.ts`)**:
+  - **`lowQuotaCooldown`**: Exposed `/agy low-quota-cooldown <on|off|status>` and `AgyWidgetState.settings.lowQuotaCooldown` (default `true`) so users can disable proactive low-quota cooldowns when they prefer draining accounts down to 0%.
+  - **`bootProbeEnabled`**: Exposed `/agy boot-probe <on|off|status>` and `AgyWidgetState.settings.bootProbeEnabled` (default `true`) to control the startup version/catalog probe.
+  - **Safe Pi Defaults**: Explicitly pinned `backgroundWakeup: false` alongside `mcpBridge: false` in Pi host config (blocking upstream `v0.6.169`'s `backgroundWakeup: true` default where Pi has no DSH wakeup channel).
+- **Sync upstream `dsh-agy-link` (`v0.6.159` → `v0.6.179`)**:
+  - **`agy` Binary Self-Heal (`v0.6.178`)**: Automatically detects and recovers interrupted `agy` self-updates from validated `.old` backups (`src/runtime/agy/self-heal.ts`).
+  - **ACP Single-Process Multi-Session Multiplexing & Fault Isolation (`v0.6.177`)**: Reuses a single `agy acp` process across compatible sessions on the same account with per-session fault isolation, per-session context-transfer isolation, and removal of phantom Argon quota rows on tier downgrade.
+  - **MCP Config Fingerprinting & Preservation (`v0.6.175`–`v0.6.176`)**: Keys ACP process reuse on `mcp_config.json` fingerprint so MCP edits take effect cleanly (#378); refuses to overwrite unreadable `mcp_config.json` and retries pending restores even when `mcpBridge` is disabled (#379).
+  - **Compaction Loop Prevention & Mid-Turn Steer Context (`v0.6.172`–`v0.6.174`)**: Prevents false compaction loops, preserves context during mid-turn human steering, and counts compaction context overhead only on fresh conversations (#373).
+  - **Faster Startup & Async Boot Maintenance (`v0.6.166`, `v0.6.170`)**: Caches `agy --version`, decouples boot probing (`bootProbeEnabled`, #358), moves boot maintenance to async `fs` with immediate teardown on dispose, and enforces fail-closed workspace `cwd` protection.
+  - **Quota & Platform Fixes (`v0.6.160`, `v0.6.162`)**: Added `lowQuotaCooldown` toggle and fixed Windows tier-probe resume `cwd` handling.
+
+### 中文
+
+- **新增 Pi / PiCrust 配置接口（`src/pi/index.ts`）**：
+  - **`lowQuotaCooldown`**：新增 `/agy low-quota-cooldown <on|off|status>` 与 `AgyWidgetState.settings.lowQuotaCooldown`（默认 `true`），账号较少时可关闭低配额提前静置、将额度用到 0%。
+  - **`bootProbeEnabled`**：新增 `/agy boot-probe <on|off|status>` 与 `AgyWidgetState.settings.bootProbeEnabled`（默认 `true`），可独立开关启动版本/目录探针以加速冷启动。
+  - **Pi 安全默认值**：在 Pi 宿主配置中显式固定 `backgroundWakeup: false`（与 `mcpBridge: false` 一致），避免上游 `v0.6.169` 将其默认开启后在 Pi 侧产生无宿主接收端的后台唤醒等待。
+- **跟进上游 `dsh-agy-link`（`v0.6.159` → `v0.6.179`）**：
+  - **`agy` 二进制自更新自愈（`v0.6.178`）**：新增 `src/runtime/agy/self-heal.ts`，当 `agy` 自更新中断损坏时自动从已校验的 `.old` 备份恢复。
+  - **ACP 单进程多会话复用与故障隔离（`v0.6.177`）**：同账号兼容会话复用同一个 `agy acp` 进程，单会话异常不拖垮同进程其他会话；按会话隔离上下文交接文件，并彻底清除账号降级时的幽灵 Argon 配额行。
+  - **MCP 配置指纹与防损保护（`v0.6.175`–`v0.6.176`）**：ACP 复用键纳入 `mcp_config.json` 指纹，改完 MCP 配置后自动生效（#378）；禁止覆盖不可读的 `mcp_config.json`，且在关闭 `mcpBridge` 时仍会重试挂起的还原操作（#379）。
+  - **压缩防死循环与中途插话上下文保留（`v0.6.172`–`v0.6.174`）**：修复反复误触发压缩的问题，保留回合中途用户插话上下文，并仅在新会话首步计入压缩开销修复 `afterTokens` 失真（#373）。
+  - **冷启动加速与异步后台维护（`v0.6.166`、`v0.6.170`）**：缓存 `agy --version` 并解耦启动探针（#358）；后台维护全面异步化且在 `dispose` 时立即终止；工作区 `cwd` 严格 fail-closed 保护。
+  - **配额与跨平台修复（`v0.6.160`、`v0.6.162`）**：新增 `lowQuotaCooldown` 配置项并修复 Windows 下 tier 探测恢复的 `cwd` 问题。
+
 ## 2.1.0 (2026-12-12)
 
 ### English

@@ -55,6 +55,7 @@ export interface AttemptPromptInput {
 /** Session binding & context-transfer inputs for one attempt. */
 export interface AttemptContextInput {
   systemWatermarks?: SystemWatermarks
+  cliPromptPlan?: (fresh: boolean) => Promise<PromptPlan>
   freshPromptPlan?: () => Promise<PromptPlan>
   persistBinding: boolean
   binding: SessionBinding | undefined
@@ -64,6 +65,7 @@ export interface AttemptContextInput {
 /** Bridge & agy CLI override flags for one attempt. */
 export interface AttemptBridgeInput {
   bridgeRoute?: string
+  bridgeTurn?: object
   askBridge?: { url: string; token: string } | null
   agent?: string
   agySettings?: string

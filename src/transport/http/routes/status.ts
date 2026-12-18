@@ -152,6 +152,10 @@ function handleStatus(services: HostServices, req: unknown, res: unknown): void 
           poolSelectionPolicy: cfg.poolSelectionPolicy,
           credentialOrder: cfg.credentialOrder,
           useG1Credits: cfg.useG1Credits,
+          lowQuotaCooldown: cfg.lowQuotaCooldown,
+          mcpEagerTools: cfg.mcpEagerTools,
+          bootProbeEnabled: cfg.bootProbeEnabled,
+          mcpToolReport: services.mcpToolReport?.() ?? null,
           autoCompactOverride: cfg.autoCompactOverride,
           geminiBaseUrl: safeGeminiBaseUrl,
           geminiApiKey: {

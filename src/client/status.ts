@@ -110,6 +110,10 @@ export interface StatusPayload {
 	/** Model ids ticked in the settings panel; empty means "show everything". */
 	selectedModels?: readonly string[];
 	autoWarmup?: boolean;
+	lowQuotaCooldown?: boolean;
+	mcpEagerTools?: string;
+	bootProbeEnabled?: boolean;
+	mcpToolReport?: { mode: 'modern' | 'legacy'; total: number; eager: string[]; lazy: string[]; pruned: string[]; budget: number } | null;
 	warmupModels?: readonly string[];
 	warmupWindows?: 'weekly' | '5h' | 'both';
 	warmupMaxProbesPerRun?: number;

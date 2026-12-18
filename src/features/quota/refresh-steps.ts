@@ -20,7 +20,7 @@ import {
   type QuotaUnavailableState,
 } from '../../common/pool-types.ts'
 import { QUOTA_FREE_TIER_RETRY_MS, QUOTA_LICENSE_RETRY_MS, QUOTA_SUMMARY_REFUSED_RETRY_MS } from '../../common/timeouts.ts'
-import { shouldReleaseOrphanedCooldown, summaryAuthoritativelyOmitsAnthropic, summaryHasArgonGroup } from '../../domain/quota/buckets.ts'
+import { shouldReleaseOrphanedCooldown, summaryAuthoritativelyOmitsAnthropic, summaryAuthoritativelyOmitsOpenai, summaryHasArgonGroup } from '../../domain/quota/buckets.ts'
 import {
   keepDrainedWindows,
   parseBankedQuotaResets,
@@ -60,6 +60,8 @@ export interface QuotaRefreshPool {
   setAccountBankedResets?(id: string, resets: BankedQuotaReset[] | undefined): boolean
   /** Persist inferred or ACP-verified subscription tier (optional for lightweight test doubles). */
   setAccountPlanTier?(id: string, tier: AccountPlanTier | undefined, source?: AccountPlanTierSource, opts?: { allowDowngrade?: boolean }): boolean
+  /** Optional write-coalescing batch wrapper (no-op fallback on test doubles). */
+  batch?<T>(fn: () => T): T
 }
 
 /** Pool mutation seam used by quota refresh. */
@@ -312,34 +314,37 @@ export async function tryRefreshViaCli(
   }
   if (!reconcileAccountEmail(deps, account, email)) return { handled: true, quotas: null }
   const cliAuthOk = deps.lastCliUsageAuthoritative?.() !== false
-  if (account.authRequired) {
-    deps.pool.clearAuthRequired(account.id, cliAuthOk && isValidationRequiredAuthError(account.authError))
-  }
-  if (cliFamilies.argon) {
-    deps.pool.noteDedicatedGroup(account.id, 'argon')
-  } else {
-    const groupSeenBefore = typeof deps.pool.hasDedicatedGroup === 'function' && deps.pool.hasDedicatedGroup(account.id, 'argon')
-    deps.pool.clearQuotaFamily(account.id, 'argon')
-    if (shouldReleaseOrphanedCooldown({
-      summaryAuthoritative: true,
-      groupPresent: false,
-      groupSeenBefore,
-      hasCooldown: account.cooldowns?.argon !== undefined,
-      familyImpossible: !accountHasArgon(account, deps.pool),
-    })) {
-      deps.pool.clearCooldown(account.id, 'argon')
-    }
-    deps.pool.forgetDedicatedGroup(account.id, 'argon')
-  }
   const cliGroups = deps.lastCliUsageGroups?.()
   const cliComplete = isCompleteCliUsageSnapshot(cliFamilies, cliGroups, deps.lastCliUsageAuthoritative?.())
-  if (cliComplete && !cliFamilies.anthropic && account.quotas?.anthropic !== undefined) {
-    deps.pool.clearQuotaFamily(account.id, 'anthropic')
-  }
-  if (!cliFamilies.openai && account.quotas?.openai !== undefined) {
-    deps.pool.clearQuotaFamily(account.id, 'openai')
-  }
-  deps.pool.clearQuotaUnavailable(account.id)
+  const batch = <T>(fn: () => T): T => (deps.pool.batch ? deps.pool.batch(fn) : fn())
+  batch(() => {
+    if (account.authRequired) {
+      deps.pool.clearAuthRequired(account.id, cliAuthOk && isValidationRequiredAuthError(account.authError))
+    }
+    if (cliFamilies.argon) {
+      deps.pool.noteDedicatedGroup(account.id, 'argon')
+    } else {
+      const groupSeenBefore = typeof deps.pool.hasDedicatedGroup === 'function' && deps.pool.hasDedicatedGroup(account.id, 'argon')
+      deps.pool.clearQuotaFamily(account.id, 'argon')
+      if (shouldReleaseOrphanedCooldown({
+        summaryAuthoritative: true,
+        groupPresent: false,
+        groupSeenBefore,
+        hasCooldown: account.cooldowns?.argon !== undefined,
+        familyImpossible: !accountHasArgon(account, deps.pool),
+      })) {
+        deps.pool.clearCooldown(account.id, 'argon')
+      }
+      deps.pool.forgetDedicatedGroup(account.id, 'argon')
+    }
+    if (cliComplete && !cliFamilies.anthropic && account.quotas?.anthropic !== undefined) {
+      deps.pool.clearQuotaFamily(account.id, 'anthropic')
+    }
+    if (cliComplete && !cliFamilies.openai && account.quotas?.openai !== undefined) {
+      deps.pool.clearQuotaFamily(account.id, 'openai')
+    }
+    deps.pool.clearQuotaUnavailable(account.id)
+  })
   await reconcileCliPlanTier(deps, account, cliFamilies, cliGroups, cliComplete, force)
   deps.pool.updateAccountQuotas(account.id, keepDrainedWindows(account.quotas, cliFamilies), email)
   return { handled: true, quotas: cliFamilies }
@@ -436,7 +441,7 @@ export function reconcileRestFamilyGroups(
       deps.pool.clearQuotaFamily(account.id, 'anthropic')
     }
   }
-  if (familyQuotas.openai === undefined && account.quotas?.openai !== undefined) {
+  if (summaryAuthoritative && summaryAuthoritativelyOmitsOpenai(summary, summaryGroups) && account.quotas?.openai !== undefined) {
     deps.pool.clearQuotaFamily(account.id, 'openai')
   }
 }

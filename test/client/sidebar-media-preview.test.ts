@@ -19,7 +19,8 @@ import {
   setEnhanceMediaLinks,
   shouldUseBuiltInMediaOnly,
 } from '../../src/client/images/media.ts'
-import { openLightbox, setLightboxSidebarOpener } from '../../src/client/images/lightbox.ts'
+import { closeActiveLightbox, openLightbox, setLightboxSidebarOpener } from '../../src/client/images/lightbox.ts'
+import { isOverlaySuspended } from '../../src/client/scroll-guard.ts'
 import { enhanceAudioLink } from '../../src/client/images/audio.ts'
 import { scanAndEnhanceImages, setClientContext } from '../../src/client/images/scanner.ts'
 import {
@@ -60,8 +61,8 @@ function installDom(url: string): any {
 }
 
 function restoreDom(): void {
-  setClientContext(null)
-  setLightboxSidebarOpener(null, null)
+  closeActiveLightbox();
+  setClientContext(null);  setLightboxSidebarOpener(null, null)
   setBuiltInMediaPreviewOnly(false)
   setEnhanceMediaLinks(true)
   disposeStatusPolling()
@@ -176,6 +177,22 @@ test('issue #344: media link enhancement can be disabled so DSH native handling 
   const click = new window.MouseEvent('click', { bubbles: true, cancelable: true })
   link.dispatchEvent(click)
   assert.equal(click.defaultPrevented, false, 'the native DSH click flow must not be intercepted')
+})
+
+test('issue #344: disabling enhancement also releases already-enhanced link handlers', () => {
+  installDom('http://127.0.0.1:3000/')
+  const link = document.createElement('a')
+  link.setAttribute('href', 'file:///D:/work/demo.mp4')
+  link.textContent = 'demo.mp4'
+  document.body.appendChild(link)
+  setEnhanceMediaLinks(true)
+  scanAndEnhanceImages()
+  assert.equal(link.dataset.agyVideoEnhanced, 'true')
+
+  setEnhanceMediaLinks(false)
+  const click = new window.MouseEvent('click', { bubbles: true, cancelable: true })
+  link.dispatchEvent(click)
+  assert.equal(click.defaultPrevented, false, 'an already-bound handler must honor the live opt-out')
 })
 
 test('lightbox video: auto-retries with ?compat=1 on first error and displays real HTTP error on second failure', async () => {
@@ -322,4 +339,21 @@ test('sidebar-preview: resolves session resource addresses, registers definition
   dispose()
   assert.equal(disposedDefs, 3)
   assert.equal(disposedSlots, 3)
+})
+
+test('lightbox suspends background scanners while open and tears down through Escape and dispose', async () => {
+  installDom('http://127.0.0.1:3000/')
+  closeActiveLightbox()
+  assert.equal(isOverlaySuspended(), false)
+  openLightbox('/plugins/agy-link/media?path=%2Ftmp%2Fb.png', 'B', '/tmp/b.png')
+  assert.equal(isOverlaySuspended(), true, 'open lightbox must suspend conversation scanners')
+  window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' }))
+  assert.equal(isOverlaySuspended(), false, 'closing lightbox releases the suspension')
+  await wait(250)
+  assert.equal(document.querySelector('.agy-lightbox-backdrop'), null)
+  openLightbox('/plugins/agy-link/media?path=%2Ftmp%2Fc.png', 'C', '/tmp/c.png')
+  assert.equal(isOverlaySuspended(), true)
+  closeActiveLightbox()
+  assert.equal(isOverlaySuspended(), false, 'plugin dispose must release suspension')
+  assert.equal(document.querySelector('.agy-lightbox-backdrop'), null, 'plugin dispose must remove the overlay immediately')
 })

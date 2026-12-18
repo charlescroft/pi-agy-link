@@ -211,7 +211,7 @@ export function resolveConfig(
       : base.fallbackModels,
     hiddenModels: asStringArray(get('hiddenModels')) ?? base.hiddenModels,
     selectedModels: asStringArray(get('selectedModels')) ?? base.selectedModels,
-    askTool: asBool(get('askTool')) ?? base.askTool,
+    askTool: asBool(get('askTool')) ?? base.askTool, askDefaultEffort: asString(get('askDefaultEffort')) ?? base.askDefaultEffort,
     mediaDir: asString(get('mediaDir')) ?? base.mediaDir,
     mediaTtlMs: asNum(get('mediaTtlMs')) ?? base.mediaTtlMs,
     mediaMaxBytes: asNum(get('mediaMaxBytes')) ?? base.mediaMaxBytes,
@@ -222,7 +222,7 @@ export function resolveConfig(
       .find(value => value === 'all' || value === 'host-only') ?? base.mcpBridgeScope,
     mcpConfigScope: asMcpConfigScope(get('mcpConfigScope')) ?? base.mcpConfigScope,
     mcpConfigPath: asString(get('mcpConfigPath')) ?? base.mcpConfigPath,
-    mcpToolAllowlist: asString(get('mcpToolAllowlist')) ?? base.mcpToolAllowlist,
+    mcpToolAllowlist: asString(get('mcpToolAllowlist')) ?? base.mcpToolAllowlist, mcpEagerTools: asString(get('mcpEagerTools')) ?? base.mcpEagerTools, bootProbeEnabled: asBool(get('bootProbeEnabled')) ?? base.bootProbeEnabled,
     askQuestionBridge: asBool(get('askQuestionBridge')) ?? base.askQuestionBridge,
     hooksConfigPath: asString(get('hooksConfigPath')) ?? base.hooksConfigPath,
     mcpUseHostToolPolicy: asBool(get('mcpUseHostToolPolicy')) ?? base.mcpUseHostToolPolicy,
@@ -281,7 +281,7 @@ export function resolveConfig(
     scheduleReleaseSeconds: asNum(get('scheduleReleaseSeconds')) ?? base.scheduleReleaseSeconds,
     builtInMediaPreviewOnly: asBool(get('builtInMediaPreviewOnly')) ?? base.builtInMediaPreviewOnly, enhanceMediaLinks: asBool(get('enhanceMediaLinks')) ?? base.enhanceMediaLinks,
     autoCompactOverride: asAutoCompactOverride(get('autoCompactOverride')) ?? base.autoCompactOverride,
-    useG1Credits: asBool(get('useG1Credits')) ?? base.useG1Credits,
+    useG1Credits: asBool(get('useG1Credits')) ?? base.useG1Credits, lowQuotaCooldown: asBool(get('lowQuotaCooldown')) ?? base.lowQuotaCooldown,
     authMode: asAuthMode(get('authMode')) ?? base.authMode,
     poolFallbackOrder: asPoolFallbackOrder(get('poolFallbackOrder')) ?? base.poolFallbackOrder,
     poolSelectionPolicy: asPoolSelectionPolicy(get('poolSelectionPolicy')) ?? base.poolSelectionPolicy,
@@ -409,8 +409,8 @@ export function resolveConfig(
     const sd = asBool(env.DSH_AGY_MCP_SCHEMA_DOCTOR)
     if (sd !== undefined) cfg.mcpSchemaDoctor = sd
   }
-  if (env.DSH_AGY_MCP_TOOL_ALLOWLIST) cfg.mcpToolAllowlist = env.DSH_AGY_MCP_TOOL_ALLOWLIST
-  if (env.DSH_AGY_ASK_QUESTION_BRIDGE !== undefined) {
+  if (env.DSH_AGY_MCP_TOOL_ALLOWLIST) cfg.mcpToolAllowlist = env.DSH_AGY_MCP_TOOL_ALLOWLIST; if (env.DSH_AGY_MCP_EAGER_TOOLS !== undefined) cfg.mcpEagerTools = env.DSH_AGY_MCP_EAGER_TOOLS; if (env.DSH_AGY_BOOT_PROBE_ENABLED !== undefined) cfg.bootProbeEnabled = asBool(env.DSH_AGY_BOOT_PROBE_ENABLED) ?? cfg.bootProbeEnabled
+  if (env.DSH_AGY_ASK_DEFAULT_EFFORT !== undefined) cfg.askDefaultEffort = env.DSH_AGY_ASK_DEFAULT_EFFORT; if (env.DSH_AGY_ASK_QUESTION_BRIDGE !== undefined) {
     const ab = asBool(env.DSH_AGY_ASK_QUESTION_BRIDGE)
     if (ab !== undefined) cfg.askQuestionBridge = ab
   }
@@ -579,7 +579,7 @@ export function resolveConfig(
   if (env.DSH_AGY_AUTO_COMPACT_OVERRIDE !== undefined) {
     cfg.autoCompactOverride = asAutoCompactOverride(env.DSH_AGY_AUTO_COMPACT_OVERRIDE) ?? cfg.autoCompactOverride
   }
-  if (env.DSH_AGY_USE_G1_CREDITS !== undefined) cfg.useG1Credits = asBool(env.DSH_AGY_USE_G1_CREDITS) ?? cfg.useG1Credits
+  if (env.DSH_AGY_USE_G1_CREDITS !== undefined) cfg.useG1Credits = asBool(env.DSH_AGY_USE_G1_CREDITS) ?? cfg.useG1Credits; if (env.DSH_AGY_LOW_QUOTA_COOLDOWN !== undefined) cfg.lowQuotaCooldown = asBool(env.DSH_AGY_LOW_QUOTA_COOLDOWN) ?? cfg.lowQuotaCooldown
   if (env.DSH_AGY_AUTH_MODE !== undefined) cfg.authMode = asAuthMode(env.DSH_AGY_AUTH_MODE) ?? cfg.authMode
   if (env.DSH_AGY_POOL_FALLBACK_ORDER !== undefined) cfg.poolFallbackOrder = asPoolFallbackOrder(env.DSH_AGY_POOL_FALLBACK_ORDER) ?? cfg.poolFallbackOrder
   if (env.DSH_AGY_POOL_SELECTION_POLICY !== undefined) cfg.poolSelectionPolicy = asPoolSelectionPolicy(env.DSH_AGY_POOL_SELECTION_POLICY) ?? cfg.poolSelectionPolicy
