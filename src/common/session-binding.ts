@@ -1,5 +1,25 @@
 // Durable DSH session -> agy conversation binding record (spec ADR-4).
 
+/**
+ * Strip a trailing account suffix (`:acc_<...>`, `:primary`, `:gemini_api_key`,
+ * or `:gemini_key:<id>`) to identify the owning DSH session.
+ */
+export function baseSessionKey(key: string): string {
+  const geminiKeyIdx = key.lastIndexOf(':gemini_key:')
+  if (geminiKeyIdx >= 0) {
+    const keyId = key.slice(geminiKeyIdx + ':gemini_key:'.length)
+    if (/^[A-Za-z0-9_-]+$/.test(keyId)) return key.slice(0, geminiKeyIdx)
+  }
+  const colon = key.lastIndexOf(':')
+  if (colon >= 0) {
+    const suffix = key.slice(colon + 1)
+    if (suffix === 'primary' || suffix === 'gemini_api_key' || /^acc_[A-Za-z0-9_]+$/.test(suffix)) {
+      return key.slice(0, colon)
+    }
+  }
+  return key
+}
+
 export interface SessionBinding {
   conversationId: string
   /** DSH message count at bind/update time (digest watermark). */
@@ -18,6 +38,13 @@ export interface SessionBinding {
    * (issue #286).
    */
   lastCompactionKey?: string
+  /**
+   * Count and newest identity of local partial-pruning checkpoints
+   * (`spine-checkpoint` / `spine-fold` from `dsh-live-compact`). Advancing this
+   * watermark shrinks DSH's surface without invalidating the warm agy
+   * server-side conversation (issue #439).
+   */
+  lastSpineKey?: string
   updatedAt: number
   model?: string
   /**

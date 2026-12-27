@@ -7,6 +7,7 @@ import {
   enhanceBracketedAskLists,
   needsAskListRefresh,
 } from './decisions-asklist.ts';
+import { EXPLANATORY_LEAD_IN_RE } from './decisions-asklist-parse.ts';
 import {
   cancelPendingComposerSubmits,
   insertTextIntoChatComposer,
@@ -28,17 +29,17 @@ export { insertTextIntoChatComposer, type InsertComposerOptions };
 const DECISION_CSS = `
 .agy-decision-container {
   margin: 10px 0 6px 0;
-  padding: 10px 12px;
+  padding: 8px 10px;
   border-radius: 8px;
-  background: var(--dsw-alias-bg-l2, rgba(127, 127, 127, 0.07));
-  border: 1px dashed var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.3));
+  background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.04));
+  border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.18));
 }
 
 .agy-decision-header {
   font-size: 12px;
-  font-weight: 600;
-  color: var(--dsw-alias-label-secondary, #aaa);
-  margin-bottom: 8px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary, #64748b);
+  margin-bottom: 6px;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -47,43 +48,36 @@ const DECISION_CSS = `
 .agy-decision-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .agy-decision-chip {
-  background: var(--dsw-alias-bg-l1, rgba(255, 255, 255, 0.05));
-  border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.25));
-  color: var(--dsw-alias-label-primary, #eee);
-  padding: 5px 12px;
-  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-2, #ffffff);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.22));
+  color: var(--dsw-alias-label-primary, #1e293b);
+  padding: 4px 10px;
+  border-radius: 6px;
   cursor: pointer;
   font-size: 12px;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  transition: all 0.15s ease;
+  transition: background 0.12s ease, border-color 0.12s ease;
   user-select: none;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
   text-align: left;
   max-width: 100%;
 }
 
 .agy-decision-chip:hover {
-  background: var(--dsw-alias-bg-hover, rgba(127, 127, 127, 0.18));
-  border-color: var(--dsw-alias-border-l4, rgba(127, 127, 127, 0.5));
-  transform: translateY(-1px);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
-}
-
-.agy-decision-chip:active {
-  transform: translateY(0);
+  background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.1));
+  border-color: var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.35));
 }
 
 .agy-decision-chip.selected {
-  background: rgba(16, 185, 129, 0.15);
-  border-color: #10b981;
-  color: #10b981;
+  background: rgba(37, 99, 235, 0.08);
+  border-color: var(--dsw-alias-state-business-primary, #2563eb);
+  color: var(--dsw-alias-state-business-primary, #2563eb);
 }
 
 .agy-decision-chip-num {
@@ -111,8 +105,30 @@ function injectStyles(): void {
 }
 
 /** Check if text header suggests an actionable decision or choice prompt */
-const DECISION_HEADER_REGEX = /(?:请(?:您)?(?:拍板|指示|决定|选择|决策|定夺|确认)|下一步(?:怎么走|安排|计划|行动|可选|建议)?|接下来(?:怎么走|怎么做|安排|可选)|怎么走|怎么选|选哪种|选哪条|可选方案|候选方案|选择方案|待确认|拍板|decision|next\s+step|choose)/i;
-const PROMPT_PARA_DECISION_RE = /(?:想怎么|选哪|请选择|哪种方案|请.{0,8}(?:确认|拍板|定夺|指示)|直接告诉我|打算怎么|选一种|选一个|先从哪一步|挑一个|怎么处理|怎么走).*[:：?？]?\s*$/;
+const DECISION_HEADER_REGEX = /(?:请(?:您)?(?:拍板|指示|决定|选择|决策|定夺|确认)|下一步(?:怎么走|安排|计划|行动|可选|建议)?|接下来(?:怎么走|怎么做|安排|可选)|怎么走|怎么选|选哪种|选哪条|可选方案|候选方案|选择方案|待确认|拍板|\b(?:your\s+decision|decision\s+(?:needed|required)|choose\s+(?:one|an?|the|your|from)|please\s+choose)\b|^\s*(?:decision|next\s+steps?|choose)\s*[:：?？]?\s*$)/i;
+const PROMPT_PARA_DECISION_RE = /(?:想怎么|选哪|请选择|哪种方案|请.{0,8}(?:确认|拍板|定夺|指示)|直接告诉我|打算怎么|选一种|选一个|先从哪一步|挑一个|怎么处理|怎么走)[^。；.!！]{0,20}[:：?？]\s*$/;
+
+function isDecisionPromptPara(text: string): boolean {
+  if (!text || EXPLANATORY_LEAD_IN_RE.test(text)) return false;
+  return PROMPT_PARA_DECISION_RE.test(text);
+}
+
+function isInterveningPromptPara(text: string): boolean {
+  if (!text || EXPLANATORY_LEAD_IN_RE.test(text)) return false;
+  return isDecisionPromptPara(text) || /[?？]\s*$/.test(text);
+}
+
+/** True when another section boundary (heading, rule, or list) follows `list`. */
+function hasSubsequentSection(list: HTMLElement): boolean {
+  let sib = list.nextElementSibling;
+  while (sib) {
+    if (sib.tagName === 'HR' || sib.tagName === 'UL' || sib.tagName === 'OL' || /^H[1-6]$/.test(sib.tagName)) {
+      return true;
+    }
+    sib = sib.nextElementSibling;
+  }
+  return false;
+}
 
 interface ExtractedOption {
   num?: string;
@@ -189,6 +205,23 @@ function isConversationMarkdownContainer(el: HTMLElement): boolean {
   return true;
 }
 
+const SELF_INJECTED_DECISION_SELECTOR = '.agy-decision-container, .agy-asklist-bar';
+
+function isSelfInjectedDecisionNode(node: Node): boolean {
+  return node.nodeType === 1 && Boolean((node as Element).matches?.(SELF_INJECTED_DECISION_SELECTOR));
+}
+
+function isSelfInjectedDecisionMutation(record: MutationRecord): boolean {
+  const targetEl = record.target?.nodeType === 1 ? (record.target as Element) : record.target?.parentElement;
+  if (targetEl?.closest?.(SELF_INJECTED_DECISION_SELECTOR)) return true;
+  if (record.type === 'childList') {
+    const added = Array.from(record.addedNodes ?? []);
+    const removed = Array.from(record.removedNodes ?? []);
+    if (added.length > 0 && removed.length === 0 && added.every(isSelfInjectedDecisionNode)) return true;
+  }
+  return false;
+}
+
 function collectConversationContainersFromMutations(mutations: readonly MutationRecord[]): HTMLElement[] {
   const found = new Set<HTMLElement>();
   const considerNode = (node: Node | null | undefined): void => {
@@ -212,6 +245,7 @@ function collectConversationContainersFromMutations(mutations: readonly Mutation
   };
 
   for (const record of mutations) {
+    if (isSelfInjectedDecisionMutation(record)) continue;
     considerNode(record.target);
     if (record.addedNodes) {
       for (const added of Array.from(record.addedNodes)) {
@@ -334,7 +368,7 @@ function enhanceLegacyDecisionHeadings(container: HTMLElement): boolean {
     const headingText = (heading.textContent ?? '').trim();
     if (!headingText) continue;
     const isPlainPara = heading.tagName === 'P';
-    if (isPlainPara ? !PROMPT_PARA_DECISION_RE.test(headingText) : !DECISION_HEADER_REGEX.test(headingText)) {
+    if (isPlainPara ? !isDecisionPromptPara(headingText) : !DECISION_HEADER_REGEX.test(headingText)) {
       continue;
     }
 
@@ -348,11 +382,16 @@ function enhanceLegacyDecisionHeadings(container: HTMLElement): boolean {
         targetList = sibling as HTMLElement;
         break;
       }
-      if (isPlainPara || /^H[1-4]$/.test(sibling.tagName)) break;
+      if (isPlainPara || sibling.tagName === 'HR' || /^H[1-6]$/.test(sibling.tagName)) break;
+      if (sibling.tagName === 'P') {
+        const leadText = (sibling.textContent ?? '').trim();
+        if (leadText && !isInterveningPromptPara(leadText)) break;
+      }
       sibling = sibling.nextElementSibling;
     }
 
     if (!targetList || targetList.dataset?.agyAsklistEnhanced === 'true') continue;
+    if (hasSubsequentSection(targetList)) continue;
     if (!belongsToMarkdownContainer(targetList, container)) continue;
     if (typeof targetList.closest === 'function' && targetList.closest(`pre, code, ${NON_CONVERSATION_ANCESTOR_SELECTOR}`)) {
       continue;
@@ -421,8 +460,8 @@ export function scanAndEnhanceDecisions(
       continue;
     }
 
-    container.dataset.agyDecisionsFp = fp;
-    container.dataset.agyDecisionsHash = contentHash;
+    if (container.dataset.agyDecisionsFp !== fp) container.dataset.agyDecisionsFp = fp;
+    if (container.dataset.agyDecisionsHash !== contentHash) container.dataset.agyDecisionsHash = contentHash;
 
     const askMutated = enhanceBracketedAskLists(container);
     const existingDecisionBox = container.querySelector('.agy-decision-container');
@@ -433,17 +472,21 @@ export function scanAndEnhanceDecisions(
     ) {
       container.dataset.agyDecisionsScanned = 'true';
       const afterText = container.textContent ?? '';
-      container.dataset.agyDecisionsFp = String(afterText.length);
-      container.dataset.agyDecisionsHash = hashTextFingerprint(afterText);
+      const afterFp = String(afterText.length);
+      const afterHash = hashTextFingerprint(afterText);
+      if (container.dataset.agyDecisionsFp !== afterFp) container.dataset.agyDecisionsFp = afterFp;
+      if (container.dataset.agyDecisionsHash !== afterHash) container.dataset.agyDecisionsHash = afterHash;
       continue;
     }
 
     const legacyMutated = enhanceLegacyDecisionHeadings(container);
-    container.dataset.agyDecisionsScanned = 'true';
+    if (container.dataset.agyDecisionsScanned !== 'true') container.dataset.agyDecisionsScanned = 'true';
     if (askMutated || legacyMutated) {
       const finalText = container.textContent ?? '';
-      container.dataset.agyDecisionsFp = String(finalText.length);
-      container.dataset.agyDecisionsHash = hashTextFingerprint(finalText);
+      const finalFp = String(finalText.length);
+      const finalHash = hashTextFingerprint(finalText);
+      if (container.dataset.agyDecisionsFp !== finalFp) container.dataset.agyDecisionsFp = finalFp;
+      if (container.dataset.agyDecisionsHash !== finalHash) container.dataset.agyDecisionsHash = finalHash;
     }
   }
 }
@@ -519,6 +562,11 @@ export function installDecisionChips(): () => void {
     clearChipTimers();
     clearAskListTimers();
     cancelPendingComposerSubmits();
+    // Remove every card this installer injected so toggling showDecisionChips
+    // off leaves no leftover UI (#404).
+    try {
+      for (const el of Array.from(document.querySelectorAll<HTMLElement>('.agy-decision-container, .agy-asklist-bar'))) el.remove();
+    } catch (err) { void err; }
     if (decisionChipsDispose === dispose) decisionChipsDispose = null;
   };
   decisionChipsDispose = dispose;

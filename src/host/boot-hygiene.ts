@@ -11,12 +11,7 @@ import { detectSystemProxy } from './wincred.ts'
 import { resolveAccountPlanTier } from '../common/plan-tier.ts'
 import { isStaleAccountCatalog } from '../domain/models/catalog-merge.ts'
 import { findDuplicateEmailGroups } from '../common/account-duplicates.ts'
-import {
-  ensureIsolatedKeychain,
-  purgeStaleIsolatedKeychain,
-  quarantineIsolatedKeychain,
-  repairMacSystemKeychain,
-} from './runner.ts'
+import { quarantineIsolatedKeychain } from './runner.ts'
 import { unwrapGoKeyringPayload } from '../runtime/agy/keychain.ts'
 import { resolvePrimaryCredential, findDuplicateCredentialIdentities } from './credential-slot.ts'
 import { hasRefreshToken, readAccountCredential, saveCredentialBackup } from './credential-backup.ts'
@@ -70,9 +65,7 @@ export function runBootHygiene(services: HostServices): void {
     // best-effort hygiene
   }
   // Heal a stale plan-tier badge: an account whose quota shows a 5-hour window
-  // is not Free, and one with no Argon evidence at all is not Ultra. Cheap and
-  // pure (no spawn), so it belongs on the load path — the badge must be right on
-  // the very first render, not after a quota refresh.
+  // is not Free. Cheap and pure (no spawn), so it belongs on the load path.
   try {
     let healed = 0
     let invalidatedCats = 0
@@ -110,25 +103,14 @@ export function runBootHygiene(services: HostServices): void {
   // 8 accounts they are hundreds of file stats plus a full copy into every
   // isolated home, all before the first frame. scheduleBootMaintenance() runs
   // them once, deferred (see boot-maintenance.ts).
-  // Provision per-account login keychains for isolated pool homes (macOS):
-  // without one, agy's keyring save pops the system "create login keychain"
-  // password dialog on every token refresh. Idempotent; pre-existing homes
-  // from older versions are covered here too.
-  if (process.platform === 'darwin') {
-    try {
-      const repaired = repairMacSystemKeychain()
-      if (repaired) log('repaired macOS system keychain settings (restored real login keychain)')
-    } catch {
-      // ignore
-    }
-  }
-  let kcProvisioned = 0
+  // Provisioning/repair/purge of macOS keychains invokes the `security` CLI
+  // (~1.4s sync on an 8-account pool), so it runs asynchronously with an mtime
+  // cache from `scheduleMacKeychainHygiene` in src/index.ts. Only the pure
+  // lstat/rename quarantine (macFileAuthOnly) and token-file checks stay inline.
   let kcQuarantined = 0
   for (const acc of pool.getAccounts()) {
     if (acc.dir && !acc.systemHome) {
       if (quarantineIsolatedKeychain(acc.dir)) kcQuarantined++
-      purgeStaleIsolatedKeychain(acc.dir)
-      if (ensureIsolatedKeychain(acc.dir)) kcProvisioned++
       const tokenFile = join(acc.dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
       let token = readAccountCredential(tokenFile, log)
       if (!token && process.platform === 'darwin') {
@@ -144,7 +126,6 @@ export function runBootHygiene(services: HostServices): void {
     }
   }
   if (kcQuarantined > 0) log('quarantined legacy isolated keychain(s) for ' + kcQuarantined + ' pool account(s) (macFileAuthOnly)')
-  if (kcProvisioned > 0) log('provisioned isolated keychains for ' + kcProvisioned + ' pool account(s)')
   // Windows shares ONE process-global credential slot across every agy
   // process. Establish the durable, identity-verified primary credential that
   // the slot is handed back to, and report pool corruption loudly instead of
@@ -155,6 +136,7 @@ export function runBootHygiene(services: HostServices): void {
         baseDir: pool.dir,
         log,
         proxyUrl: getConfig().proxyUrl || detectSystemProxy(),
+        respectExternalSignIn: getConfig().respectExternalSignIn,
       })
         .then((cred) => {
           if (cred) log('primary credential verified' + (cred.email ? ' <' + cred.email + '>' : ''))

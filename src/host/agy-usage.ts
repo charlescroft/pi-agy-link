@@ -15,6 +15,7 @@ import type { BankedQuotaReset, FamilyQuotaInfo, ModelFamily } from '../common/p
 import { thirdPartyFamiliesForGroup } from '../domain/quota/buckets.ts'
 import { semverAtLeast } from '../domain/quota/identity.ts'
 import { parseBankedQuotaResets } from '../domain/quota/parse.ts'
+import { prepareZeroMcpProbeEnv } from '../runtime/agy/probe-home.ts'
 import { startAgyProcess } from './runner.ts'
 
 /** One window bucket as reported by `agy /usage`. */
@@ -165,10 +166,6 @@ type QuotaFamily = Exclude<ModelFamily, 'unknown'>
 
 /**
  * Map CLI groups onto pool families.
- *
- * Order matters: the Argon group's description mentions "Gemini quota bucket",
- * so the Argon gate must run before the generic Gemini one or the two groups
- * collapse into `google` and overwrite each other.
  */
 export function usageGroupsToFamilies(
   groups: readonly AgyUsageGroup[] | null,
@@ -177,26 +174,21 @@ export function usageGroupsToFamilies(
   const out: Partial<Record<ModelFamily, FamilyQuotaInfo>> = {}
   if (groups === null) return out
 
+  const hasReal5hBucket = groups.some((g) =>
+    g.buckets.some((b) => {
+      const w = (b.window || b.id).toLowerCase()
+      return (w.includes('5h') || w.includes('five')) && !isEpochZeroReset(b.resetTime)
+    }),
+  )
+
   for (const group of groups) {
     const name = group.name.toLowerCase()
     const desc = (group.description ?? '').toLowerCase()
-    const hasArgonBucket = group.buckets.some(
-      (b) => b.id.toLowerCase().includes('argon') || (b.name ?? '').toLowerCase().includes('argon'),
-    )
-    // A dedicated Argon POOL is proven only by the group NAME or a bucket id —
-    // a shared "Gemini Models" group's description merely ENUMERATES its members
-    // ("… Gemini 4 Argon …"), which is evidence of family membership, not of a
-    // separate pool. Using it here misfiled the whole Gemini pool as argon on the
-    // CLI path, freezing `google` at an old snapshot and cooling the wrong family
-    // (issue #169 — the CLI twin of #130/#131).
-    const isArgon = name.includes('argon') || hasArgonBucket
-    const isGoogle = !isArgon && (name.includes('gemini') || desc.includes('gemini'))
+    const isGoogle = name.includes('gemini') || desc.includes('gemini')
 
-    const families: QuotaFamily[] = isArgon
-      ? ['argon']
-      : isGoogle
-        ? ['google']
-        : thirdPartyFamiliesForGroup(group.name, group.description)
+    const families: QuotaFamily[] = isGoogle
+      ? ['google']
+      : thirdPartyFamiliesForGroup(group.name, group.description)
     if (families.length === 0) continue
 
     let fiveHourFrac: number | undefined
@@ -210,11 +202,16 @@ export function usageGroupsToFamilies(
         weeklyReset = bucket.resetTime
       } else if (w.includes('5h') || w.includes('five')) {
         // Free accounts emit a protobuf zero-timestamp sentinel (`1970-01-01T00:00:00Z`)
-        // on `3p-5h` to signal "no 5-hour bucket". Ignore that sentinel so weekly-only
-        // cards reflect the real quota structure instead of a fake 100% 5h bar.
+        // on `3p-5h` to signal "no 5-hour bucket" (#143). Paid accounts that already
+        // carry a real 5h bucket (e.g. `gemini-5h`) also emit `remaining_fraction: 1`
+        // + `1970-01-01T00:00:00Z` on `3p-5h` when the 5h window is freshly reset/idle;
+        // keep the 100% fraction there while omitting the epoch-zero resetTime.
         if (!isEpochZeroReset(bucket.resetTime)) {
           fiveHourFrac = bucket.remainingFraction
           fiveHourReset = bucket.resetTime
+        } else if (hasReal5hBucket && !isGoogle && bucket.remainingFraction === 1) {
+          fiveHourFrac = 1
+          fiveHourReset = undefined
         }
       }
     }
@@ -237,7 +234,7 @@ export function usageGroupsToFamilies(
  * Overlay CLI families onto the base ones.
  *
  * The CLI is authoritative for the bucket numbers (it is what the Antigravity
- * UI itself renders) and adds families REST never reports (Argon).
+ * UI itself renders).
  */
 export function mergeUsageFamilies(
   base: Partial<Record<ModelFamily, FamilyQuotaInfo>>,
@@ -283,7 +280,7 @@ async function spawnUsageCommand(
       cwd: tmpdir(),
       timeoutMs: opts.timeoutMs ?? 20_000,
       signal: opts.signal,
-      env: opts.env,
+      env: prepareZeroMcpProbeEnv(opts.env),
       preemptAutoUpdate: opts.preemptAutoUpdate,
     })
     const outcome = await proc.outcome
@@ -346,7 +343,7 @@ export async function readAgyCredits(opts: ReadAgyUsageOpts): Promise<number | n
       cwd: tmpdir(),
       timeoutMs: opts.timeoutMs ?? 15_000,
       signal: opts.signal,
-      env: opts.env,
+      env: prepareZeroMcpProbeEnv(opts.env),
       preemptAutoUpdate: opts.preemptAutoUpdate,
     })
     const outcome = await proc.outcome

@@ -4,23 +4,27 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
 import { join } from 'node:path'
 import { stateDir } from '../common/config.ts'
+import { GEMINI_APP_PROVIDER_ID } from '../common/gemini-app-types.ts'
 import { AUTH_FAST_REVERIFY_MS } from '../common/pool-types.ts'
 import { PROVIDER_ID } from '../common/types.ts'
 import { agyNotInstalledMessage } from '../provider/call-context.ts'
 import { stopAgyReaper } from '../runtime/agy/reaper.ts'
+import { resolveLightweightNodeRuntime } from '../runtime/agy/node-bin.ts'
 import { agySlashCommandDefinitions } from './agy-slash-commands.ts'
-import { mcpBridgeUserQuestionsOpts, mountAskQuestionBridge } from './ask-bridge-mount.ts'
+import { mcpBridgeUserQuestionsOpts, mountAskQuestionBridge, mountBridgedPlanReviewFix } from './ask-bridge-mount.ts'
 import { defineAgyAskTool } from './ask-tool.ts'
 import { btwCommandDefinition } from './btw-command.ts'
 import { agyCommandDefinition, buildAgyCommandDeps } from './commands.ts'
 import type { GoalServiceLike } from './commands/shared.ts'
 import { defineAgyImageTool } from './image-tool.ts'
+import { defineAgyMediaTool, defineAgyResearchTool } from './media-tools.ts'
 import {
   agyMcpConfigPath,
   createBridgeReadyGate,
   mcpRegistryTargets,
   pruneBridgeRegistryTargets,
   pruneStaleBridgeToolStateCaches,
+  reconcileBridgeScopeRestores,
   registerBridgeMcpConfig,
   retryPendingBridgeRestores,
   sanitizeShimPath,
@@ -40,7 +44,7 @@ import { compareVersions, isolatedHomeEnv, MIN_AGY_VERSION } from './runner.ts'
 import type { HostServices } from './services.ts'
 import { tslCommandDefinition } from './tsl-command.ts'
 
-const BOOT_PROBE_DELAY_MS = 0
+const BOOT_PROBE_DELAY_MS = 1_500
 const BOOT_PROBE_RETRY_MS = 20_000
 
 /** Mount boot binary/version/catalog probes and periodic catalog refresh. */
@@ -191,12 +195,33 @@ export function resolveAgentsSvcFromCtx(ctx: Context): { get(id: unknown): unkno
   return svc ?? (ctx as unknown as { agents?: { get(id: unknown): unknown } }).agents
 }
 
-/** Register reactive `tools` sub-fiber (`agy_ask`, `agy_image`, `agy_tool` mirror, pre-execute allow). */
+function toggleToolRegistration(
+  ref: { current: null | (() => void) },
+  svc: { register: (t: unknown) => unknown } | null,
+  want: boolean,
+  factory: () => unknown,
+): boolean {
+  if (want && ref.current === null && svc) {
+    const reg = svc.register(factory()) as unknown as () => void
+    ref.current = typeof reg === 'function' ? reg : null
+    return ref.current !== null
+  }
+  if (!want && ref.current !== null) {
+    ref.current()
+    ref.current = null
+    return true
+  }
+  return false
+}
+
+/** Register reactive `tools` sub-fiber (`agy_ask`, `agy_image`, `agy_media`, `agy_research`, `agy_tool` mirror). */
 export function mountHostTools(ctx: Context, services: HostServices, isDisposing: () => boolean) {
-  const { getConfig, bin, version, pool, catalog, imageService, runs, log, readEffortUnsupported, rememberEffortUnsupported } = services
+  const { getConfig, bin, version, pool, catalog, imageService, mediaService, runs, log, readEffortUnsupported, rememberEffortUnsupported } = services
   const toolsSvcRef: { current: { register: (t: unknown) => unknown; get?: (name: string, scope?: unknown) => unknown } | null } = { current: null }
   const askToolDispose = { current: null as null | (() => void) }
   const imageToolDispose = { current: null as null | (() => void) }
+  const mediaToolDispose = { current: null as null | (() => void) }
+  const researchToolDispose = { current: null as null | (() => void) }
   const mirrorToolDispose = { current: null as null | (() => void) }
   const preExecuteDispose = { current: null as null | (() => void) }
 
@@ -213,48 +238,47 @@ export function mountHostTools(ctx: Context, services: HostServices, isDisposing
     return true
   })
 
-  const syncAskTool = (): void => {
-    const want = getConfig().askTool && bin() !== null
-    if (want && askToolDispose.current === null && toolsSvcRef.current) {
-      const reg = toolsSvcRef.current.register(
-        defineAgyAskTool({
-          cfg: getConfig, bin, pool: () => pool, geminiKeys: () => services.geminiKeys,
-          agyVersion: version, resolveAgyVersion: services.resolveVersion,
-          acquire: (sig) => services.semaphore.acquire(sig), log, catalog: () => catalog.get(),
-          effortUnsupported: () => readEffortUnsupported(), onEffortUnsupported: (m) => rememberEffortUnsupported(m),
-        }),
-      ) as unknown as () => void
-      askToolDispose.current = typeof reg === 'function' ? reg : null
-    } else if (!want && askToolDispose.current !== null) {
-      askToolDispose.current()
-      askToolDispose.current = null
-    }
-  }
-  const syncImageTool = (): void => {
-    const want = getConfig().enabled && getConfig().imageTool && bin() !== null
-    if (want && imageToolDispose.current === null && toolsSvcRef.current) {
-      const reg = toolsSvcRef.current.register(defineAgyImageTool({ imageService: () => imageService, log })) as unknown as () => void
-      imageToolDispose.current = typeof reg === 'function' ? reg : null
-    } else if (!want && imageToolDispose.current !== null) {
-      imageToolDispose.current()
-      imageToolDispose.current = null
-    }
-  }
-  const syncMirrorTool = (): void => {
-    const want = getConfig().enabled && bin() !== null
-    if (want && mirrorToolDispose.current === null && toolsSvcRef.current) {
-      const reg = toolsSvcRef.current.register(defineAgyMirrorTool({ runs })) as unknown as () => void
-      mirrorToolDispose.current = typeof reg === 'function' ? reg : null
-      if (mirrorToolDispose.current !== null) log('agy_tool mirror registered with the tools service')
-    } else if (!want && mirrorToolDispose.current !== null) {
-      mirrorToolDispose.current()
-      mirrorToolDispose.current = null
-    }
+  const syncAllTools = (): boolean => {
+    const cfg = getConfig()
+    const hasBin = bin() !== null
+    const hasImage = cfg.enabled && cfg.imageTool && (hasBin || mediaService.hasAuthorizedBackendFor('image'))
+    const hasMedia = cfg.enabled && cfg.mediaTool && (
+      mediaService.hasAuthorizedBackendFor('video')
+      || mediaService.hasAuthorizedBackendFor('music')
+      || mediaService.hasAuthorizedBackendFor('tts')
+    )
+    const hasResearch = cfg.enabled && cfg.researchTool && mediaService.hasAuthorizedBackendFor('deep_research')
+    let changed = false
+    changed = toggleToolRegistration(askToolDispose, toolsSvcRef.current, cfg.askTool && hasBin, () =>
+      defineAgyAskTool({
+        cfg: getConfig, bin, pool: () => pool, geminiKeys: () => services.geminiKeys,
+        agyVersion: version, resolveAgyVersion: services.resolveVersion,
+        acquire: (sig) => services.semaphore.acquire(sig), log, catalog: () => catalog.get(),
+        effortUnsupported: () => readEffortUnsupported(), onEffortUnsupported: (m) => rememberEffortUnsupported(m),
+      }),
+    ) || changed
+    changed = toggleToolRegistration(imageToolDispose, toolsSvcRef.current, hasImage, () =>
+      defineAgyImageTool({ imageService: () => imageService, log }),
+    ) || changed
+    changed = toggleToolRegistration(mediaToolDispose, toolsSvcRef.current, hasMedia, () =>
+      defineAgyMediaTool({ mediaService: () => mediaService, log }),
+    ) || changed
+    changed = toggleToolRegistration(researchToolDispose, toolsSvcRef.current, hasResearch, () =>
+      defineAgyResearchTool({ mediaService: () => mediaService, log }),
+    ) || changed
+    const mirrorChanged = toggleToolRegistration(mirrorToolDispose, toolsSvcRef.current, cfg.enabled && hasBin, () =>
+      defineAgyMirrorTool({ runs }),
+    )
+    if (mirrorChanged && mirrorToolDispose.current !== null) log('agy_tool mirror registered with the tools service')
+    return changed || mirrorChanged
   }
 
   ctx.inject(['tools'], (sub) => {
     toolsSvcRef.current = sub.get('tools') as { register: (t: unknown) => unknown }
-    syncAskTool(); syncImageTool(); syncMirrorTool()
+    syncAllTools()
+    const unsubRouting = services.routingBus.subscribe(() => {
+      if (syncAllTools()) services.bridgeState.bridge?.noteToolsChanged()
+    })
     const unlisten = sub.on(
       'tools/pre-execute',
       async (exec: ToolExecution, next: () => Promise<PreToolDecision>): Promise<PreToolDecision> =>
@@ -263,17 +287,23 @@ export function mountHostTools(ctx: Context, services: HostServices, isDisposing
     )
     preExecuteDispose.current = typeof unlisten === 'function' ? unlisten : null
     return () => {
+      unsubRouting()
       preExecuteDispose.current?.(); preExecuteDispose.current = null
       askToolDispose.current?.(); askToolDispose.current = null
       imageToolDispose.current?.(); imageToolDispose.current = null
+      mediaToolDispose.current?.(); mediaToolDispose.current = null
+      researchToolDispose.current?.(); researchToolDispose.current = null
       mirrorToolDispose.current?.(); mirrorToolDispose.current = null
       toolsSvcRef.current = null
     }
   })
 
   return {
-    syncTools: () => { syncAskTool(); syncImageTool(); syncMirrorTool() },
-    disposeTools: () => { askToolDispose.current?.(); imageToolDispose.current?.(); mirrorToolDispose.current?.() },
+    syncTools: () => { syncAllTools() },
+    disposeTools: () => {
+      askToolDispose.current?.(); imageToolDispose.current?.()
+      mediaToolDispose.current?.(); researchToolDispose.current?.(); mirrorToolDispose.current?.()
+    },
   }
 }
 
@@ -329,17 +359,19 @@ export function mountMcpBridgeController(
     bridgeScript: bridgeScriptPath, askState: services.askBridgeState, getConfig, accountDirs,
     resolveAgent: resolveSessionAgent, activeRun: (id) => adapter.activeRun(id), log,
   })
+  mountBridgedPlanReviewFix(ctx)
   const registryTargets = (cfg: ReturnType<typeof getConfig>): string[] =>
     mcpRegistryTargets(cfg, accountDirs(), isolatedHomeEnv, process.cwd())
 
   const applyStandaloneDoctor = () => {
     const cur = getConfig()
     const curWant = cur.mcpBridge && cur.enabled
+    const rt = resolveLightweightNodeRuntime()
     syncStandaloneSchemaDoctor(bridgeState, !curWant && cur.enabled ? registryTargets(cur) : [], {
       enabled: cur.enabled && cur.mcpSchemaDoctor && !curWant,
       shimScript: sanitizeShimPath(bridgeScriptPath),
-      nodeBin: process.execPath,
-      isElectron: process.versions.electron !== undefined,
+      nodeBin: rt.nodeBin,
+      isElectron: rt.isElectron,
       log,
     })
   }
@@ -356,11 +388,12 @@ export function mountMcpBridgeController(
           tools: () => (ctx.get('tools') as ToolsServiceLike | undefined),
           readImage: ref => services.readSessionImage(ref),
           allowlist: () => getConfig().mcpToolAllowlist,
+          nativeWeb: () => getConfig().mcpNativeWeb,
           scope: () => getConfig().mcpBridgeScope,
           alwaysLoadMaxBytes: () => getConfig().mcpAlwaysLoadMaxBytes,
           eagerTools: () => getConfig().mcpEagerTools,
           lazyMcpTools: createLazyMcpCapability({ version: () => services.status.version, resolveVersion: services.resolveVersion }),
-          resolveStep: (token) => services.bridgeSteps.resolve(token),
+          resolveStep: (token) => services.bridgeSteps.resolveDispatch(token),
           ...mcpBridgeUserQuestionsOpts(ctx, { getConfig, resolveAgent: resolveSessionAgent, activeRun: (id) => adapter.activeRun(id) }),
           log,
         })
@@ -395,8 +428,10 @@ export function mountMcpBridgeController(
     // including while the bridge stays disabled/absent or has no registry
     // targets (registerBridgeMcpConfig, its other retry caller, is skipped
     // then and prune cannot drop our own live-pid entry).
-    if (bridgeState.bridge === null || (want && targets.length === 0)) {
+    if (bridgeState.bridge === null) {
       retryPendingBridgeRestores(bridgeState)
+    } else if (want) {
+      reconcileBridgeScopeRestores(bridgeState, targets)
     }
     if (!want && bridgeState.bridge !== null) {
       void teardownBridgeState(bridgeState).then(() => { if (!isDisposed()) applyStandaloneDoctor() })
@@ -413,28 +448,75 @@ export function mountMcpBridgeController(
   return { syncMcpBridge, askBridge }
 }
 
+type AdapterHandle = { replace?: (providers: string[]) => void; dispose?: () => void } | null
+
+function syncSingleAdapter(
+  ctx: Context,
+  log: (msg: string, level?: 'info' | 'warn') => void,
+  providerId: string,
+  adapter: unknown,
+  enabled: boolean,
+  current: AdapterHandle,
+): AdapterHandle {
+  if (enabled) {
+    if (current === null) {
+      try {
+        const next = (ctx.llm.registerAdapter([providerId], adapter as never) as unknown as AdapterHandle) ?? {}
+        log('registered provider route: ' + providerId)
+        return next
+      } catch (e) {
+        log(`adapter registration failed (${providerId}): ${String(e)}`)
+        return null
+      }
+    }
+    if (typeof current.replace === 'function') current.replace([providerId])
+    return current
+  }
+  if (current !== null) {
+    if (typeof current.replace === 'function') {
+      current.replace([])
+      return current
+    }
+    if (typeof current.dispose === 'function') {
+      current.dispose()
+      return null
+    }
+  }
+  return current
+}
+
 export function createAdapterSync(ctx: Context, services: HostServices): () => void {
-  const { getConfig, log, adapter } = services
-  let adapterHandle: { replace?: (providers: string[]) => void; dispose?: () => void } | null = null
+  const { getConfig, log, adapter, geminiApp } = services
+  let agyHandle: AdapterHandle = null
+  let geminiAppHandle: AdapterHandle = null
+  let lastAgyEnabled: boolean | null = null
+  let lastAgyProviderName: string | null = null
+  let lastStandaloneGeminiAppEnabled: boolean | null = null
   return () => {
-    if (getConfig().enabled) {
-      if (adapterHandle === null) {
-        try {
-          adapterHandle = (ctx.llm.registerAdapter([PROVIDER_ID], adapter) as unknown as typeof adapterHandle) ?? {}
-          log('registered provider route: ' + PROVIDER_ID)
-        } catch (e) {
-          log('adapter registration failed: ' + String(e))
-        }
-      } else if (typeof adapterHandle.replace === 'function') {
-        adapterHandle.replace([PROVIDER_ID])
-      }
-    } else if (adapterHandle !== null) {
-      if (typeof adapterHandle.replace === 'function') {
-        adapterHandle.replace([])
-      } else if (typeof adapterHandle.dispose === 'function') {
-        adapterHandle.dispose()
-        adapterHandle = null
-      }
+    const agyEnabled = getConfig().enabled
+    const nextAgyName = agyEnabled ? adapter.providerInfo(PROVIDER_ID).name : null
+    if (agyEnabled !== lastAgyEnabled || nextAgyName !== lastAgyProviderName) {
+      agyHandle = syncSingleAdapter(ctx, log, PROVIDER_ID, adapter, agyEnabled, agyHandle)
+      lastAgyEnabled = agyEnabled
+      lastAgyProviderName = nextAgyName
+    }
+    // When the unified Antigravity route is enabled, AgyAdapter already owns
+    // active-account model scoping and Gemini App routing — never register a
+    // second simultaneous `gemini-app` provider that would leak Gemini App
+    // models while an Antigravity OAuth account is active (or duplicate them
+    // when Gemini App is active). Only register standalone `gemini-app` if
+    // the Antigravity route itself is disabled.
+    const standaloneGeminiAppEnabled = !agyEnabled && geminiApp.getConfig().enabled
+    if (standaloneGeminiAppEnabled !== lastStandaloneGeminiAppEnabled) {
+      geminiAppHandle = syncSingleAdapter(
+        ctx,
+        log,
+        GEMINI_APP_PROVIDER_ID,
+        geminiApp.adapter,
+        standaloneGeminiAppEnabled,
+        geminiAppHandle,
+      )
+      lastStandaloneGeminiAppEnabled = standaloneGeminiAppEnabled
     }
   }
 }

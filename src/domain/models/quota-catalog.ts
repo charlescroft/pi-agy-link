@@ -11,13 +11,14 @@
 //
 // Pure by construction: no IO, no clock, no config reads — the callers pass
 // everything in.
+import { isOrchestratorModel } from '../../common/orchestrator.ts'
 import type { ModelFamily, ModelQuotaInfo, ManagedAccount } from '../../common/pool-types.ts'
-import { accountHasArgon, effectiveFamilyQuota, modelFamilyOf } from '../../common/pool-types.ts'
+import { effectiveFamilyQuota, modelFamilyOf } from '../../common/pool-types.ts'
 import { foldEfforts, isPlaceholderModelName } from './parse.ts'
 import type { CatalogEntry, RawModel } from './parse.ts'
 
 /** Families whose quota rows describe models the picker may offer. */
-const QUOTA_FAMILIES: readonly ModelFamily[] = ['google', 'argon', 'anthropic', 'openai']
+const QUOTA_FAMILIES: readonly ModelFamily[] = ['google', 'anthropic']
 
 function isQuotaCatalogNoise(slug: string): boolean {
   const lower = slug.toLowerCase()
@@ -155,7 +156,7 @@ function unionEfforts(
   return all.size === left.length ? a : [...left, ...right.filter((e) => !left.includes(e))]
 }
 
-/** True when one account's quota rows cover `modelId` (base id, effort variant, folded Argon, or virtual orchestrator). */
+/** True when one account's quota rows cover `modelId` (base id, effort variant, or virtual orchestrator). */
 function accountQuotaOffers(account: ManagedAccount, wanted: string): boolean {
   const fam = modelFamilyOf(wanted)
   const rows = effectiveFamilyQuota(account, fam)?.models
@@ -166,11 +167,7 @@ function accountQuotaOffers(account: ManagedAccount, wanted: string): boolean {
       return candidate === target || candidate.startsWith(target + '-')
     })
   if (matches(wanted)) return true
-  if (wanted === 'gemini-pro-orchestrator-neon') return matches('gemini-4-neon')
-  if (wanted === 'gemini-pro-orchestrator' || wanted === 'gemini-pro-orchestrator-carbon') return matches('gemini-4-carbon')
-  if (wanted === 'gemini-pro-orchestrator-g1-pro' || wanted === 'gemini-pro-orchestrator-argon') {
-    return accountHasArgon(account)
-  }
+  if (isOrchestratorModel(wanted)) return matches('gemini-4-neon') || matches('gemini-4-carbon')
   return false
 }
 

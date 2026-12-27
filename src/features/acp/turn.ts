@@ -6,6 +6,7 @@
 // module size budget; it talks to the process through a structural interface so
 // the two files do not import each other.
 import { isScheduleToolName } from '../../common/background-types.ts'
+import { sendSteerablePrompt, type AcpSteer } from './steer.ts'
 export { isScheduleToolName }
 
 export interface AcpTurnHost {
@@ -34,6 +35,8 @@ export interface AcpPromptOptions {
   onScheduleRelease?: (info: { delayMs: number }) => void
   /** Receives a keepalive trigger that external observers (e.g. SubagentTracker) can call to refresh idle timers. */
   onKeepaliveReady?: (trigger: () => void) => void
+  /** Receives the steer for this turn once the prompt is sent, and null when the turn is over. */
+  onSteerReady?: (steer: AcpSteer | null) => void
   /** True when this session already owns standing background work (daemons/crons) that session/cancel would kill. */
   hasBackgroundWork?: boolean
   signal?: AbortSignal
@@ -86,11 +89,17 @@ function updateOutputText(update: Record<string, unknown>): string {
   return ''
 }
 
-function isBackgroundWorkUpdate(name: unknown, input: unknown, update: Record<string, unknown>): boolean {
+function isBackgroundWorkUpdate(
+  name: unknown,
+  input: unknown,
+  update: Record<string, unknown>,
+  skipBgHandoff = false,
+): boolean {
   const norm = typeof name === 'string' ? name.trim().toLowerCase() : ''
   if (SUBAGENT_TOOL_NAMES.has(norm)) return true
   if (isScheduleToolName(norm) && hasCronExpression(input) && scheduleDurationSeconds(input) === 0) return true
   if (hasDaemonFlag(input)) return true
+  if (skipBgHandoff) return false
   return BG_HANDOFF_RE.test(updateOutputText(update))
 }
 
@@ -109,8 +118,35 @@ export function scheduleDurationSeconds(input: unknown): number {
 
 interface ScheduleCall {
   durationSeconds: number
+  pending: boolean
   done: boolean
   failed: boolean
+}
+
+function applyScheduleToolUpdate(
+  schedules: Map<string, ScheduleCall>,
+  tcId: string,
+  name: unknown,
+  input: unknown,
+  status: string,
+  update: Record<string, unknown>,
+): boolean {
+  const tracked = schedules.get(tcId)
+  const isTrackedSchedule = tracked !== undefined || isScheduleToolName(name)
+  const duration = scheduleDurationSeconds(input) || tracked?.durationSeconds || 0
+  const isOneShotSchedule = isTrackedSchedule && duration > 0 && !hasDaemonFlag(input) && !(hasCronExpression(input) && scheduleDurationSeconds(input) === 0)
+  if (isOneShotSchedule) {
+    const failed = status === 'failed' || status === 'error' || status === 'cancelled' || status === 'canceled'
+    const pending = status === 'pending' || (status === '' && tracked?.pending === true)
+    const handedOff = !pending && !failed && BG_HANDOFF_RE.test(updateOutputText(update))
+    schedules.set(tcId, {
+      durationSeconds: duration,
+      pending,
+      done: tracked?.done === true || status === 'completed' || handedOff,
+      failed,
+    })
+  }
+  return isOneShotSchedule
 }
 
 /** Stream one prompt to completion, enforcing the per-turn idle / wall-clock budgets. */
@@ -181,8 +217,8 @@ export async function runAcpTurn(host: AcpTurnHost, opts: AcpPromptOptions): Pro
       releaseTimer = null
     }
     if (settled || scheduleReleaseMs <= 0 || hasBackgroundWork) return
-    const armed = [...schedules.values()].some((s) => s.durationSeconds > 0 && s.done && !s.failed)
-    if (!armed) return
+    const armedSchedules = [...schedules.values()].filter((s) => s.durationSeconds > 0 && s.done && !s.failed)
+    if (armedSchedules.length === 0) return
     // A real foreground tool still running means real work: never release then.
     for (const id of activeTools) if (!schedules.has(id)) return
     const quiet = Date.now() - lastActivityAt
@@ -197,7 +233,7 @@ export async function runAcpTurn(host: AcpTurnHost, opts: AcpPromptOptions): Pro
     if (settled || resolvePrompt === null) return
     settled = true
     clearTimers()
-    const delayMs = Math.max(500, Math.round(Math.max(...[...schedules.values()].map((s) => s.durationSeconds)) * 1000))
+    const delayMs = Math.max(500, Math.round(Math.max(...armedSchedules.map((s) => s.durationSeconds)) * 1000))
     // Cancelling kills the timer inside agy; the host re-arms it from the
     // recording and wakes the session itself (backgroundWakeup).
     host.cancelSession(opts.sessionId)
@@ -209,27 +245,22 @@ export async function runAcpTurn(host: AcpTurnHost, opts: AcpPromptOptions): Pro
     lastActivityAt = Date.now()
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
     if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
-      // Model resumed generating text/thought: clear stale open tool markers (aligned with CLI watchdog).
+      // Model resumed generating text/thought: clear stale open tool markers (aligned with CLI watchdog)
+      // and treat any already-started one-shot schedule as armed (agy keeps `schedule` in_progress).
       activeTools.clear()
+      for (const s of schedules.values()) {
+        if (!s.failed && !s.pending) s.done = true
+      }
     } else if (kind === 'tool_call' || kind === 'tool_call_update') {
       const tcId = typeof update.toolCallId === 'string' && update.toolCallId !== '' ? update.toolCallId : ''
       const status = typeof update.status === 'string' ? update.status.toLowerCase() : ''
       if (tcId !== '') {
         // The first `tool_call` names the tool and carries its input; later
-        // `tool_call_update`s for the same call only carry the status.
+        // `tool_call_update`s for the same call may only carry status, output, or a display title.
         const name = typeof update.name === 'string' && update.name !== '' ? update.name : update.title
-        const tracked = schedules.get(tcId)
-        if (isScheduleToolName(name) || (name === undefined && tracked !== undefined)) {
-          const duration = scheduleDurationSeconds(update.rawInput ?? update.args) || tracked?.durationSeconds || 0
-          if (duration > 0) {
-            schedules.set(tcId, {
-              durationSeconds: duration,
-              done: tracked?.done === true || status === 'completed',
-              failed: status === 'failed' || status === 'error' || status === 'cancelled' || status === 'canceled',
-            })
-          }
-        }
-        if (!FAILED_TOOL_STATUS.has(status) && isBackgroundWorkUpdate(name, update.rawInput ?? update.args, update)) {
+        const input = update.rawInput ?? update.args
+        const isOneShotSchedule = applyScheduleToolUpdate(schedules, tcId, name, input, status, update)
+        if (!FAILED_TOOL_STATUS.has(status) && isBackgroundWorkUpdate(name, input, update, isOneShotSchedule)) {
           hasBackgroundWork = true
         }
         if (TERMINAL_TOOL_STATUS.has(status)) activeTools.delete(tcId)
@@ -247,17 +278,18 @@ export async function runAcpTurn(host: AcpTurnHost, opts: AcpPromptOptions): Pro
     lastActivityAt = Date.now()
     armIdle()
   })
+  const armTurn = () => {
+    if (settled || maxTurnMs <= 0) return
+    if (turnTimer !== null) clearTimeout(turnTimer)
+    turnTimer = setTimeout(() => failWith(new Error(`ACP session/prompt timed out after ${maxTurnMs}ms (maxTurn)`)), maxTurnMs)
+    turnTimer.unref?.()
+  }
   const onAbort = () => failWith(new Error('ACP session/prompt aborted'))
   opts.signal?.addEventListener('abort', onAbort, { once: true })
 
   try {
     armIdle()
-    if (maxTurnMs > 0) {
-      turnTimer = setTimeout(() => {
-        failWith(new Error(`ACP session/prompt timed out after ${maxTurnMs}ms (maxTurn)`))
-      }, maxTurnMs)
-      turnTimer.unref?.()
-    }
+    armTurn()
     return await new Promise<Record<string, unknown>>((resolve, reject) => {
       rejectPrompt = reject
       resolvePrompt = resolve
@@ -268,30 +300,24 @@ export async function runAcpTurn(host: AcpTurnHost, opts: AcpPromptOptions): Pro
               { type: 'text', text: opts.text },
             ]
           : [{ type: 'text', text: opts.text }]
-      host.request(
-        'session/prompt',
-        {
-          sessionId: opts.sessionId,
-          prompt: promptBlocks,
-        },
-        0,
-      ).then(
-        (res) => {
-          if (settled) return
-          settled = true
-          clearTimers()
-          resolve(res)
-        },
-        (err) => {
-          if (settled) return
-          settled = true
-          clearTimers()
-          reject(err instanceof Error ? err : new Error(String(err)))
-        },
-      )
+      const settleWith = (deliver: () => void) => {
+        if (settled) return
+        settled = true
+        clearTimers()
+        deliver()
+      }
+      const steer = sendSteerablePrompt({
+        request: (prompt) => host.request('session/prompt', { sessionId: opts.sessionId, prompt }, 0),
+        prompt: promptBlocks,
+        onResult: (res) => settleWith(() => resolve(res)),
+        onError: (err) => settleWith(() => reject(err)),
+        onSteered: () => { armIdle(); armTurn() },
+      })
+      opts.onSteerReady?.(steer)
     })
   } finally {
     clearTimers()
+    opts.onSteerReady?.(null)
     opts.signal?.removeEventListener('abort', onAbort)
     unsubscribe()
   }

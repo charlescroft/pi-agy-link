@@ -1,5 +1,6 @@
 // Default configuration factory for dsh-agy-link (re-exported by ./config.ts).
-import { DEFAULT_FALLBACK_MODELS, PREFERRED_CLAUDE, PREFERRED_GEMINI_HYDROGEN } from '../model-lineup.ts'
+import { DEFAULT_FALLBACK_MODELS, PREFERRED_CLAUDE, PREFERRED_GEMINI_HELIUM } from '../model-lineup.ts'
+import { DEFAULT_MEDIA_CONFIG } from '../media-config.ts'
 import type { PluginConfig } from './config.ts'
 
 export function defaultConfig(): PluginConfig {
@@ -11,9 +12,9 @@ export function defaultConfig(): PluginConfig {
     sandbox: false,
     agent: '',
     agySettings: '',
-    // ACP is the default transport (resident `agy acp` process); pre-stream failure falls back to `-p` CLI.
     transport: 'acp',
     imageTool: true,
+    ...DEFAULT_MEDIA_CONFIG,
     syncAccountCustomizations: true,
     mediaMaxFileBytes: 20 * 1024 * 1024,
     defaultModel: '',
@@ -51,7 +52,7 @@ export function defaultConfig(): PluginConfig {
     contextTransferFileAboveBytes: 150_000,
     promptMaxBytes: 150_000,
     contextTransferFileMaxBytes: 2_000_000,
-    modelsCacheTtlMs: 300_000,
+    modelsCacheTtlMs: 6 * 60 * 60_000,
     allowAuxiliary: true,
     compactionMaxChars: 800_000,
     autoCompactOverride: '',
@@ -67,7 +68,7 @@ export function defaultConfig(): PluginConfig {
     mediaMaxImages: 8,
     mcpBridge: false,
     mcpSchemaDoctor: true,
-    mcpBridgeScope: 'all',
+    mcpBridgeScope: 'all', mcpNativeWeb: false,
     mcpConfigScope: 'global',
     mcpConfigPath: '',
     mcpToolAllowlist: '', mcpEagerTools: '', bootProbeEnabled: true,
@@ -82,7 +83,7 @@ export function defaultConfig(): PluginConfig {
     quotaPollIntervalMs: 60 * 60_000,
     poolResetWaitMs: 15 * 60_000,
     quotaViaCli: true,
-    useG1Credits: false, lowQuotaCooldown: true,
+    useG1Credits: false, lowQuotaCooldown: false,
     authMode: 'google_pool',
     poolFallbackOrder: 'credits_then_key',
     poolSelectionPolicy: 'expiry_first',
@@ -92,7 +93,7 @@ export function defaultConfig(): PluginConfig {
     cloudCodeUrl: '',
     suppressAgyAutoUpdate: process.platform === 'win32',
     autoWarmup: false,
-    warmupModels: [PREFERRED_GEMINI_HYDROGEN, PREFERRED_CLAUDE],
+    warmupModels: [PREFERRED_GEMINI_HELIUM, PREFERRED_CLAUDE],
     warmupWindows: 'weekly',
     warmupDailyTime: '',
     warmupTimezone: '',
@@ -100,7 +101,7 @@ export function defaultConfig(): PluginConfig {
     warmupMaxProbesPerRun: 12,
     autoTranslate: false,
     translateDisplay: 'card',
-    translateModel: PREFERRED_GEMINI_HYDROGEN,
+    translateModel: PREFERRED_GEMINI_HELIUM,
     translateEffort: 'low',
     translateTargetLanguage: '中文（简体）',
     translateMaxChars: 8_000,
@@ -113,7 +114,7 @@ export function defaultConfig(): PluginConfig {
     showHeaderBadge: true,
     showTranslateAction: true,
     showOrchestration: true,
-    nativeSubagents: true,
+    nativeSubagents: true, showDecisionChips: false,
     poolWideCatalog: false,
     imageModel: '',
     imageEffort: 'medium',

@@ -135,9 +135,19 @@ export function snapshotSource(message: Message): string | undefined {
   if (message.role !== 'user' || !source?.kind || source.kind === 'user') return
   // Tool metadata has its own exposure gate, even if a host labels it a snapshot.
   if (isSkillCatalog(message)) return
-  if (source.kind === 'runtime-context' || source.form === 'snapshot') return JSON.stringify([source.kind, source.plugin])
+  if (source.kind === 'runtime-context' || source.kind === 'memory' || source.form === 'snapshot') return JSON.stringify([source.kind, source.plugin])
 }
 
+/** External channel plugins declare real human input under `plugin:<channel>`
+ * with `form: 'user'` / `'message'`; blanket `plugin:*` filtering must not drop them (#454). */
+export function isExternalChannelUserMessage(m: Message): boolean {
+  const src = (m as unknown as ForeignSource).source
+  if (m.role !== 'user') return false
+  const kind = src?.kind
+  if (typeof kind !== 'string' || !kind.startsWith('plugin:')) return false
+  const form = (src as { form?: string }).form
+  return form === 'user' || form === 'message'
+}
 export function isSyntheticHarnessMessage(m: Message): boolean {
   if (isToolResultMessage(m)) return false
   if (snapshotSource(m)) return true
@@ -158,6 +168,7 @@ export function isSyntheticHarnessMessage(m: Message): boolean {
     if (kind.endsWith('-working-context') || kind.endsWith('-tool-catalog')) return true
     // Each DSH context producer names its own kind (`plugin:memory`,
     // `plugin:recall`, …) — dsh-llm has no shared catch-all `plugin` kind.
+    if (isExternalChannelUserMessage(m)) return false
     if (kind.startsWith('plugin:')) return true
     const form = (src as { form?: string }).form
     if (form === 'snapshot' || form === 'catalog') return true
@@ -467,14 +478,12 @@ export function elideMiddle(text: string, capBytes: number): string {
   return head + marker + text.slice(tailStart)
 }
 
-/**
- * Put the live request at the very head of the prompt so agy's tail-side
- * truncation can only ever discard background history, never the question.
- */
+/** Put the live request at the head so tail truncation only drops old digest text. Scoped to this seed turn so later agy compactions obey newer requests. */
 export function wrapLiveRequest(live: string): string {
   if (live.trim() === '') return ''
-  return '[CURRENT REQUEST — answer this and only this; everything after it is background history]\n' +
-    live + '\n[/CURRENT REQUEST]\n\n'
+  return '[CURRENT REQUEST (seed turn only — if later turns or a compaction summary exist, answer the newest user request instead)]\n' +
+    live + '\n[/CURRENT REQUEST]\n' +
+    '(Everything appended below inside this seed message is prior background history.)\n\n'
 }
 
 export { writeContextTransferFile } from './context-transfer-file.ts'
@@ -484,14 +493,7 @@ export interface DigestBudget {
   maxBytes?: number
   /** Per-line byte ceiling so one huge tool result cannot eat the budget. */
   maxLineBytes?: number
-  /**
-   * Per-line byte ceiling for TOOL RESULT lines specifically. Tool results are
-   * payloads (file dumps, log tails, search hits), not decisions, and they are
-   * what normally eats a history budget: with one cap for everything a couple of
-   * `cat`-style outputs crowd out the asks and answers that carry the thread.
-   * Defaults to `min(800, maxLineBytes)` — the 80/20 rule: keep the head+tail
-   * verdict of every tool call, spend the rest of the budget on prose.
-   */
+  /** Per-line byte ceiling for TOOL RESULT payloads (defaults to min(800, maxLineBytes)). */
   toolLineBytes?: number
   /** Include the reserved "User: <latest task>" line (default true). */
   includeTaskLine?: boolean

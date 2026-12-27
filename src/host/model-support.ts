@@ -2,7 +2,8 @@
 //
 // Extracted from AccountPoolManager so one cohesive module owns the rule and the
 // pool keeps a thin delegate (budget: pool.ts sits on the 600-line ceiling).
-import { accountHasArgon, accountSupportsModel, baseModelSlug, effectiveFamilyQuota, modelFamilyOf, modelMatches, type ManagedAccount } from '../common/pool-types.ts'
+import { isOrchestratorModel } from '../common/orchestrator.ts'
+import { accountSupportsModel, baseModelSlug, effectiveFamilyQuota, modelFamilyOf, modelMatches, type ManagedAccount } from '../common/pool-types.ts'
 
 /**
  * The minimal catalog shape this rule needs. Deliberately structural rather
@@ -19,7 +20,7 @@ export interface ModelSupportContext {
   unsupportedModels: ReadonlyMap<string, ReadonlyMap<string, number> | ReadonlySet<string>>
   /** The account-scoped catalog, when discovery ran for that account. */
   catalogFor: (accountId: string) => CatalogView | undefined
-  /** The active pool, forwarded to `accountHasArgon`'s dedicated-group probe. */
+  /** The active pool handle. */
   pool: unknown
 }
 
@@ -31,9 +32,8 @@ function refusalHealed(acc: ManagedAccount, model: string, learnedAt: number): b
   const lower = model.trim().toLowerCase()
   const listedDirect = (quota?.models ?? []).some((m) => modelMatches(model, m.modelId))
   const listedVirtual =
-    (lower === 'gemini-pro-orchestrator-neon' && (quota?.models ?? []).some((m) => modelMatches('gemini-4-neon', m.modelId))) ||
-    ((lower === 'gemini-pro-orchestrator' || lower === 'gemini-pro-orchestrator-carbon') && (quota?.models ?? []).some((m) => modelMatches('gemini-4-carbon', m.modelId))) ||
-    ((lower === 'gemini-pro-orchestrator-g1-pro' || lower === 'gemini-pro-orchestrator-argon') && accountHasArgon(acc))
+    isOrchestratorModel(lower) &&
+    (quota?.models ?? []).some((m) => modelMatches('gemini-4-neon', m.modelId) || modelMatches('gemini-4-carbon', m.modelId))
   if (!listedDirect && !listedVirtual) return false
   return (quota?.updatedAt ?? 0) > learnedAt || Date.now() - learnedAt >= LISTED_REFUSAL_RETRY_MS
 }

@@ -7,9 +7,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { defaultConfig } from '../../src/common/types.ts'
-import { installAgentEmbedRenderer } from '../../src/client/embed.ts'
+import { hasRelevantEmbedMutation, installAgentEmbedRenderer } from '../../src/client/embed.ts'
 import { bindTranslator, resetTranslatorForTest } from '../../src/client/i18n-bridge.ts'
+import { installImageEnhancer, setClientContext } from '../../src/client/images/scanner.ts'
 import { enhanceAudioLink } from '../../src/client/images/audio.ts'
+import { setLightboxSidebarOpener } from '../../src/client/images/lightbox.ts'
 import { EcosystemPanel } from '../../src/client/sections/EcosystemPanel.ts'
 import { renderImageRow } from '../../src/client/sections/ImageSettingsRows.ts'
 import { RuntimeControlsSection } from '../../src/client/sections/RuntimeControlsRows.ts'
@@ -252,34 +254,89 @@ test('client embed renderer and audio enhancer upgrade DOM in JSDOM with localiz
     w.dispatchEvent(new w.MessageEvent('message', { data: { type: 'agy-embed-resize', id: decodeURIComponent(m[1]), height: 10 }, source: iframe.contentWindow }))
     assert.equal(iframe.style.height, '80px')
 
-    // 2. Audio link -> toggle chip + keyboard toggle + idempotency + <audio controls> + open fallback toast
+    // 2. Audio link -> no chip & no upfront card; opens sidebar when wired, or lazily toggles fallback <audio>
+    const sidebarOpened: string[] = []
+    setLightboxSidebarOpener((p) => { sidebarOpened.push(p); return true }, () => true)
     const alink = w.document.createElement('a')
     alink.href = 'file:///tmp/demo.mp3'
     alink.textContent = 'demo.mp3'
     w.document.body.appendChild(alink)
     enhanceAudioLink(alink, 'file:///tmp/demo.mp3', 'file:///tmp/demo.mp3')
     enhanceAudioLink(alink, 'file:///tmp/demo.mp3', 'file:///tmp/demo.mp3')
-    assert.equal(w.document.querySelectorAll('.agy-audio-card').length, 1)
-    const chip = alink.querySelector('.agy-audio-link-icon') as HTMLElement | null
+    assert.equal(alink.querySelector('.agy-audio-link-icon'), null, 'no redundant audio chip')
+    assert.equal(w.document.querySelectorAll('.agy-audio-card').length, 0, 'no upfront audio card')
+    alink.click()
+    assert.deepEqual(sidebarOpened, ['file:///tmp/demo.mp3'], 'audio link opens right sidebar once even if enhanced twice')
+    assert.equal(w.document.querySelectorAll('.agy-audio-card').length, 0)
+
+    // Without sidebar -> lazily mounts and toggles inline fallback <audio>
+    setLightboxSidebarOpener(null, null)
+    alink.click()
     const acard = w.document.querySelector('.agy-audio-card') as HTMLElement | null
     const audioEl = acard?.querySelector('audio.agy-audio-player') as HTMLAudioElement | null
     const openBtn = acard?.querySelector('button.agy-audio-card-open') as HTMLButtonElement | null
-    assert.ok(chip && acard && audioEl && openBtn)
-    assert.match(chip.textContent ?? '', /ListenX/)
+    assert.ok(acard && audioEl && openBtn)
     assert.equal(audioEl.controls, true)
-    chip.click()
+    alink.click()
     assert.equal(acard.style.display, 'none')
-    chip.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter' }))
+    alink.click()
     assert.equal(acard.style.display, 'flex')
     openBtn.click()
     await new Promise((r) => setTimeout(r, 20))
     assert.ok(openedUrls.length >= 2)
     dispose()
   } finally {
+    setLightboxSidebarOpener(null, null)
     globalThis.fetch = prevFetch
     if (prevRaf !== undefined) (globalThis as Record<string, unknown>).requestAnimationFrame = prevRaf
     else delete (globalThis as Record<string, unknown>).requestAnimationFrame
     resetTranslatorForTest()
+  }
+}))
+
+test('toolview thumbnails open right sidebar and local media images trigger native image context menu', withDom(async (w) => {
+  const opened: string[] = []
+  const menus: Array<{ target: any; point: any }> = []
+  const PREVIEW = '@deepseek-ai/dsh-client-ui-sidebar-documentpreview'
+  const disposeEnhancer = installImageEnhancer({
+    sidebarRight: {
+      mounted: { getSnapshot: () => 'sess-m1' },
+      openResource: (addr: string) => { opened.push(addr) },
+    },
+    sessions: { list: { getSnapshot: () => ({ byId: { 'sess-m1': { cwd: '/tmp' } } }) } },
+    sidebarRightTabs: { entries: () => [{ id: PREVIEW }] },
+    contextMenus: { open: (target: any, point: any) => { menus.push({ target, point }) } },
+  })
+  try {
+    const imgModel = mirrorCardModel(settled('invoke_subagent', { Role: 'Image Generator', TypeName: 'image-generator', Prompt: 'draw fox' }, ['saved /tmp/fox.png']))
+    const box = w.document.createElement('div')
+    w.document.body.appendChild(box)
+    const root = ReactDOMClient.createRoot(box)
+    await testUtils.act(async () => { root.render(createElement(CardBody as never, { model: imgModel })) })
+    const previewBox = box.querySelector('.agy-tv-img-preview-box') as HTMLElement
+    assert.ok(previewBox)
+    previewBox.click()
+    assert.deepEqual(opened, ['dsh-resource://file/session/sess-m1//tmp/fox.png'])
+    assert.equal(w.document.querySelector('.agy-lightbox-backdrop'), null)
+
+    const imgEl = previewBox.querySelector('img') as HTMLImageElement
+    const cm = new w.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 60 })
+    imgEl.dispatchEvent(cm)
+    assert.equal(cm.defaultPrevented, true)
+    assert.equal(menus.length, 1)
+    assert.equal(menus[0]?.target?.kind, 'image')
+    assert.equal(menus[0]?.target?.value?.path, '/tmp/fox.png')
+    assert.equal(menus[0]?.target?.value?.name, 'fox.png')
+
+    const browserModel = mirrorCardModel(settled('navigate_page', { Url: 'https://example.com' }, ['screenshot saved at /tmp/shot.png'], 'chrome-devtools'))
+    await testUtils.act(async () => { root.render(createElement(CardBody as never, { model: browserModel })) })
+    const shotBox = box.querySelector('.agy-tv-img-preview-box') as HTMLElement
+    shotBox.click()
+    assert.equal(opened.at(-1), 'dsh-resource://file/session/sess-m1//tmp/shot.png')
+    await testUtils.act(async () => { root.unmount() })
+  } finally {
+    disposeEnhancer()
+    setClientContext(null)
   }
 }))
 
@@ -415,5 +472,54 @@ test('client sections (EcosystemPanel, RuntimeControlsRows, ImageSettingsRows, W
     assert.ok(calls.some((c) => c.url.includes('/ecosystem/plugin')))
 
     await testUtils.act(async () => { root.unmount() })
+  }
+}))
+
+test('embed mutation pre-filter skips streaming text/timer ticks and still upgrades new embed links', withDom(async (w) => {
+  const dispose = installAgentEmbedRenderer()
+  let embedQueries = 0
+  const origQsa = w.document.querySelectorAll.bind(w.document)
+  w.document.querySelectorAll = ((sel: string) => {
+    if (typeof sel === 'string' && sel.includes('/plugins/agy-link/embed')) embedQueries += 1
+    return origQsa(sel)
+  }) as typeof w.document.querySelectorAll
+  try {
+    // 1. Timer characterData ticks & unrelated streaming spans must NOT schedule full-DOM embed scans.
+    const spinner = w.document.createElement('div')
+    spinner.textContent = '深度求索中，用时 14 分 20 秒 ...'
+    w.document.body.appendChild(spinner)
+    spinner.firstChild!.nodeValue = '深度求索中，用时 14 分 21 秒 ...'
+    const token = w.document.createElement('span')
+    token.textContent = 'streaming chunk'
+    w.document.body.appendChild(token)
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(embedQueries, 0, 'unrelated timer/streaming mutations must not trigger querySelectorAll')
+
+    // 2. Adding a new embed link inside a markdown block DOES match and upgrades to .agy-embed-card.
+    const wrap = w.document.createElement('div')
+    const link = w.document.createElement('a')
+    link.href = 'http://127.0.0.1:4100/plugins/agy-link/embed?path=%2Ftmp%2Fchart.html&agy_embed=1'
+    link.textContent = 'Widget: chart.html'
+    wrap.appendChild(link)
+    w.document.body.appendChild(wrap)
+    for (let deadline = Date.now() + 1500; Date.now() < deadline && !w.document.querySelector('.agy-embed-card'); ) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    assert.equal(embedQueries, 1, 'real embed link insertion triggers one scan')
+    assert.ok(w.document.querySelector('.agy-embed-card'), 'new embed link was upgraded')
+
+    // 3. Direct unit check on hasRelevantEmbedMutation for self-injected cards & plain text nodes.
+    const card = w.document.querySelector('.agy-embed-card') as Element
+    assert.equal(
+      hasRelevantEmbedMutation([{ type: 'childList', target: card, addedNodes: [w.document.createElement('div')] } as unknown as MutationRecord]),
+      false,
+    )
+    assert.equal(
+      hasRelevantEmbedMutation([{ type: 'characterData', target: spinner.firstChild!, addedNodes: [] } as unknown as MutationRecord]),
+      false,
+    )
+  } finally {
+    w.document.querySelectorAll = origQsa
+    dispose()
   }
 }))

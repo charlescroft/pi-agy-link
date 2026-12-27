@@ -93,4 +93,4 @@ All configuration and account-pool state is stored under Pi's agent directory (`
 
 ## License
 
-[MIT](LICENSE) — adapted from [`amlyczz/dsh-agy-link`](https://github.com/amlyczz/dsh-agy-link).
+[MITNC-1.0](LICENSE) — adapted from [`amlyczz/dsh-agy-link`](https://github.com/amlyczz/dsh-agy-link).

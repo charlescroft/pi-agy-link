@@ -43,6 +43,17 @@ await Promise.all([
     sourcemap: false,
     external: ['node:*'],
   }),
+  build({
+    entryPoints: [join(root, 'src', 'host', 'undici-runtime.ts')],
+    outfile: join(root, 'dist', 'undici-runtime.cjs'),
+    bundle: true,
+    minify: true,
+    platform: 'node',
+    format: 'cjs',
+    target: 'node22',
+    sourcemap: false,
+    external: ['node:*'],
+  }),
 ])
 
 try {
@@ -53,4 +64,4 @@ try {
   cpSync(join(root, 'plugins', 'agy-rehydrate'), join(root, 'dist', 'plugins', 'agy-rehydrate'), { recursive: true })
 } catch {}
 
-console.log('Built dist/pi-extension.js, dist/bridge.mjs, dist/mcp-sanitize.mjs, and dist/plugins/agy-rehydrate successfully')
+console.log('Built dist/pi-extension.js, dist/undici-runtime.cjs, dist/bridge.mjs, dist/mcp-sanitize.mjs, and dist/plugins/agy-rehydrate successfully')

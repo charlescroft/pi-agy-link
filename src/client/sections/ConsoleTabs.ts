@@ -29,7 +29,10 @@ import { renderBtwRow } from './BtwSettingsRows.ts';
 import { renderPoolWideCatalogRow } from './CatalogRows.ts';
 import { ConversationsStorageRow } from './ConversationsStorageRow.ts';
 import { EcosystemPanel } from './EcosystemPanel.ts';
+import { renderExperimentalRows } from './ExperimentalSection.ts';
+import { type GeminiAppPoolController } from './GeminiAppPanel.ts';
 import { renderImageRow } from './ImageSettingsRows.ts';
+import { filterGeminiAppLineup } from '../../common/gemini-app-models.ts';
 import { ModelsPanel } from './ModelsPanel.ts';
 import { renderOrchestratorRows } from './OrchestratorSettingsRows.ts';
 import { renderRoutingScheduleRows } from './RoutingPolicyRows.ts';
@@ -83,6 +86,7 @@ export interface ConsoleTabsProps {
 	onAddApiKey?: () => void;
 	onWarmupAll?: () => void;
 	onRefreshAll?: () => void;
+	geminiApp?: GeminiAppPoolController;
 }
 
 function sectionCard(key: string, title: string, children: unknown[], rightHead?: unknown): unknown {
@@ -102,9 +106,10 @@ function visibleModelCount(
 ): number {
 	if (catalogModels.length === 0) return 0;
 	const unrestricted = selectedModelSet.size === 0;
+	const hidden = Array.from(hiddenModelSet);
 	const selected = Array.from(selectedModelSet);
 	return catalogModels.filter((m) =>
-		!hiddenModelSet.has(m.id) && (unrestricted || selected.some((w) => modelMatches(w, m.id))),
+		!hidden.some((h) => modelMatches(h, m.id)) && (unrestricted || selected.some((w) => modelMatches(w, m.id))),
 	).length;
 }
 
@@ -221,7 +226,8 @@ function renderAccountsTab(p: ConsoleTabsProps): unknown {
 	const activeGeminiKeyId = status.geminiKeyPool?.activeKeyId ?? status.geminiKeyPool?.resolvedActiveKeyId;
 	const pinnedGeminiKeyId = status.geminiKeyPool?.activeKeyId;
 	const geminiKeyManualPinAt = status.geminiKeyPool?.manualPinAt;
-	const totalCredentials = accounts.length + geminiKeys.length;
+	const geminiAppCount = p.geminiApp?.data?.enabled === true ? (p.geminiApp.data.pool?.accounts?.length ?? 0) : 0;
+	const totalCredentials = accounts.length + geminiKeys.length + geminiAppCount;
 
 	return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
 		renderAccountsToolbar(p),
@@ -233,7 +239,7 @@ function renderAccountsTab(p: ConsoleTabsProps): unknown {
 		),
 		h(AccountsPanel, {
 			t, pool, accounts, accountModels: p.accountModels, loadingAction,
-			lowQuotaCooldown: status.lowQuotaCooldown !== false,
+			lowQuotaCooldown: status.lowQuotaCooldown === true,
 			quotaRefreshing: status.quotaRefreshing ?? [],
 			warmupState: status.warmupState ?? null,
 			proxyInputs: p.proxyInputs, setProxyInputs: p.setProxyInputs,
@@ -249,6 +255,8 @@ function renderAccountsTab(p: ConsoleTabsProps): unknown {
 			...(status.poolSelectionPolicy !== undefined ? { poolSelectionPolicy: status.poolSelectionPolicy } : {}),
 			...(status.credentialOrder !== undefined ? { credentialOrder: status.credentialOrder } : {}),
 			authMode: curMode,
+			...(p.geminiApp ? { geminiApp: p.geminiApp } : {}),
+			onShowToast: p.showToast,
 			handlers: p.accountHandlers,
 		}),
 		sectionCard('pool-schedule', t('section.poolSchedule'), renderRoutingScheduleRows({
@@ -258,6 +266,7 @@ function renderAccountsTab(p: ConsoleTabsProps): unknown {
 			loadingAction,
 			setCfg,
 			showToast: p.showToast,
+			...(p.geminiApp ? { geminiApp: p.geminiApp } : {}),
 			...(p.onAddApiKey ? { onOpenAddApiKey: p.onAddApiKey } : {}),
 			onSaveGeminiKey: (payload) => (p.accountHandlers.saveGeminiKey ? p.accountHandlers.saveGeminiKey(payload) : Promise.resolve(false)),
 		})),
@@ -392,6 +401,13 @@ function renderFeaturesTab(p: ConsoleTabsProps, visibleCatalog: ReadonlyArray<Ca
 			renderHeaderBadgeRow({ t, status, loadingAction, setCfg }),
 			...renderOrchestrationVisibilityRows({ t, status, loadingAction, setCfg }),
 		]),
+		sectionCard('experimental', t('section.experimental'), renderExperimentalRows({
+			t,
+			status,
+			loadingAction,
+			setCfg,
+			...(p.geminiApp ? { geminiApp: p.geminiApp } : {}),
+		})),
 	);
 }
 
@@ -415,17 +431,37 @@ function renderRuntimeTab(p: ConsoleTabsProps): unknown {
 	);
 }
 
+/**
+ * The model universe this console lists is already resolved on the host by
+ * `resolveUnifiedCatalogSnapshot` (active OAuth account, active Gemini API Key,
+ * active Gemini App account, or pool-wide union when `poolWideCatalog` is on).
+ * When the host didn't provide models yet and Gemini App owns the active route,
+ * fall back to `GEMINI_APP_MODEL_LINEUP`.
+ */
+export function resolveConsoleCatalogModels(p: ConsoleTabsProps): ReadonlyArray<CatalogModelView> {
+	if (p.catalogModels.length > 0) return p.catalogModels;
+	if (p.geminiApp?.data?.enabled === true && p.geminiApp?.data?.active === true) {
+		const pool = p.geminiApp.data.pool;
+		const activeAcc = (pool?.activeAccountId ? pool.accounts.find((a) => a.id === pool.activeAccountId) : undefined) ?? pool?.accounts.find((a) => a.enabled);
+		const caps = activeAcc ? (p.geminiApp.data.accountCapabilities?.[activeAcc.id] ?? (!activeAcc.profileDir ? p.geminiApp.data.capabilities : undefined)) : p.geminiApp.data.capabilities;
+		const avail = caps?.availableModels ?? activeAcc?.availableModels ?? caps?.usageLimits?.availableModels;
+		return filterGeminiAppLineup(avail).map((m) => ({ id: m.id, name: m.name }));
+	}
+	return p.catalogModels;
+}
+
 export function renderConsoleTabContent(p: ConsoleTabsProps): unknown {
 	const showOrch = isUiVisible(p.status, 'showOrchestration');
+	const catalogModels = resolveConsoleCatalogModels(p);
 	const visibleCatalog = showOrch
-		? p.catalogModels
-		: p.catalogModels.filter((m) => !isOrchestratorModel(m.id));
+		? catalogModels
+		: catalogModels.filter((m) => !isOrchestratorModel(m.id));
 	const visible = visibleModelCount(visibleCatalog, p.hiddenModelSet, p.selectedModelSet);
 	const bar = renderConsoleTabBar({
 		t: p.t,
 		activeTab: p.activeTab,
 		onSelectTab: p.onSelectTab,
-		accountCount: p.accounts.length + (p.status.geminiKeyPool?.keys?.length ?? 0),
+		accountCount: p.accounts.length + (p.status.geminiKeyPool?.keys?.length ?? 0) + (p.geminiApp?.data?.enabled === true ? (p.geminiApp.data.pool?.accounts?.length ?? 0) : 0),
 		visibleModels: visible,
 		totalModels: visibleCatalog.length,
 	});

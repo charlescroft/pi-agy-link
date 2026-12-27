@@ -54,15 +54,15 @@ test('/session-view answers for the family of the model this session selected', 
     enabled: true,
     createdAt: 1,
     cooldowns: {},
-    quotas: { argon: { weeklyFraction: 0.58, weeklyResetTime: new Date(Date.now() + 86_400_000).toISOString(), updatedAt: Date.now() } },
+    quotas: { anthropic: { weeklyFraction: 0.58, weeklyResetTime: new Date(Date.now() + 86_400_000).toISOString(), updatedAt: Date.now() } },
   }
   const poolData = {
     version: 1,
     mode: 'sequential',
     defaultCooldownMs: 900_000,
     maxCooldownMs: 3_600_000,
-    activeAccountIds: { argon: 'acc_ele' },
-    resolvedActiveAccountIds: { argon: 'acc_ele' },
+    activeAccountIds: { anthropic: 'acc_ele' },
+    resolvedActiveAccountIds: { anthropic: 'acc_ele' },
     accounts: [ele],
   }
   const pool = {
@@ -72,7 +72,7 @@ test('/session-view answers for the family of the model this session selected', 
   }
   // The session's own selection outranks the configured default model.
   const sessionsSvc = () => ({
-    get: () => ({ log: [{ type: 'model/selection', data: { provider: 'antigravity', model: 'gemini-4-argon-high' } }] }),
+    get: () => ({ log: [{ type: 'model/selection', data: { provider: 'antigravity', model: 'claude-sonnet-5-5' } }] }),
   })
   const setup = () => {
     const webServer = fakeWebServer()
@@ -83,12 +83,12 @@ test('/session-view answers for the family of the model this session selected', 
   const captured = await setup().call('/plugins/agy-link/session-view', fakeReq('GET', '/?session=session-1'))
   assert.equal(captured.status(), 200)
   const body = captured.json() as Record<string, unknown>
-  assert.equal(body.family, 'argon')
+  assert.equal(body.family, 'anthropic')
   assert.equal(body.accountId, 'acc_ele')
   assert.equal(body.alias, 'ele')
   assert.equal(body.percent, 58)
   assert.equal(body.window, 'weekly')
-  assert.equal(body.model, 'gemini-4-argon-high')
+  assert.equal(body.model, 'claude-sonnet-5-5')
 
   // No session id: the configured default decides, and no account is invented
   // for a family that has no pointer.
@@ -222,4 +222,81 @@ test('/status exposes warmup.status() snapshot as warmupState', async () => {
   registerRoutes(webServer, fakeServices({ warmup: { status: () => snapshot } }))
   const captured = await invoke(routeFor(webServer.routes, '/plugins/agy-link/status'), fakeReq('GET'))
   assert.deepEqual((captured.json() as Record<string, unknown>).warmupState, snapshot)
+})
+
+test('/session-view triggers throttled quotaRefresher when active account window is stale past resetTime', async () => {
+  const staleAcc = {
+    id: 'acc_q98',
+    alias: 'q98',
+    email: 'q98@example.com',
+    dir: '/tmp/q98',
+    enabled: true,
+    createdAt: 1,
+    cooldowns: {},
+    quotas: {
+      google: {
+        remainingFraction: 0,
+        resetTime: new Date(Date.now() - 120_000).toISOString(),
+        updatedAt: Date.now() - 180_000,
+      },
+    },
+  }
+  const freshAcc = {
+    ...staleAcc,
+    id: 'acc_fresh',
+    quotas: {
+      google: {
+        remainingFraction: 0.9,
+        resetTime: new Date(Date.now() + 3_600_000).toISOString(),
+        updatedAt: Date.now(),
+      },
+    },
+  }
+  const makeCase = (acc: typeof staleAcc, enabled = true) => {
+    const triggered: string[] = []
+    const poolData = {
+      version: 1,
+      mode: 'sequential',
+      defaultCooldownMs: 900_000,
+      maxCooldownMs: 3_600_000,
+      activeAccountIds: { google: acc.id },
+      resolvedActiveAccountIds: { google: acc.id },
+      accounts: [acc],
+    }
+    const pool = {
+      getPoolData: () => poolData,
+      getAccounts: () => [acc],
+      getAccount: (id: string) => (id === acc.id ? acc : undefined),
+    }
+    const sessionsSvc = () => ({
+      get: () => ({ log: [{ type: 'model/selection', data: { provider: 'antigravity', model: 'gemini-4-neon' } }] }),
+    })
+    const webServer = fakeWebServer()
+    registerRoutes(
+      webServer,
+      fakeServices({
+        pool,
+        sessionsSvc,
+        quotaRefresher: { trigger: (id: string) => { triggered.push(id); return true } },
+      } as never, { enabled }),
+    )
+    return {
+      triggered,
+      call: () => invoke(routeFor(webServer.routes, '/plugins/agy-link/session-view'), fakeReq('GET', '/?session=s1')),
+    }
+  }
+
+  const staleCase = makeCase(staleAcc, true)
+  const staleRes = await staleCase.call()
+  assert.equal((staleRes.json() as Record<string, unknown>).stale, true)
+  assert.deepEqual(staleCase.triggered, ['acc_q98'], 'stale session-view must trigger throttled per-account refresh')
+
+  const disabledCase = makeCase(staleAcc, false)
+  await disabledCase.call()
+  assert.deepEqual(disabledCase.triggered, [], 'disabled plugin must not trigger background quota refresh')
+
+  const freshCase = makeCase(freshAcc, true)
+  const freshRes = await freshCase.call()
+  assert.equal((freshRes.json() as Record<string, unknown>).stale, false)
+  assert.deepEqual(freshCase.triggered, [], 'fresh quota must not trigger redundant refresh')
 })

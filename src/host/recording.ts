@@ -14,6 +14,7 @@
 // DSH message list alone — retries and replays stay idempotent with no
 // mutable per-stream state.
 import { randomUUID } from 'node:crypto'
+import type { Message } from '@deepseek-ai/dsh-llm'
 import type { CompactionNotice } from '../common/compaction.ts'
 import type { ModelFamily, RouteTier } from '../common/pool-types.ts'
 import type { AgyEvent, RawUsage } from '../common/types.ts'
@@ -128,6 +129,8 @@ export class RunRecording {
    */
   private abortRequested = false
   requestAbort: (() => void) | null = null
+  /** Hand a mid-turn message to the live run (ACP); null while the run cannot take one. */
+  steer: ((req: { text: string; messages: readonly Message[]; activeModel: string }) => Promise<boolean>) | null = null
   get isAbortRequested(): boolean { return this.abortRequested }
   markAbortRequested(): void { this.abortRequested = true }
 

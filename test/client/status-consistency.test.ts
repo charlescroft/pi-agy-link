@@ -1,4 +1,6 @@
-import { renderToStaticMarkup } from '../helpers/client-render.ts'
+import { React, renderToStaticMarkup } from '../helpers/client-render.ts'
+const renderPanel = (props: Parameters<typeof AccountsPanel>[0]): string =>
+  renderToStaticMarkup((React as { createElement: (t: unknown, p?: unknown) => unknown }).createElement(AccountsPanel, props))
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -47,7 +49,7 @@ test('per-family cooling isolates card dot color, renders unified cooldown actio
         weeklyResetTime: new Date(now + 6 * 86_400_000).toISOString(),
         updatedAt: now,
       },
-      argon: {
+      anthropic: {
         weeklyFraction: 1,
         weeklyResetTime: new Date(now + 7 * 86_400_000).toISOString(),
         updatedAt: now,
@@ -55,11 +57,12 @@ test('per-family cooling isolates card dot color, renders unified cooldown actio
     },
   }
 
-  const tree = JSON.stringify(AccountsPanel({
+  const tree = renderPanel({
     t,
     pool: { mode: 'sequential', accounts: [benchedAcc], primaryAccountId: 'acc_other' } as never,
     accounts: [benchedAcc] as never,
     loadingAction: null,
+    lowQuotaCooldown: true,
     proxyInputs: {},
     setProxyInputs: () => {},
     editingProxyId: null,
@@ -68,19 +71,19 @@ test('per-family cooling isolates card dot color, renders unified cooldown actio
     setAliasInputs: () => {},
     editingAliasId: null,
     setEditingAliasId: () => {},
-    expandedModels: {},
+    expandedModels: { [benchedAcc.id]: true },
     toggleExpand: () => {},
     optimisticActiveByFamily: {},
     warmupState: null,
     handlers: noopHandlers,
-  }))
+  })
 
-  // Google is cooling, but Argon is 100% healthy -> card remains available (green), not amber.
-  assert.ok(tree.includes('#10b981'), 'account with healthy Argon stays green even when Gemini is cooling')
+  // Google is cooling, but Claude is 100% healthy -> card remains available (green), not amber.
+  assert.ok(tree.includes('#10b981'), 'account with healthy Claude stays green even when Gemini is cooling')
   assert.equal(tree.includes('#f59e0b') && !tree.includes('rgba(245, 158, 11'), false)
   assert.ok(tree.includes('status.cooldown'), 'cooling family renders unified cooldown badge')
   assert.ok(tree.includes('account.clearCooldown'), 'cooling family exposes clear-cooldown action')
-  assert.ok(tree.includes('account.setActive'), 'healthy Argon family still exposes per-family setActive')
+  assert.ok(tree.includes('account.setActive'), 'healthy Claude family still exposes per-family setActive')
   assert.equal(tree.includes('status.quotaLimited'), false, 'redundant account-level quotaLimited badge removed')
   assert.equal(tree.includes('account.cooldown'), false, 'redundant account-level cooldown banner removed')
   assert.equal(tree.includes('"AGY"'), false, 'redundant static [AGY] badge removed')
@@ -96,11 +99,12 @@ test('per-family cooling isolates card dot color, renders unified cooldown actio
       },
     },
   }
-  const fullTree = JSON.stringify(AccountsPanel({
+  const fullTree = renderPanel({
     t,
     pool: { mode: 'sequential', accounts: [fullyCoolingAcc], primaryAccountId: 'acc_other' } as never,
     accounts: [fullyCoolingAcc] as never,
     loadingAction: null,
+    lowQuotaCooldown: true,
     proxyInputs: {},
     setProxyInputs: () => {},
     editingProxyId: null,
@@ -114,13 +118,14 @@ test('per-family cooling isolates card dot color, renders unified cooldown actio
     optimisticActiveByFamily: {},
     warmupState: null,
     handlers: noopHandlers,
-  }))
+  })
   assert.ok(fullTree.includes('#f59e0b'), 'account where ALL known families are cooling renders amber dot')
   assert.equal(fullTree.includes('account.setActive'), false, 'setActive hidden across all cooling families')
 
   const barTree = JSON.stringify(renderFamilyQuotaBar(t, 'Gemini', 'google', benchedAcc as never, false, {
     isActive: false,
     canSetActive: true,
+    lowQuotaCooldown: true,
     onSetActive: () => {},
     onClearCooldown: () => {},
   }))
@@ -135,11 +140,12 @@ test('per-family cooling isolates card dot color, renders unified cooldown actio
     ...benchedAcc,
     quotaGateClearedAt: { google: now },
   }
-  const clearedTree = JSON.stringify(AccountsPanel({
+  const clearedTree = renderPanel({
     t,
     pool: { mode: 'sequential', accounts: [clearedAcc], primaryAccountId: 'acc_other' } as never,
     accounts: [clearedAcc] as never,
     loadingAction: null,
+    lowQuotaCooldown: true,
     proxyInputs: {},
     setProxyInputs: () => {},
     editingProxyId: null,
@@ -153,7 +159,7 @@ test('per-family cooling isolates card dot color, renders unified cooldown actio
     optimisticActiveByFamily: {},
     warmupState: null,
     handlers: noopHandlers,
-  }))
+  })
   assert.ok(clearedTree.includes('#10b981'), 'cleared quota gate restores green dot')
   assert.equal(clearedTree.includes('status.cooldown'), false)
   assert.ok(clearedTree.includes('account.setActive'), 'setActive returns once quota gate is cleared')
@@ -169,6 +175,7 @@ test('SessionStatus turns amber when google/all accounts are cooling, and stays 
     agyModalStore.setOpen(false)
     const now = Date.now()
     publishStatusSnapshot({
+      lowQuotaCooldown: true,
       pool: {
         mode: 'sequential',
         primaryAccountId: 'acc_1',
@@ -194,6 +201,7 @@ test('SessionStatus turns amber when google/all accounts are cooling, and stays 
     assert.ok(html.includes('#f59e0b'), 'header badge dot must turn amber when pool is quota-benched')
 
     publishStatusSnapshot({
+      lowQuotaCooldown: true,
       pool: {
         mode: 'sequential',
         primaryAccountId: 'acc_1',
@@ -290,7 +298,7 @@ test('renderQuotaUnavailableNote uses the oldest frozen family timestamp instead
       argon: { weeklyFraction: 1, updatedAt: partialAt },
     },
   }
-  const note = JSON.stringify(renderQuotaUnavailableNote(t, acc as never))
+  const note = renderToStaticMarkup(renderQuotaUnavailableNote(t, acc as never))
   assert.ok(note.includes('11/20 11:27'), `expected oldest frozen stamp 11/20 11:27, got: ${note}`)
   assert.equal(note.includes('14:05'), false)
 })
@@ -397,7 +405,7 @@ test('AccountsPanel prefers fresh quotaUnavailable.actionUrl over stale authErro
     },
   }
 
-  const tree = JSON.stringify(AccountsPanel({
+  const tree = renderPanel({
     t,
     pool: { mode: 'sequential', accounts: [valAcc], primaryAccountId: 'acc_other' } as never,
     accounts: [valAcc] as never,
@@ -415,12 +423,12 @@ test('AccountsPanel prefers fresh quotaUnavailable.actionUrl over stale authErro
     optimisticActiveByFamily: {},
     warmupState: null,
     handlers: noopHandlers,
-  }))
+  })
 
-  assert.ok(tree.includes('"href":"https://accounts.google.com/v3/signin/continue?plt=abc123'), 'badge anchor href must prefer fresh quotaUnavailable.actionUrl over stale authError URL')
-  assert.equal(tree.includes('"href":"https://accounts.google.com/v3/signin/continue?plt=stale000'), false, 'badge anchor href must not keep stale authError URL when quotaUnavailable.actionUrl is newer')
+  assert.ok(tree.includes('href="https://accounts.google.com/v3/signin/continue?plt=abc123'), 'badge anchor href must prefer fresh quotaUnavailable.actionUrl over stale authError URL')
+  assert.equal(tree.includes('href="https://accounts.google.com/v3/signin/continue?plt=stale000'), false, 'badge anchor href must not keep stale authError URL when quotaUnavailable.actionUrl is newer')
   assert.ok(tree.includes('authuser=g98%40example.com'), 'badge and verify link must bind empty authuser to acc.email')
-  assert.equal(tree.includes('"href":"https://accounts"'), false, 'must never truncate verification URL at the first dot')
+  assert.equal(tree.includes('href="https://accounts"'), false, 'must never truncate verification URL at the first dot')
 
   const noteHtml = renderToStaticMarkup(renderQuotaUnavailableNote(t, valAcc as never))
   assert.ok(noteHtml.includes('href="https://accounts.google.com/v3/signin/continue?plt=abc123'))
@@ -449,14 +457,13 @@ test('downgraded Free account with stale Pro catalog never renders phantom Argon
       },
     },
   }
-  const tree = JSON.stringify(AccountsPanel({
+  const tree = renderPanel({
     t,
     pool: { mode: 'sequential', accounts: [downgradedJack], primaryAccountId: downgradedJack.id } as never,
     accounts: [downgradedJack] as never,
     accountModels: {
       [downgradedJack.id]: [
         { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
-        { id: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
       ] as never,
     },
     loadingAction: null,
@@ -473,7 +480,7 @@ test('downgraded Free account with stale Pro catalog never renders phantom Argon
     optimisticActiveByFamily: {},
     warmupState: null,
     handlers: noopHandlers,
-  }))
-  assert.equal(tree.includes('"data-family":"argon"'), false, 'Free card with stale catalog must not render Argon bar')
+  })
+  assert.equal(tree.includes('data-family="argon"'), false, 'Free card with stale catalog must not render Argon bar')
   assert.equal(tree.includes('Argon'), false, 'no Argon label anywhere on downgraded Free card')
 })

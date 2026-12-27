@@ -1,11 +1,12 @@
 // Shared host services for dsh-agy-link.
 import type { Context } from '@deepseek-ai/cordis'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeFileAtomicSync } from '../common/atomic-write.ts'
 import { dshHome, overridesPath, readOverrides, resolveConfig, stateDir } from '../common/config.ts'
 import { RoutingChangeBus } from '../common/routing-bus.ts'
 import { Semaphore } from '../common/semaphore.ts'
-import { geminiKeyAccountId, isGeminiKeyAccountId, type ManagedAccount } from '../common/pool-types.ts'
+import { geminiKeyAccountId, isGeminiKeyAccountId, modelMatches, type ManagedAccount } from '../common/pool-types.ts'
 import { PROVIDER_ID, type PluginConfig } from '../common/types.ts'
 import { AcpSessionPool } from '../features/acp/index.ts'
 import { BackgroundWakeWatcher } from '../features/background/watcher.ts'
@@ -14,12 +15,13 @@ import { AccountQuotaRefresher } from '../features/quota/freshness.ts'
 import { supportsSshIsolation } from '../runtime/agy/env.ts'
 import { buildAgyEnv, setGeminiApiKeyReader, setGeminiKeyCredentialsReader } from '../runtime/net/account-env.ts'
 import type { AgyAdapter } from './adapter.ts'
+import type { GeminiAppBridge } from '../provider/adapter-contract.ts'
 import { AuthHelper } from './auth.ts'
 import { BridgeSteps } from './bridge-steps.ts'
 import { createCachedConfigResolver } from './config-cache.ts'
-import { readAccountCredential } from './credential-backup.ts'
-import { collectSessionCwds, readSessionImage, resolveSessionGoal, sessionWorkingCwd } from './dsh-session-bridge.ts'
+import { collectSessionCwds, readSessionImage, resolveSessionGoal, sessionWorkingCwd, sessionWorkspaceDirs } from './dsh-session-bridge.ts'
 import { createEffortUnsupportedStore } from './effort-unsupported-store.ts'
+import { GeminiAppHostService } from './gemini-app-service.ts'
 import { GeminiKeyPoolManager } from './gemini-key-pool.ts'
 import { createCatalogDiscoverFn, readGeminiApiKey } from './gemini-key-store.ts'
 import { createForcedPlanGuard } from './host-aux-runners.ts'
@@ -36,7 +38,7 @@ import { PoolAuthFlow } from './pool-auth.ts'
 import { QuotaService } from './quota.ts'
 import { buildCliQuotaDeps } from './quota-cli-deps.ts'
 import { RunRegistry } from './run-registry.ts'
-import { healAgyBinAfterFailedUpdate, isolatedHomeEnv, parseVersion, probeProcess, resolveAgyBin } from './runner.ts'
+import { healAgyBinAfterFailedUpdate, isCmdShim, isolatedHomeEnv, parseVersion, probeProcess, resolveAgyBin } from './runner.ts'
 import { ACP_REPORT_RECORD_TYPE, createSessionRecords } from './session-records.ts'
 import { SessionStore } from './sessions.ts'
 import {
@@ -49,7 +51,7 @@ import {
 } from './services-wiring.ts'
 import { agyHooksConfigPath, registerAskHooksConfig, type AskHooksRegistryState } from './user-questions-bridge.ts'
 import { WarmupService } from './warmup.ts'
-import { detectSystemProxy } from './wincred.ts'
+import { detectSystemProxy, detectSystemProxyNonBlocking } from './wincred.ts'
 
 type LastRunTelemetry = {
   processOk: boolean
@@ -85,24 +87,35 @@ function createCoreHostHelpers(ctx: Context, entryConfig: Record<string, unknown
     lastParser: new StreamJsonParser(),
   }
   const getConfig = createCachedConfigResolver((): PluginConfig => resolveConfig(entryConfig))
+  let adapterSyncFn: (() => void) | null = null
+  const setAdapterSync = (fn: (() => void) | null): void => { adapterSyncFn = fn }
   const notifyPicker = (): void => {
+    try { adapterSyncFn?.() } catch (e) { log('adapter sync failed: ' + String(e), 'warn') }
     try { ;(ctx.emit as (event: string, ...args: unknown[]) => void)('llm/models-updated', PROVIDER_ID) } catch { /* host optional */ }
     try { ctx.emit('llm/adapters-updated') } catch { /* host optional */ }
   }
   const bin = (): string | null => {
+    // Re-probe if a previously cached binary disappeared (e.g. live agy self-update rename).
+    if (state.binCache !== undefined && state.binCache !== null && !existsSync(state.binCache)) {
+      state.binCache = undefined
+    }
     if (state.binCache === undefined || state.binCache === null) {
-      state.binCache = resolveAgyBin(getConfig())
-      if (state.binCache === null) {
+      const hit = resolveAgyBin(getConfig())
+      if (hit === null || isCmdShim(hit)) {
         // agy's own updater can rename the running exe away and fail to swap
         // the staged build back in (see self-heal.ts). Restore the newest
-        // backup that proves it runs before giving up with AGY_NOT_INSTALLED.
+        // backup that proves it runs before giving up or falling back to a shim.
         const healed = healAgyBinAfterFailedUpdate(getConfig())
         if (healed.bin !== null) {
           log('[agy-bin] restored agy ' + (healed.version ?? 'unknown') + ' from ' + (healed.from ?? '?') +
             ' after an interrupted self-update' +
             (healed.quarantined === null ? '' : ' (quarantined staged update at ' + healed.quarantined + ')'))
           state.binCache = healed.bin
+        } else {
+          state.binCache = hit
         }
+      } else {
+        state.binCache = hit
       }
     }
     return state.binCache
@@ -136,33 +149,55 @@ function createCoreHostHelpers(ctx: Context, entryConfig: Record<string, unknown
       .finally(() => { versionProbe = null })
     return versionProbe
   }
-  return { log, state, getConfig, notifyPicker, bin, version, status, resolveVersion }
+  return { log, state, getConfig, notifyPicker, setAdapterSync, bin, version, status, resolveVersion }
+}
+
+function autoIncludeNewModelsInOverrides(
+  newModelIds: readonly string[],
+  invalidateConfig: () => void,
+  log: (msg: string, level?: 'info' | 'warn') => void,
+): void {
+  const overrides = readOverrides()
+  const rawSelected = overrides.selectedModels
+  if (!Array.isArray(rawSelected) || rawSelected.length === 0) return
+  const selected = rawSelected.filter((s): s is string => typeof s === 'string' && s.trim() !== '')
+  if (selected.length === 0) return
+  const hidden = Array.isArray(overrides.hiddenModels)
+    ? overrides.hiddenModels.filter((s): s is string => typeof s === 'string' && s.trim() !== '')
+    : []
+  const toAdd = newModelIds.filter((id) =>
+    !hidden.some((h) => modelMatches(h, id)) && !selected.some((w) => modelMatches(w, id)))
+  if (toAdd.length === 0) return
+  const next = { ...overrides, selectedModels: [...selected, ...toAdd] }
+  try {
+    writeFileAtomicSync(overridesPath(), JSON.stringify(next, null, 2), 0o600)
+    invalidateConfig()
+    log(`auto-enabled newly discovered model(s) in selectedModels: ${toAdd.join(', ')}`)
+  } catch (err) {
+    log(`failed to auto-enable new model(s): ${String(err)}`, 'warn')
+  }
 }
 
 function wirePoolAndAccountRuntime(opts: {
   ctx: Context
   getConfig: () => PluginConfig
+  invalidateConfig: () => void
   bin: () => string | null
   version: () => string | null
   log: (msg: string, level?: 'info' | 'warn') => void
   notifyPicker: () => void
 }) {
-  const { ctx, getConfig, bin, version, log, notifyPicker } = opts
+  const { ctx, getConfig, invalidateConfig, bin, version, log, notifyPicker } = opts
   const store = new SessionStore(join(stateDir(), 'sessions.json'))
   const routingBus = new RoutingChangeBus()
   const pool = new AccountPoolManager()
   const geminiKeys = new GeminiKeyPoolManager()
   pool.setPolicyGetter(() => getConfig().poolSelectionPolicy)
   pool.setLowQuotaCooldownGetter(() => getConfig().lowQuotaCooldown)
-  pool.onChange = () => routingBus.notify()
-  geminiKeys.onChange = () => routingBus.notify()
+  pool.onChange = () => { routingBus.notify(); notifyPicker() }
+  geminiKeys.onChange = () => { routingBus.notify(); notifyPicker() }
   setGeminiApiKeyReader(readGeminiApiKey)
   setGeminiKeyCredentialsReader((accountId) => geminiKeys.resolveCredentials(accountId, getConfig().geminiBaseUrl))
-  for (const account of pool.getAccounts()) {
-    if (account.dir && !account.systemHome) {
-      readAccountCredential(join(account.dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), log)
-    }
-  }
   const quota = new QuotaService(pool, () => getConfig().proxyUrl || detectSystemProxy() || '', version, {
     ...buildCliQuotaDeps({
       bin, viaCli: () => getConfig().quotaViaCli, preemptAutoUpdate: () => getConfig().suppressAgyAutoUpdate,
@@ -183,7 +218,11 @@ function wirePoolAndAccountRuntime(opts: {
   const catalog = new ModelCatalog(
     createCatalogDiscoverFn({ bin, version, pool, geminiKeys, getConfig, getDiscoveryEnv, log }),
     getConfig().fallbackModels, getConfig().modelsCacheTtlMs, notifyPicker,
-    { cacheFile: join(stateDir(), 'model-catalog.json'), agyVersion: version },
+    {
+      cacheFile: join(stateDir(), 'model-catalog.json'),
+      agyVersion: version,
+      onNewModelsDiscovered: (ids) => autoIncludeNewModelsInOverrides(ids, invalidateConfig, log),
+    },
   )
   pool.setCatalog(catalog)
   const sessionsSvc = () => optionalService<{ get(id: unknown): SessionLike | undefined }>(ctx, 'sessions')
@@ -223,11 +262,29 @@ function wirePoolAndAccountRuntime(opts: {
   }
 }
 
+function makeGeminiAppBridge(get: () => GeminiAppHostService | undefined): () => GeminiAppBridge | undefined {
+  return () => {
+    const ga = get()
+    if (ga === undefined) return undefined
+    return {
+      canServe: (options) => ga.canServeAgyModel(options),
+      stream: (options) => ga.adapter.stream(options as unknown as Parameters<typeof ga.adapter.stream>[0]),
+      streamAccount: (accountId, options) =>
+        ga.adapter.streamAccount(accountId, options as unknown as Parameters<typeof ga.adapter.stream>[0]),
+      getConfigView: () => ({ enabled: ga.getConfig().enabled, active: ga.getConfig().active }),
+      getPoolSnapshot: () => ga.pool.snapshot(),
+      getDriverKinds: () => ga.supportedDriverKinds(),
+      getCapabilities: () => ga.publicStatus().capabilities,
+      getAccountCapabilities: () => ga.publicStatus().accountCapabilities,
+    }
+  }
+}
+
 export function createHostServices(ctx: Context, entryConfig: Record<string, unknown> = {}) {
-  const { log, state, getConfig, notifyPicker, bin, version, status, resolveVersion } = createCoreHostHelpers(ctx, entryConfig, () => {
+  const { log, state, getConfig, notifyPicker, setAdapterSync, bin, version, status, resolveVersion } = createCoreHostHelpers(ctx, entryConfig, () => {
     core.bridgeState.bridge?.noteToolsChanged()
   })
-  const core = wirePoolAndAccountRuntime({ ctx, getConfig, bin, version, log, notifyPicker })
+  const core = wirePoolAndAccountRuntime({ ctx, getConfig, invalidateConfig: () => getConfig.invalidate(), bin, version, log, notifyPicker })
   const { store, routingBus, pool, geminiKeys, quota, catalog, sessionsSvc, appendRecordTo, appendPluginRecordTo, appendAcpNotice, bridgeState, askBridgeState, ecosystem, acpPool, poolAuth, isArchived } = core
 
   let adapterRef: AgyAdapter | null = null
@@ -290,17 +347,27 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
     hasArmedGoal: (sessionId) => resolveSessionGoal(ctx, sessionId) != null,
   })
   let mirrorToolCheck: ((sessionId?: string) => boolean) | undefined = undefined
+  let geminiAppRef: GeminiAppHostService | undefined
   const adapter = createAgyAdapterForHost({
     ctx, getConfig, bin, version, resolveVersion, log, catalog, store, pool, geminiKeys, routingBus,
+    geminiAppBridge: makeGeminiAppBridge(() => geminiAppRef),
     quota, quotaRefresher, semaphore, runs, acpPool, backgroundWakeup, bridgeState, askBridgeState,
     bridgeSteps, webServerPort, effortUnsupported: () => effortStore.read(), onEffortUnsupported: rememberEffortGuarded,
-    sessionWorkspace, consumeForcedPlanMode: forcedPlan.consume, appendAcpNotice,
+    sessionWorkspace, sessionWorkspaceDirs: (id: string) => sessionWorkspaceDirs(ctx, sessionsSvc(), id), consumeForcedPlanMode: forcedPlan.consume, appendAcpNotice,
     isMirrorToolAvailable: (sessionId) => (mirrorToolCheck ? mirrorToolCheck(sessionId) : true),
     onRun: (info) => { state.lastRun = info }, onParser: (p) => { state.lastParser = p },
   })
   adapterRef = adapter
+  const mediaDir = (): string => { const cfg = getConfig(); return cfg.mediaDir !== '' ? cfg.mediaDir : defaultMediaDir(stateDir()) }
+  const geminiApp = new GeminiAppHostService({
+    resolveWorkdir: (sid) => (sid ? sessionWorkspace(sid) : undefined) ?? getConfig().workspaceRoot ?? process.cwd(),
+    resolveGlobalProxy: () => getConfig().proxyUrl.trim() || detectSystemProxyNonBlocking() || undefined,
+    onChanged: () => { routingBus.notify(); notifyPicker() },
+    log,
+  })
+  geminiAppRef = geminiApp
   const aux = createAuxFeatureServices({
-    ctx, getConfig, bin, version, resolveVersion, log, pool, geminiKeys, catalog, semaphore, store, adapter,
+    ctx, getConfig, bin, version, resolveVersion, log, pool, geminiKeys, geminiApp, mediaDir, catalog, semaphore, store, adapter,
     effortUnsupported: () => effortStore.read(), rememberEffortUnsupported: rememberEffortGuarded,
     sessionsSvc, sessionAuto, sessionWorkspace, appendRecordTo,
   })
@@ -313,20 +380,21 @@ export function createHostServices(ctx: Context, entryConfig: Record<string, unk
     try { writeFileAtomicSync(file, JSON.stringify(current, null, 2)); getConfig.invalidate() } catch (e) { log('failed to persist override: ' + String(e)) }
   }
   return {
-    getConfig, log, notifyPicker, bin, version, resolveVersion, status, store, pool, geminiKeys, routingBus,
+    getConfig, invalidateConfig: () => getConfig.invalidate(), log, notifyPicker, bin, version, resolveVersion, status, store, pool, geminiKeys, geminiApp, routingBus,
     quota, quotaRefresher, warmup, semaphore, catalog, auth, poolAuth, runs, adapter, acpPool, backgroundWakeup,
-    ecosystem, imageService: aux.imageService, translation: aux.translation, translationWorkers: aux.translationWorkers,
+    ecosystem, imageService: aux.imageService, mediaService: aux.mediaService, translation: aux.translation, translationWorkers: aux.translationWorkers,
     btw: aux.btw, setOverride, armForcedPlan: forcedPlan.arm, clearForcedPlan: forcedPlan.clear,
     readSessionImage: (ref: import('./media.ts').MediaRefLike) => readSessionImage(ctx, dshHome(), ref),
     readEffortUnsupported: effortStore.read, rememberEffortUnsupported: rememberEffortGuarded,
-    sessionsSvc, sessionAuto,
+    sessionsSvc, sessionAuto, sessionWorkspace,
     get lastRun() { return state.lastRun }, get lastParser() { return state.lastParser },
-    mediaDir: (): string => { const cfg = getConfig(); return cfg.mediaDir !== '' ? cfg.mediaDir : defaultMediaDir(stateDir()) },
+    mediaDir,
     bridgeState, askBridgeState, bridgeSteps, webServerPort,
     mcpToolReport: () => bridgeState.bridge?.toolReport?.() ?? null,
     activeCwds: (): string[] => collectSessionCwds(sessionsSvc(), ctx),
     connection: () => safeCtxGet<{ requestRejection(req: { readonly headers: Record<string, string | string[] | undefined> }): 401 | 403 | undefined }>(ctx, 'connection'),
     hostDir: '', setMirrorToolCheck: (fn: (sessionId?: string) => boolean): void => { mirrorToolCheck = fn },
+    setAdapterSync,
     onConfigWritten: (_key: string, _value: unknown): void => undefined,
   }
 }

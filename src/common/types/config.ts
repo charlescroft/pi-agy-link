@@ -1,6 +1,7 @@
 // Plugin identity, the user-facing config shape, and its defaults.
 
 import type { FallbackModelDef } from '../model-lineup.ts'
+import type { MediaConfigFields } from '../media-config.ts'
 import type { AuthMode, PoolFallbackOrder, PoolSelectionPolicy, RouteTier } from '../routing-types.ts'
 
 export type { AuthMode, PoolFallbackOrder, PoolSelectionPolicy, RouteTier }
@@ -17,7 +18,7 @@ export type WarmupWindowMode = 'weekly' | '5h' | 'both'
 export type TranslateDisplayMode = 'card' | 'replace'
 
 
-export interface PluginConfig {
+export interface PluginConfig extends MediaConfigFields {
   enabled: boolean
   /** Absolute path to the agy binary; empty string = resolve from PATH. */
   agyBin: string
@@ -225,6 +226,8 @@ export interface PluginConfig {
   mcpBridge: boolean
   /** Protect third-party MCP servers by auto-wrapping invalid array JSON Schemas (independent of mcpBridge, default: true). */
   mcpSchemaDoctor: boolean
+  /** Leave web search and fetch to AGY instead of exposing the two DSH tools. */
+  mcpNativeWeb: boolean
   mcpBridgeScope: 'all' | 'host-only'
   /** Registry destination, or `acp` to publish directly to each ACP session. */
   mcpConfigScope: 'global' | 'workspace' | 'both' | 'acp'
@@ -382,6 +385,13 @@ export interface PluginConfig {
    */
   nativeSubagents: boolean
   /**
+   * Markdown decision quick-fill chips & `[1][2][3]` bracket option cards (default: false).
+   * Opt-in because DSH's native `ask_user_question` popup (`askQuestionBridge`) already
+   * handles real questions without rewriting assistant Markdown. Set true to mount
+   * installDecisionChips() (#404).
+   */
+  showDecisionChips: boolean
+  /**
    * Show the union of models supported by every enabled pool account in the
    * picker (default: false = strict single-account isolation). Opt-in so a
    * multi-account user can pick a model owned by another account and let
@@ -389,7 +399,7 @@ export interface PluginConfig {
    */
   poolWideCatalog: boolean
   // ---- image generation (`dsh-agy-image` CLI, purpose:'image' adapter route) ----
-  /** Chat model that drives the `generate_image` / `image-generator` call ('' = defaultModel → Gemini 4 Hydrogen when discovered, else Gemini Flash). */
+  /** Chat model that drives the `generate_image` / `image-generator` call ('' = defaultModel → Gemini Helium → Gemini 4 Hydrogen → Gemini Flash, by what is discovered). */
   imageModel: string
   /** Reasoning effort for prompt planning and visual self-review (default `medium`: balanced quality and latency). */
   imageEffort: string
@@ -402,7 +412,7 @@ export interface PluginConfig {
   /** Extra attempts after a retryable image failure (default 1). */
   imageRetries: number
   // ---- `/btw` side questions ----
-  /** Model used for `/btw` side questions (`''` = auto: `defaultModel` → Gemini 4 Hydrogen → Gemini Flash). */
+  /** Model used for `/btw` side questions (`''` = auto: `defaultModel` → Gemini Helium → Gemini 4 Hydrogen → Gemini Flash). */
   /** Register the `/agy-btw` side-question command at all (default true). Off needs a restart. */
   btwEnabled: boolean
   btwModel: string
@@ -453,7 +463,7 @@ export interface PluginConfig {
   useG1Credits: boolean
   /**
    * Proactively cool down / bench a model family when cached 5h quota <= 10%
-   * or weekly quota <= 5% (default: true). Disable to keep using the account
+   * or weekly quota <= 5% (default: false). When off, accounts keep serving
    * until an actual upstream 429 occurs.
    */
   lowQuotaCooldown: boolean

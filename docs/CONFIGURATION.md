@@ -20,7 +20,7 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `transport` | `DSH_AGY_TRANSPORT` | `acp` | `acp` (default) keeps one persistent `agy acp` process per account and session, so background commands, subagents and timers keep running after a turn ends and report back on their own, and per-call usage/cache metrics stay accurate. `cli` runs one-shot `agy -p` per turn (background work dies with the process); switch with `/agy transport cli` or the settings page. A pre-stream ACP failure and a no-output ACP turn fall back to `cli` automatically |
 | `syncAccountCustomizations` | `DSH_AGY_SYNC_CUSTOMIZATIONS` | `true` | Mirror primary `plugins`, `skills`, `rules`, `agents`, and MCP config into isolated pool accounts (credentials/keychains never touched) |
 | `macFileAuthOnly` | `DSH_AGY_MAC_FILE_AUTH_ONLY` | `false` | macOS opt-in: use file-based isolated pool credentials only and skip all `security` Keychain calls so SecurityAgent never prompts for the login keychain password; disables system-HOME primary account login/activation. Turning it off again does not re-enable accounts it disabled; re-enable them by hand |
-| `respectExternalSignIn` | `DSH_AGY_RESPECT_EXTERNAL_SIGN_IN` | `true` | Preserve unrecognised external consumer standalone `agy` / Desktop sign-ins in Windows Credential Manager and the WSL disk token instead of re-asserting the saved primary over them. **Since v0.6.124 this is on by default**; set it to `false` to restore the earlier behaviour, where the saved primary was re-asserted over such a sign-in. Non-consumer / GCP Pay-as-you-go credentials and idle/drain slot recovery are always protected, whatever this is set to. |
+| `respectExternalSignIn` | `DSH_AGY_RESPECT_EXTERNAL_SIGN_IN` | `true` | Preserve unrecognised external consumer standalone `agy` / Desktop sign-ins in Windows Credential Manager and the WSL disk token instead of re-asserting the saved primary over them. **Since v0.6.124 this is on by default**; set it to `false` to restore the earlier behaviour, where the saved primary was re-asserted over such a sign-in. On Windows a same-email consumer re-login of the configured primary account (rotated `refreshToken`) is adopted into the primary cache automatically instead of being treated as a conflicting external sign-in (issue #407). Non-consumer / GCP Pay-as-you-go credentials and idle/drain slot recovery are always protected, whatever this is set to. |
 | `workspaceRoot` | `DSH_AGY_WORKSPACE_ROOT` | `''` (session cwd) | Workspace root passed to agy |
 | `addDirs` | `DSH_AGY_ADD_DIRS` | `[]` | Extra directories always granted to `agy` (`--add-dir` / ACP `additionalDirectories`) |
 | `slashCommandsEnabled` | `DSH_AGY_SLASH_COMMANDS_ENABLED` | `true` | Register the top-level `/a*` shortcut command suite (`/aplan`, `/agoal`, `/acmd`, …; `/agy` always stays; restart required) |
@@ -34,7 +34,7 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `poolWideCatalog` | `DSH_AGY_POOL_WIDE_CATALOG` | `false` | Show the union of models supported by **all** enabled accounts in the picker instead of only the active account's models; `selectAccount(family, model)` then routes automatically to an account that can serve the chosen model (issue #107) |
 | `hiddenModels` | `DSH_AGY_HIDDEN_MODELS` | `[]` | Slugs hidden from the model picker (comma separated). Applied **after** `selectedModels`, so it always wins |
 | `selectedModels` | `DSH_AGY_SELECTED_MODELS` | `[]` | Allow-list: only these slugs appear in the model picker (comma separated). Empty means "no restriction" — every model shows. Written by the tick-list in the settings page; a deselected model still resolves for sessions already using it (issue #131) |
-| `fallbackModels` | `—` | agy 1.5.20 lineup: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon/Carbon/Argon), Claude Opus 5.5, Claude Sonnet 5.5 | Catalog shown before `agy models` succeeds (signed out or offline); mirrors `agy models` exactly, no retired entries |
+| `fallbackModels` | `—` | agy lineup: Gemini 4 Neon, Gemini 4 Carbon, Gemini Helium, Gemini 4 Hydrogen, Orchestrator (Neon/Carbon/Argon), Claude Opus 5.5, Claude Sonnet 5.5 | Catalog shown before `agy models` succeeds (signed out or offline); mirrors `agy models` exactly, no retired entries |
 | `autoFallbackModel` | `DSH_AGY_AUTO_FALLBACK_MODEL` | `false` | Retry on a fallback model when the selected one cannot run |
 | `modelsCacheTtlMs` | `—` | `300000` | Model catalog cache lifetime |
 
@@ -83,7 +83,19 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `mediaMaxBytes` | `—` | `10485760` | Per-image size cap |
 | `mediaMaxFileBytes` | `DSH_AGY_MEDIA_MAX_FILE_BYTES` | `20971520` | Per-file byte cap for non-image multimodal attachments (PDF, audio, video; 20 MiB) |
 | `mediaMaxImages` | `—` | `8` | Images per turn |
-| `builtInMediaPreviewOnly` | `DSH_AGY_BUILTIN_MEDIA_ONLY` | `false` | Always preview local media inside DSH (right sidebar / lightbox) and hide host OS "Open"/"Reveal" actions even on desktop/localhost; remote browsers enforce this automatically |
+| `builtInMediaPreviewOnly` | `DSH_AGY_BUILTIN_MEDIA_ONLY` | `false` | Always keep local media inside DSH and hide host OS "Open" / "Show file location" fallback actions even on desktop/localhost; remote browsers enforce this automatically |
+
+## Anthropic / Claude opt-out enforcement
+
+The plugin enforces the repository's MITNC-1.0 policy on its own HTTP surfaces
+([`src/host/mcp-anthropic-guard.ts`](../src/host/mcp-anthropic-guard.ts)). Requests whose `User-Agent`
+matches Anthropic's published crawler/agent registry (`ClaudeBot`, `Claude-SearchBot`, `Claude-User`,
+`Claude-Agent`, `Claude-Web`, `anthropic-ai`, `anthropicbot`, `claude-code`, `claude-cli`,
+`claude-desktop`, `claude-mcp`) or whose `Signature-Agent` names Anthropic/Claude are answered with
+`451 Unavailable For Legal Reasons`, `TDM-Reservation: 1`, `X-Robots-Tag: noai` and
+`{"ok":false,"error":"anthropic-blocked"}` — before bearer auth on the loopback MCP bridge and before the
+auth/origin guards on `/plugins/agy-link/*`. There is no configuration switch: the license is the policy.
+See [NO-ANTHROPIC.md](./NO-ANTHROPIC.md).
 
 ## MCP and tools
 
@@ -93,13 +105,14 @@ Resolution order (highest first): `DSH_AGY_*` environment variable → runtime o
 | `askDefaultEffort` | `DSH_AGY_ASK_DEFAULT_EFFORT` | `''` | Effort for `agy_ask` calls that name no level in `effort` or the model word (for example `low`). Applied only when the model offers that level; empty uses `defaultEffort` |
 | `mcpBridge` | `DSH_AGY_MCP_BRIDGE` | `false` | Expose the current DSH model step’s tools to agy. Requires a host that supplies the 0.2.2 step tool set. Without a bound step the bridge advertises no tools. |
 | `mcpSchemaDoctor` | `DSH_AGY_MCP_SCHEMA_DOCTOR` | `true` | Auto-wrap third-party `stdio` MCP servers in `agy`'s registry to repair array declarations missing `items` (independent of `mcpBridge`) |
+| `mcpNativeWeb` | `DSH_AGY_MCP_NATIVE_WEB` | `false` | Set to `true` to omit DSH `web_search` and `web_fetch` from both bridge scopes, even when allowlisted. Other tools remain subject to the usual filters. Native availability depends on agy and its permissions. |
 | `mcpBridgeScope` | `DSH_AGY_MCP_BRIDGE_SCOPE` | `all` | `all` exposes the admitted tools. `host-only` omits basic file and terminal tools such as `read`, `edit` and `bash`. Both respect `mcpToolAllowlist`. DSH 0.3 PTC intentionally hides and rejects raw `run_code`; use the native preset to expose individual DSH tools to AGY. Set the scope in Settings → Runtime controls or the plugin config. |
 | `mcpConfigScope` | `DSH_AGY_MCP_CONFIG_SCOPE` | `global` | `global` / `workspace` / `both` / `acp`. In `acp` mode, pass the bridge directly to each ACP session and leave on-disk MCP registries untouched. CLI fallback does not expose this bridge. |
 | `mcpConfigPath` | `DSH_AGY_MCP_CONFIG_PATH` | `''` | Explicit agy MCP config path |
 | `mcpToolAllowlist` | `DSH_AGY_MCP_TOOL_ALLOWLIST` | `''` | Only expose these MCP tools (comma separated) |
 | `askQuestionBridge` | `DSH_AGY_ASK_QUESTION_BRIDGE` | `true` | Bridge CLI `-p` `ask_question` (`PostToolUse` hook) and MCP `ask_user_question` directly to DSH's interactive `ctx.userQuestions` UI |
 | `hooksConfigPath` | `DSH_AGY_HOOKS_CONFIG_PATH` | `''` | Explicit agy `hooks.json` path (empty = `<agy home>/.gemini/config/hooks.json`) |
-| `enhanceMediaLinks` | `DSH_AGY_ENHANCE_MEDIA_LINKS` | `true` | Intercept local image/video/audio links and open the agy-link lightbox. Set `false` to delegate clicks to DSH's native file/sidebar handlers. Explicit `addDirs` are always included in media/open confinement. |
+| `enhanceMediaLinks` | `DSH_AGY_ENHANCE_MEDIA_LINKS` | `true` | Route local image/video/audio/file links to DSH's native right sidebar and context menu (falling back to the lightbox only when no sidebar exists), and replace globe icons on un-rewritten `file://` links. Set `false` to leave links completely untouched for DSH. Explicit `addDirs` are always included in media/open confinement. |
 | `mcpUseHostToolPolicy` | `—` | `false` | In `acp` + `host-only` bridge mode, let the live DSH step authorize its five native subagent tools. |
 | `mcpAlwaysLoadMaxBytes` | `DSH_AGY_MCP_ALWAYS_LOAD_MAX_BYTES` | `0` (disabled) | Optional per-tool preload byte cap for all AGY versions. A positive value such as `600` strips the preload flag from larger declarations and preserves their schemas. |
 | `mcpEagerTools` | `DSH_AGY_MCP_EAGER_TOOLS` | `''` | Comma-separated extra tool names to request eager on AGY 1.5.26+ and protect from legacy size pruning. Pins remain bounded by the 1,500-token / 5,400-byte eager caps; names that do not fit are logged and remain lazy. |
@@ -114,6 +127,8 @@ Older or unknown AGY versions apply the 18,000-token legacy overflow guard to to
 In `acp` mode, each DSH session uses a stable `dsh-tools-<port>-<12hex>` server name. Sessions on the same account keep separate tool descriptor caches. AGY's 64-character tool-name limit includes the full server prefix, which the bridge also uses for routing hints and approvals. Registry modes use `dsh-tools-<port>`. A confirmed ACP session close removes that session's cache once its last owner releases it. On shutdown the bridge removes its port's caches from the affected AGY homes. At startup it also removes stale bridge caches for ports it can reserve on loopback, leaving running instances' caches intact.
 
 At startup or reconnect, the bridge may initially return an empty tool list while it waits for a DSH step. When that step binds, the bridge notifies AGY to refresh the list, including when the bind overlaps the initial watcher handshake. Step changes wake waiters for the affected route and its bound process aliases. Configuration and version changes wake all routes.
+
+An unbound `/tools` answer keeps the agy-facing shape (`tools: []`, `reason: "no-step-binding"`) and adds a read-only `diagnostic`: `{ session, registry: { count, tools: [{ name, description, inputSchema }] }, scope, allowlist }`. It projects the live registry's visible definitions for the resolved session without executing a tool, creating a route or taking a lease, and caps the payload at 256 KiB (an oversized registry drops `inputSchema`, then entries, and sets `registry.truncated: true`).
 
 When a chat step includes host tools and either `mcpBridge` or `forwardSystemPrompt` is off, the host logs once per distinct set of tools and disabled settings. Both switches off produce an informational message. Exactly one switch off produces a warning. Each message explains how to enable the missing capability. `GET /plugins/agy-link/status` reports the most recent chat step's `bridgeDiagnostic.hostTools` and `bridgeDiagnostic.disabledSettings`. A healthy chat step clears it to `null`, except when the subagent relay is fully configured (`mcpBridge` + `mcpUseHostToolPolicy` + `acp` + `host-only`) and subagent tools are present: then `bridgeDiagnostic.approvalPresetHint` is `true` and the log warns once that the Full access preset (`approval: never`) auto-denies approval-requiring bridged calls, because the plugin cannot read the session preset and must not report that configuration as simply healthy. In PTC the diagnostic identifies the projected `run_code` executor. Changing either setting remains an explicit user action.
 
@@ -137,7 +152,7 @@ In non-interactive `plan` or `accept-edits` mode, directory or file reads outsid
 
 | Key | Environment | Default | Description |
 | --- | --- | --- | --- |
-| `proxyUrl` | `DSH_AGY_PROXY_URL` | `''` | Global proxy for agy processes; per-account proxies take precedence |
+| `proxyUrl` | `DSH_AGY_PROXY_URL` | `''` | Global proxy for agy processes; per-account proxies take precedence. When empty, the ACP spawn env falls back to the detected system proxy only if it has no proxy variables at all, and appends `127.0.0.1`/`localhost`/`::1` to `NO_PROXY` (issue #409) |
 | `cloudCodeUrl` | `DSH_AGY_CLOUD_CODE_URL` | `''` | Opt-in `CLOUD_CODE_URL` override for model traffic (e.g. a billion-context `/bili/` endpoint). Empty = agy's built-in upstream; an inherited `CLOUD_CODE_URL` is never deleted. Quota probes keep the default upstream |
 | `printTimeout` | `DSH_AGY_PRINT_TIMEOUT` | `'4h'` | agy CLI `--print-timeout` budget (`60m` / `2h` / `3600s` / bare minutes), independent of `longToolIdleMinutes`; clamped by `maxTurnMinutes` |
 | `printTimeoutMs` | `DSH_AGY_PRINT_TIMEOUT_MS` | `14400000` | Numeric fallback for `printTimeout` when it is empty or unparseable |
@@ -146,8 +161,8 @@ In non-interactive `plan` or `accept-edits` mode, directory or file reads outsid
 | `quotaPollIntervalMs` | `DSH_AGY_QUOTA_POLL_INTERVAL_MS` | `3600000` | Background quota poll interval (minimum 60 s) |
 | `poolResetWaitMs` | `—` | `900000` | Upper bound on waiting for a temporarily drained pool's next quota/cooldown reset before picking an account again. The wait is abortable (Stop) and streamed into the session; a reset further away still fails the call with the real state and earliest-reset time. `0` restores the old fail-fast behavior. Auxiliary calls (title / compaction / translation) never wait |
 | `quotaViaCli` | `DSH_AGY_QUOTA_VIA_CLI` | `true` | Prefer the agy CLI path for quota queries. The CLI is only spawned once the account's access token has at least two minutes of life left (refreshed up front when it does not); otherwise that round falls back to the REST quota endpoint |
-| `autoWarmup` | `DSH_AGY_AUTO_WARMUP` | `false` | Opt-in weekly-quota warmup |
-| `warmupModels` | `DSH_AGY_WARMUP_MODELS` | `gemini-4-hydrogen,claude-sonnet-5-5` | Models used for warmup probes. A persisted `gemini-3.8-flash` is rewritten to `gemini-4-hydrogen` (retired 2026-11-30) |
+| `autoWarmup` | `DSH_AGY_AUTO_WARMUP` | `false` | Opt-in weekly-quota warmup for the `agy` CLI OAuth account pool (invokes `agy --mode plan -p hi`; does not require Gemini Desktop App) |
+| `warmupModels` | `DSH_AGY_WARMUP_MODELS` | `gemini-helium,claude-sonnet-5-5` | Models used for warmup probes; an account that lists no Helium is probed with `gemini-4-hydrogen`. A persisted `gemini-3.8-flash` is rewritten to `gemini-4-hydrogen` (retired 2026-11-30) |
 | `warmupWindows` | `DSH_AGY_WARMUP_WINDOWS` | `'weekly'` | Target bucket windows for warmup (`weekly`, `5h`, `both`) |
 | `warmupDailyTime` | `DSH_AGY_WARMUP_DAILY_TIME` | `''` | Optional daily warmup time (`HH:MM`) |
 | `warmupTimezone` | `DSH_AGY_WARMUP_TIMEZONE` | `''` | IANA timezone for scheduled daily warmup |
@@ -160,7 +175,7 @@ In non-interactive `plan` or `accept-edits` mode, directory or file reads outsid
 | Key | Environment | Default | Description |
 | --- | --- | --- | --- |
 | `autoTranslate` | `DSH_AGY_AUTO_TRANSLATE` | `false` | Translate every completed turn |
-| `translateModel` | `DSH_AGY_TRANSLATE_MODEL` | `gemini-4-hydrogen` | Translate model, with catalog fallback. A persisted `gemini-3.8-flash` is rewritten to `gemini-4-hydrogen` (retired 2026-11-30) |
+| `translateModel` | `DSH_AGY_TRANSLATE_MODEL` | `gemini-helium` | Translate model, with catalog fallback (`gemini-4-hydrogen` next). A persisted `gemini-3.8-flash` is rewritten to `gemini-4-hydrogen` (retired 2026-11-30) |
 | `translateEffort` | `DSH_AGY_TRANSLATE_EFFORT` | `low` | Reasoning effort for the translate model (`low` faster, `medium` / `high` more rigorous) |
 | `translateTargetLanguage` | `DSH_AGY_TRANSLATE_LANG` | `中文（简体）` | Target language wording in the prompt |
 | `translateDisplay` | `DSH_AGY_TRANSLATE_DISPLAY` | `'card'` | Translation presentation mode (`card` below reply or `replace`) |
@@ -180,7 +195,7 @@ In non-interactive `plan` or `accept-edits` mode, directory or file reads outsid
 | Key | Environment | Default | Description |
 | --- | --- | --- | --- |
 | `imageTool` | `DSH_AGY_IMAGE_TOOL` | `true` | Register the `agy_image` DSH tool so any DSH model can generate or edit images via Antigravity |
-| `imageModel` | `DSH_AGY_IMAGE_MODEL` | (empty) | Chat model that drives the `generate_image` / `image-generator` call; empty → `defaultModel` → `gemini-4-hydrogen` (`gemini-3.8-flash` only for a discovered catalog that predates the 2026-11-30 retirement) |
+| `imageModel` | `DSH_AGY_IMAGE_MODEL` | (empty) | Chat model that drives the `generate_image` / `image-generator` call; empty → `defaultModel` → `gemini-helium` → `gemini-4-hydrogen` (`gemini-3.8-flash` only for a discovered catalog that predates the 2026-11-30 retirement) |
 | `imageEffort` | `DSH_AGY_IMAGE_EFFORT` | `medium` | Reasoning effort for prompt planning and visual self-review (balanced quality and latency) |
 | `imageTimeoutMs` | `DSH_AGY_IMAGE_TIMEOUT_MS` | `240000` | Wall-clock cap for one image generation |
 | `imageMaxBytes` | `DSH_AGY_IMAGE_MAX_BYTES` | `20971520` | Largest artifact the plugin accepts (20 MiB) |
@@ -208,7 +223,7 @@ normal turn uses. `--json` returns the validated artifact (`path`, `mime`,
 | Key | Environment | Default | Description |
 | --- | --- | --- | --- |
 | `btwEnabled` | `DSH_AGY_BTW_ENABLED` | `true` | Register the `/atw` (and legacy `/agy-btw`) side-question command (restart required) |
-| `btwModel` | `DSH_AGY_BTW_MODEL` | (empty) | Antigravity model for `/atw` read-only side questions; empty → `defaultModel` → Gemini 4 Hydrogen → Gemini Flash |
+| `btwModel` | `DSH_AGY_BTW_MODEL` | (empty) | Antigravity model for `/atw` read-only side questions; empty → `defaultModel` → Gemini Helium → Gemini 4 Hydrogen → Gemini Flash |
 | `btwEffort` | `DSH_AGY_BTW_EFFORT` | `medium` | Reasoning effort for `/atw` (`medium` balanced, `low` faster, `high` deeper) |
 
 Both are editable in **Settings → Antigravity** (in the `/atw Side Questions` card).
@@ -232,20 +247,42 @@ Both are editable in **Settings → Antigravity** (in the `/atw Side Questions` 
 | `showTranslateAction` | `DSH_AGY_SHOW_TRANSLATE_ACTION` | `true` | Show the per-reply "translate to plain language" button; `false` hides only that button, not the translation cards or `/tsl` |
 | `showOrchestration` | `DSH_AGY_SHOW_ORCHESTRATION` | `true` | Show the Orchestration header entry, right-sidebar panel, orchestrator model settings, and `gemini-pro-orchestrator*` picker entries (#258) |
 | `nativeSubagents` | `DSH_AGY_NATIVE_SUBAGENTS` | `true` | Allow AGY native subagent tools (`invoke_subagent`, `define_subagent`, `manage_subagents`, `browser_subagent`) and header activity pill (#258) |
+| `showDecisionChips` | `DSH_AGY_SHOW_DECISION_CHIPS` | `false` | Opt-in: inject quick-fill chips under Markdown decision/confirmation sections and `[1][2][3]` bracket option lists. Defaults to `false` because DSH's native `ask_user_question` popup (`askQuestionBridge`) already handles real questions; `false` stops the MutationObserver/scroll scanning, removes already-injected cards, and leaves native `ask_user_question` cards untouched (#404) |
 
-All four are opt-out (only an explicit `false` hides anything), settable from **Settings → Antigravity**, and take effect on the next 3 s status poll without a reload. See `.spec/ui-visibility.md`.
+All five are opt-out (only an explicit `false` hides anything), settable from **Settings → Antigravity**, and take effect on the next 3 s status poll without a reload. See `.spec/ui-visibility.md`.
 
 ## Routing, AI Credits and Gemini API Keys
 
 | Key | Environment | Default | Description |
 | --- | --- | --- | --- |
 | `useG1Credits` | `DSH_AGY_USE_G1_CREDITS` | `false` | Allow falling back to Antigravity AI Credits when quota buckets are depleted |
-| `lowQuotaCooldown` | `DSH_AGY_LOW_QUOTA_COOLDOWN` | `true` | Proactively rotate accounts at 5h quota ≤ 10% or weekly quota ≤ 5%. Turn off to keep using low-quota accounts until an actual 429; real family/model 429 cooldowns remain active. Applies independently to the host pool and `dsh-agy-image` CLI. |
+| `lowQuotaCooldown` | `DSH_AGY_LOW_QUOTA_COOLDOWN` | `false` | Proactively rotate accounts at 5h quota ≤ 10% or weekly quota ≤ 5%. Off by default so accounts keep serving until an actual 429; real family/model 429 cooldowns remain active. Applies independently to the host pool and `dsh-agy-image` CLI. |
 | `authMode` | `DSH_AGY_AUTH_MODE` | `google_pool` | Primary authentication mode: Google Account Pool (`google_pool`), Pool + AI Credits / Gemini Key Waterfall (`pool_fallback`), or isolated Gemini API Key Pool (`gemini_api_key`) |
 | `poolFallbackOrder` | `DSH_AGY_POOL_FALLBACK_ORDER` | `credits_then_key` | Fallback tier order inside `pool_fallback` mode: AI Credits first (`credits_then_key`) or Gemini API Key first (`key_then_credits`) |
 | `poolSelectionPolicy` | `DSH_AGY_POOL_SELECTION_POLICY` | `expiry_first` | Pool candidate ordering strategy: nearest reset expiry first (`expiry_first`) or explicit list priority order (`manual_order`) |
 | `credentialOrder` | `DSH_AGY_CREDENTIAL_ORDER` | `[]` | Unified mixed priority order across OAuth accounts (`accId`) and Gemini API Keys (`gemini_key:<id>`) |
 | `geminiBaseUrl` | `DSH_AGY_GEMINI_BASE_URL` | `''` | Default `GOOGLE_GEMINI_BASE_URL` endpoint override for Gemini API Key runs when a key entry does not define its own |
+
+## Gemini App (Task Mode) peer channel (Experimental, off by default)
+
+The optional `gemini-app` peer provider is strictly decoupled from `agy` CLI and **disabled by default (`enabled: false`)** because its built-in Task Mode harness is significantly weaker than native `agy` CLI for coding workflows. Turn it on manually under **Features & UI → Experimental → Gemini App Desktop Channel**; turning it off clears `active` and hides the Gemini App cards and add-account tab. Its settings, account pool, and thread bindings live separately under `<stateDir>/gemini-app-accounts/` (`config.json`, `pool.json`, `pool.json.bak`, `session-threads.json`) and are managed via `/plugins/agy-link/gemini-app/*`.
+
+| Key (`config.json`) | Default | Description |
+| --- | --- | --- |
+| `enabled` | `false` | Opt-in experimental switch enabling the `gemini-app` channel (`gemini-helium`, `gemini-4-neon`, `gemini-4-carbon`, plus legacy `gemini-4-hydrogen`) |
+| `active` | `false` | The Gemini App channel currently owns the Gemini family route. Set by **设为当前** on a Gemini App card and cleared when an OAuth account is made active or the channel is switched off, so "当前使用" is never shown twice |
+| `poolPolicy` | `'manual_order'` | Account selection order: `'manual_order'` or `'least_recently_used'` |
+| `dispatchTimeoutMs` | `30000` | Timeout (ms) for dispatching a task into the desktop driver or remote worker |
+| `slotWaitTimeoutMs` | `60000` | Timeout (ms) waiting for an identity slot lease during cross-account handoff |
+| `defaultCooldownMs` | `900000` | Cooldown (ms) applied to an account on `RATE_LIMITED` / `QUOTA_EXHAUSTED` (15 min) |
+| `maxConcurrentPerAccount` | `15` | Concurrent Task Mode leases allowed per active account (clamped `1..15`) |
+| `taskIdleTimeoutMs` | `300000` | Idle timeout (ms) while polling native UIA turns on Windows or watching `.gemini-handoff/` files on macOS/remote (5 min) |
+| `dynamicProxyPort` | `0` (ephemeral) | Optional loopback port (`127.0.0.1`) for the zero-restart HTTP/SOCKS5 dynamic proxy gateway (`0` = OS-assigned) |
+
+- **Host platform auto-detection**: Account creation automatically selects `local-macos` on `darwin`, `local-windows` on `win32`, and `remote-worker` on `linux` (local macOS/Windows hosts can also add `remote-worker` nodes).
+- **Proxy inheritance**: Leaving an account's `proxyUrl` empty inherits the plugin's `proxyUrl` or auto-detected system proxy (`detectSystemProxy()`); dedicated HTTP(S) and SOCKS5 (`socks5://` / `socks5h://`) upstreams are supported. On Windows `Gemini.exe 1.29.2+`, `--proxy-server` is blocked by Electron security checks, so proxy config uses `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` env vars plus `Config\sys_preferences.json`.
+- **Route ownership**: `gemini-app` and the `agy` OAuth pool both serve the Gemini family. While `active` is true, Gemini-family turns are delegated to the desktop channel instead of spawning `agy`; the model ids stay the same, so history and model memory keep working.
+- **Windows native mode**: `local-windows` runs `Gemini.exe` inside the kernel-isolated `WinSta0\DshGeminiBg` Win32 desktop (zero focus steal), persists thread bindings in `session-threads.json` with title disambiguation, and reads native thinking/steps/Markdown and `Usage limits` via pure C# 5 UIA. See [GEMINI-APP-ARCHITECTURE.md](./GEMINI-APP-ARCHITECTURE.md) for current platform status and known caveats.
 
 ## Diagnostics
 

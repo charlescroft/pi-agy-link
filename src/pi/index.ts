@@ -166,12 +166,11 @@ function buildWidgetState(services: ReturnType<typeof createHostServices>): AgyW
   const mappedAccounts: AgyWidgetAccount[] = accounts.map((acc: ManagedAccount, idx: number) => {
     const g = acc.quotas?.google
     const c = acc.quotas?.anthropic
-    const arg = acc.quotas?.argon
     const gCooldown = acc.cooldowns?.google
     const activeCooldown = gCooldown && gCooldown.cooldownUntil > now ? gCooldown : undefined
 
     const modelsMap = new Map<string, AgyWidgetModelQuota>()
-    for (const fam of [g, c, arg]) {
+    for (const fam of [g, c]) {
       for (const mq of fam?.models ?? []) {
         const pct = pctFromFraction(mq.remainingFraction) ?? 0
         modelsMap.set(mq.modelId, {
@@ -187,7 +186,7 @@ function buildWidgetState(services: ReturnType<typeof createHostServices>): AgyW
       (acc.planTierOverride && acc.planTierOverride !== 'unknown' ? acc.planTierOverride.toUpperCase() : undefined) ||
       acc.subscriptionTier ||
       (inferredTier && inferredTier !== 'unknown' ? inferredTier.toUpperCase() : undefined) ||
-      (acc.dedicatedGroups?.includes('argon') || arg !== undefined ? 'PRO/ULTRA' : 'STANDARD')
+      'STANDARD'
 
     return {
       id: acc.id,
@@ -208,8 +207,6 @@ function buildWidgetState(services: ReturnType<typeof createHostServices>): AgyW
       fiveHourReset: formatResetShort(g?.resetTime),
       weeklyPct: pctFromFraction(g?.weeklyFraction),
       weeklyReset: formatResetShort(g?.weeklyResetTime),
-      argonPct: pctFromFraction(arg?.weeklyFraction ?? arg?.remainingFraction),
-      argonReset: formatResetShort(arg?.weeklyResetTime ?? arg?.resetTime),
       models: Array.from(modelsMap.values()).sort((a, b) => a.name.localeCompare(b.name)),
     }
   })
@@ -1147,6 +1144,9 @@ export default function (pi: ExtensionAPI): void {
       apiKey: 'agy-cli-local',
       models: mapCatalogToPiModels(services),
       refreshModels: async () => {
+        services.invalidateConfig()
+        services.pool.reloadFromDisk()
+        services.catalog.reloadFromDisk()
         const poolData = services.pool.getPoolData()
         const activeId = services.pool.getActiveAccountId('google') ?? poolData.lastActiveAccountId ?? poolData.primaryAccountId
         await services.catalog.refreshIfNeeded(activeId).catch(() => undefined)
@@ -1622,7 +1622,7 @@ export default function (pi: ExtensionAPI): void {
           emitOutput(ctx, `Account not found: ${rest[0]}`, 'error')
           return
         }
-        for (const fam of ['google', 'anthropic', 'openai', 'argon'] as const) {
+        for (const fam of ['google', 'anthropic'] as const) {
           services.pool.setActiveAccount(target.id, fam)
         }
         registerAgyProvider()

@@ -10,7 +10,7 @@
 //
 // The async outcome closure lives in ./attempt-outcome.ts (it also drives the
 // credential-slot dispatch); the adapter calls runAgyAttempt from there.
-import { bindingWatermarks } from './prompt-binding.ts'
+import { resolveBindingWatermark } from './prompt-binding.ts'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { AcpAsyncHoldTiming, BackgroundTurnObserver } from '../common/background-types.ts'
 import type { AgyEvent, PluginConfig } from '../common/types.ts'
@@ -229,7 +229,7 @@ export function buildAgyArgs(opts: {
   // base slug here — the catalog folds the tiers for exactly that reason.
   const effortModel = effectiveModel.toLowerCase()
   // Claude 5.5 only: 4.6 keeps its documented no-effort behaviour.
-  const isEffortCapable = effectiveModel === '' || effortModel.startsWith('gemini') || effortModel.startsWith('argon') || /^claude-(?:sonnet|opus)-5-5$/.test(effortModel)
+  const isEffortCapable = effectiveModel === '' || effortModel.startsWith('gemini') || /^claude-(?:sonnet|opus)-5-5$/.test(effortModel)
   if (isEffortCapable && opts.effort && opts.effort !== '') args.push('--effort', opts.effort)
   if (opts.conversationId) args.push('--conversation', opts.conversationId)
   for (const d of opts.addDirs ?? []) args.push('--add-dir', d)
@@ -310,7 +310,7 @@ export interface AttemptRecorder {
   rec: RunRecording
   parser: StreamJsonParser
   conversationsDir: string
-  before: DirSnapshot
+  before: DirSnapshot | null
   streamCid: string | null
   printTimeoutMinutes: number
   maxTurnMs?: number | undefined
@@ -368,7 +368,10 @@ export function createAttemptRecorder(
   rec.family = quotaCtx?.family
   rec.routeTier = quotaCtx?.routeTier
   const conversationsDir = conversationsDirFor(rec.accountHome)
-  const before = snapshotConversations(conversationsDir)
+  const knownInitialCid = initialConversationId !== undefined && initialConversationId !== '' ? initialConversationId : null
+  // A known conversation id is authoritative; the directory snapshot is only
+  // needed when this run must discover a newly created db (issue #410).
+  const before = knownInitialCid === null ? snapshotConversations(conversationsDir) : null
   const parser = new StreamJsonParser()
   deps.onParser?.(parser)
   const watchdog = createToolWatchdog(deps.log, cfg, isBackgroundAux ? { isBackgroundAux: true } : undefined)
@@ -394,8 +397,8 @@ export function createAttemptRecorder(
     : null
   const tracker = trackSubagents
     ? new SubagentTracker({
-        conversationId: initialConversationId,
-        resumed: Boolean(initialConversationId),
+        conversationId: knownInitialCid ?? undefined,
+        resumed: knownInitialCid !== null,
         accountHome: rec.accountHome,
         log: deps.log,
         onEvent: (ev) => appendConversationEvent(rec, ev),
@@ -415,7 +418,7 @@ export function createAttemptRecorder(
     parser,
     conversationsDir,
     before,
-    streamCid: initialConversationId ?? null,
+    streamCid: knownInitialCid,
     printTimeoutMinutes: watchdog.printTimeoutMinutes,
     maxTurnMs: watchdog.maxTurnMs,
     attachProcess: (proc) => {
@@ -456,7 +459,7 @@ export function createAttemptRecorder(
     stop: () => { watchdog.stop(); tracker?.stop() },
     quotaFailover: () => quotaCtrl?.failoverState() ?? null,
     cooledInLiveFamilies: () => quotaCtrl?.cooledFamilies() ?? new Set<ModelFamily>(),
-    conversationId: () => state.streamCid ?? resolveFallbackConversationId(before, conversationsDir, deps.log, loggedAmbiguousCid),
+    conversationId: () => state.streamCid ?? (before === null ? null : resolveFallbackConversationId(before, conversationsDir, deps.log, loggedAmbiguousCid)),
   }
   return state
 }
@@ -512,30 +515,28 @@ export function persistBindingOnResult(
   // actually wrote to beats the binding we entered with.
   const finalId = ev.conversationId || recorder.streamCid || input.binding?.conversationId
   if (!finalId) return
-  const prevCount = Math.max(
-    input.binding?.lastMessageCount ?? 0,
-    deps.store.get(input.sessionAccountKey)?.lastMessageCount ?? 0,
-  )
-  warnWatermarkDrop({
-    ...(deps.log ? { log: deps.log } : {}),
-    source: 'persistBindingOnResult',
-    key: input.sessionAccountKey,
-    conversationId: finalId,
-    previousCount: prevCount,
-    nextCount: input.messages.length,
-    messages: input.messages,
-  })
+  const { watermarks, prevCount, watermarkBaseline, spineRebased } =
+    resolveBindingWatermark(input.messages, input.binding, deps.store.get(input.sessionAccountKey), finalId)
+  if (!spineRebased) {
+    warnWatermarkDrop({
+      ...(deps.log ? { log: deps.log } : {}),
+      source: 'persistBindingOnResult',
+      key: input.sessionAccountKey,
+      conversationId: finalId,
+      previousCount: prevCount,
+      nextCount: input.messages.length,
+      messages: input.messages,
+    })
+  }
   const mergedImages =
     input.binding?.sentImageIds || input.newlySentImageIds.length > 0
       ? [...new Set([...(input.binding?.sentImageIds ?? []), ...input.newlySentImageIds])]
       : undefined
   const resolvedCwd = input.binding?.cwd || input.workspaceRoot
-  // Same high-water rule as finalize.writeSuccessBinding (issue #273).
-  const watermarkBaseline = input.binding === undefined || input.binding.conversationId === finalId ? prevCount : 0
   deps.store.set(input.sessionAccountKey, {
     conversationId: finalId,
     lastMessageCount: Math.max(watermarkBaseline, input.messages.length),
-    ...bindingWatermarks(input.messages, input.binding),
+    ...watermarks,
     updatedAt: Date.now(),
     model: input.activeModel,
     ...confirmedPrefix(input.binding, finalId),

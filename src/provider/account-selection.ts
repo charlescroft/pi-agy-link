@@ -7,11 +7,11 @@ import {
   isGeminiKeyAccountId,
   modelFamilyOf,
   resolveFamilyPinnedId,
-  sharedArgonPeerFamily,
   type ManagedAccount,
   type ModelFamily,
   type RouteTier,
 } from '../common/pool-types.ts'
+import { pickAccountOrchestratorSlug } from '../common/orchestrator.ts'
 import type { RoutingChangeBus } from '../common/routing-bus.ts'
 import { resolveModelSlug } from '../domain/models/parse.ts'
 import { isModelQuotaClear, resolveEligibleActiveAccountId } from '../domain/accounts/selection.ts'
@@ -22,8 +22,7 @@ import type { AccountPoolManager } from '../host/pool.ts'
 import type { SessionStore } from '../host/sessions.ts'
 import {
   PREFERRED_CLAUDE,
-  PREFERRED_GEMINI_HYDROGEN,
-  PREFERRED_OPENAI,
+  PREFERRED_GEMINI_MODELS,
 } from '../common/model-lineup.ts'
 import { buildKeyOnlyUnavailableError, buildPoolUnavailableError } from './waterfall-diagnostics.ts'
 
@@ -103,13 +102,11 @@ export function stickyAccount(
       deps.store.delete(k)
       continue
     }
-    const peerFam = sharedArgonPeerFamily(boundAcc, family)
     if (b.model && b.model.trim() !== '') {
       const bFam = modelFamilyOf(b.model)
-      if (bFam !== family && bFam !== peerFam) continue
+      if (bFam !== family) continue
     }
-    const effectivePinAt = Math.max(familyPinAt, peerFam ? (poolData.manualPinAtByFamily?.[peerFam] ?? 0) : 0)
-    if (effectivePinAt > 0 && b.updatedAt < effectivePinAt) continue
+    if (familyPinAt > 0 && b.updatedAt < familyPinAt) continue
     if (b.updatedAt > latestUpdated) {
       mostRecent = boundAcc
       latestUpdated = b.updatedAt
@@ -137,16 +134,13 @@ export function pickAuxFallbackCandidate(
   const reqSlug = resolveModelSlug(requestedModel)
   const seen = new Set<string>(reqSlug ? [reqSlug] : [])
   const sameFamilyMap: Partial<Record<ModelFamily, readonly string[]>> = {
-    google: [PREFERRED_GEMINI_HYDROGEN],
-    argon: [PREFERRED_GEMINI_HYDROGEN],
+    google: PREFERRED_GEMINI_MODELS,
     anthropic: [PREFERRED_CLAUDE],
-    openai: [PREFERRED_OPENAI],
   }
   const ordered = [
     ...(sameFamilyMap[preferredFamily] ?? []),
-    PREFERRED_GEMINI_HYDROGEN,
+    ...PREFERRED_GEMINI_MODELS,
     PREFERRED_CLAUDE,
-    PREFERRED_OPENAI,
   ]
   for (const cand of ordered) {
     const slug = resolveModelSlug(cand)
@@ -165,16 +159,22 @@ function crossFamilyFallback(
 ): { account: ManagedAccount; family: ModelFamily; activeModel: string } | null {
   const pool = deps.pool
   if (pool === undefined) return null
-  const familyModel: Partial<Record<ModelFamily, string>> = {
-    google: PREFERRED_GEMINI_HYDROGEN,
-    anthropic: PREFERRED_CLAUDE,
-    openai: PREFERRED_OPENAI,
+  const familyModels: Partial<Record<ModelFamily, readonly string[]>> = {
+    google: PREFERRED_GEMINI_MODELS,
+    anthropic: [PREFERRED_CLAUDE],
   }
-  for (const fbFam of ['google', 'anthropic', 'openai'] as ModelFamily[]) {
+  for (const fbFam of ['google', 'anthropic'] as ModelFamily[]) {
     if (fbFam === family) continue
+    const candidates = familyModels[fbFam] ?? []
+    // A newer model needs an account that offers it; the last candidate is the
+    // family's baseline and takes any eligible account.
+    for (const model of candidates.slice(0, -1)) {
+      const acc = pool.selectAccount(fbFam, model)
+      if (acc !== null && acc !== undefined) return { account: acc, family: fbFam, activeModel: model }
+    }
     const fbAcc = pool.selectAccount(fbFam)
     if (fbAcc !== null && fbAcc !== undefined) {
-      return { account: fbAcc, family: fbFam, activeModel: familyModel[fbFam] ?? '' }
+      return { account: fbAcc, family: fbFam, activeModel: candidates.at(-1) ?? '' }
     }
   }
   return null
@@ -316,10 +316,15 @@ function finalizeSelectedDecision(
   }
   if (decision.tier === 'pool_credits') {
     if (deps.pool && quotaModel === '') deps.pool.markCreditsAccountActive?.(decision.account.id)
+    const resolvedActiveModel = pickAccountOrchestratorSlug(
+      activeModel,
+      undefined,
+      decision.account.quotas?.google?.models?.map((m) => m.modelId),
+    )
     return {
       account: decision.account,
       family,
-      activeModel,
+      activeModel: resolvedActiveModel,
       routeTier: 'pool_credits',
       routeFallback: decision.fallback,
       bankedResetHints: decision.bankedResetHints,
@@ -330,10 +335,15 @@ function finalizeSelectedDecision(
     if (typeof deps.pool.markAccountActive === 'function') deps.pool.markAccountActive(decision.account.id, family)
     else deps.pool.setActiveAccount(decision.account.id, family)
   }
+  const resolvedActiveModel = pickAccountOrchestratorSlug(
+    activeModel,
+    undefined,
+    decision.account.quotas?.google?.models?.map((m) => m.modelId),
+  )
   return {
     account: decision.account,
     family,
-    activeModel,
+    activeModel: resolvedActiveModel,
     routeTier: 'pool_free',
     routeFallback: decision.fallback,
     bankedResetHints: decision.bankedResetHints,

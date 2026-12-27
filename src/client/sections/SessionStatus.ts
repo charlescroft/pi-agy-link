@@ -2,12 +2,7 @@
 // family, opens the console modal, and (on exactly one mounted header) hosts
 // the modal portal. The header is a READOUT, not a picker.
 //
-// The readout is FAMILY-scoped. Account selection routes per family (an Argon
-// turn runs on the Argon-eligible account even when the `google` pointer names
-// another one, and Argon bills its own weekly book), so resolving `google`
-// unconditionally here made an Argon session announce a different account's
-// Gemini percentage — contradicting both the composer's model and the console's
-// Argon row (reported 2026-11-23). `/session-view` supplies the resolved model
+// The readout is FAMILY-scoped. `/session-view` supplies the resolved model
 // of this conversation; the console and the badge now agree by construction.
 import {
 	isAccountCriticalAuth,
@@ -16,7 +11,7 @@ import {
 import type { AccountPoolData, ManagedAccount, ModelFamily, RouteTier } from '../../common/pool-types.ts';
 import type { SessionQuotaWindow, SessionView } from '../../common/session-view.ts';
 import { resolveConsoleHealth } from '../health.ts';
-import { agyIcon } from '../icons.ts';
+import { agyIcon, uiIcon } from '../icons.ts';
 import { h, useEffect, useRef, useState } from '../react.ts';
 import { useSessionView } from '../session-view.ts';
 import { isUiVisible, useAgyStatus } from '../status.ts';
@@ -54,9 +49,7 @@ export interface BadgeReadout {
 /** Brand names used by the console's per-family rows, so both agree verbatim. */
 const FAMILY_LABEL: Record<string, string> = {
   google: 'Gemini',
-  argon: 'Argon',
   anthropic: 'Claude',
-  openai: 'GPT-OSS',
 };
 
 /**
@@ -76,7 +69,7 @@ export function resolveBadgeReadout(input: {
   now: number
   lowQuotaCooldown?: boolean
 }): BadgeReadout {
-  const { pool, accounts, view, sessionScoped, now, lowQuotaCooldown = true } = input
+  const { pool, accounts, view, sessionScoped, now, lowQuotaCooldown = false } = input
   if (view !== null) {
     const account = view.accountId === null ? undefined : accounts.find((a) => a.id === view.accountId)
     return {
@@ -135,6 +128,40 @@ const closeConsoleModal = (): void => {
 	agyModalStore.setOpen(false);
 };
 
+function renderGeminiAppHeaderBadge(
+	hostId: string,
+	status: NonNullable<ReturnType<typeof useAgyStatus>['status']>,
+): unknown {
+	const gApp = status.geminiApp;
+	const gAppAccounts = gApp?.pool?.accounts ?? [];
+	const activeKind = (status as { activeCredentialKind?: 'oauth' | 'gemini_key' | 'gemini_app' }).activeCredentialKind;
+	const gAppActive = activeKind === 'gemini_app'
+		|| Boolean(gApp?.enabled && gApp?.active && gAppAccounts.length > 0 && status.authMode !== 'gemini_api_key');
+	if (!gAppActive) return null;
+	const gAppAcc = gAppAccounts.find((a) => a.id === gApp?.pool?.activeAccountId && a.enabled)
+		?? gAppAccounts.find((a) => a.enabled)
+		?? gAppAccounts[0];
+	if (!gAppAcc) return null;
+	const gCaps = (gApp?.accountCapabilities && Object.prototype.hasOwnProperty.call(gApp.accountCapabilities, gAppAcc.id))
+		? gApp.accountCapabilities[gAppAcc.id]
+		: (gAppAcc.profileDir ? null : gApp?.capabilities);
+	const gCooling = typeof gAppAcc.cooldownUntil === 'number' && gAppAcc.cooldownUntil > Date.now();
+	const gSignedOut = gCaps ? gCaps.signedIn === false : Boolean(gAppAcc.profileDir);
+	const gColor = !gAppAcc.enabled ? '#64748b' : gAppAcc.authRequired ? '#ef4444' : (gCooling || gSignedOut) ? '#f59e0b' : '#10b981';
+	const gModel = gCaps?.activeModel?.trim() || '';
+	const gTitle = `Gemini App · ${gAppAcc.alias}${gAppAcc.email ? ` (${gAppAcc.email})` : ''}${gModel ? ` · ${gModel}` : ''}`;
+	return h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+		h(Button, {
+			variant: 'pill', title: gTitle, className: 'agy-btn agy-session-status-btn',
+			onClick: () => { modalHostManager.claim(hostId); agyModalStore.setOpen(true); },
+		},
+			h('span', { style: { display: 'inline-block', width: '7px', height: '7px', borderRadius: '50%', background: gColor, flexShrink: 0 } }),
+			h('span', { className: 'agy-session-status-label' }, `App · ${gAppAcc.alias}`),
+			gModel ? h('span', { className: 'agy-session-status-label', style: { color: 'var(--agy-text-secondary)', fontWeight: 600, fontSize: '10.5px' } }, gModel) : null,
+		),
+	);
+}
+
 function HeaderBadge({ hostId, sessionId, t }: { hostId: string; sessionId: string; t: StatusTranslator }): unknown {
 	const { status } = useAgyStatus();
 	const view = useSessionView(sessionId);
@@ -151,6 +178,8 @@ function HeaderBadge({ hostId, sessionId, t }: { hostId: string; sessionId: stri
 	}
 
 	const pool = status?.pool;
+	const appBadge = status ? renderGeminiAppHeaderBadge(hostId, status) : null;
+	if (appBadge) return appBadge;
 	// Live agy-internal subagents for THIS session (injected by the header slot).
 	const subSessions = (status as unknown as { subagents?: Array<{ session: string; total: number; running: number; items: SubagentItem[] }> })?.subagents ?? [];
 	const mySubs = sessionId !== '' ? subSessions.find((s) => s.session === sessionId) : undefined;
@@ -158,7 +187,7 @@ function HeaderBadge({ hostId, sessionId, t }: { hostId: string; sessionId: stri
 	const realSubItems = subItems.filter(isRealSubagentItem);
 	const accounts = pool?.accounts ?? [];
 	const now = Date.now();
-	const readout = resolveBadgeReadout({ pool, accounts, view, sessionScoped: sessionId !== '', now, lowQuotaCooldown: status?.lowQuotaCooldown !== false });
+	const readout = resolveBadgeReadout({ pool, accounts, view, sessionScoped: sessionId !== '', now, lowQuotaCooldown: status?.lowQuotaCooldown === true });
 	const activeAcc = readout.account;
 	const activeAuthRequired = activeAcc ? isAccountCriticalAuth(activeAcc) : false;
 	const health = resolveConsoleHealth(status, now);
@@ -219,7 +248,16 @@ function HeaderBadge({ hostId, sessionId, t }: { hostId: string; sessionId: stri
 			}, tierPillText)
 			: null,
 		showPct
-			? h('span', { className: 'agy-session-status-label', style: { color: pctColor, fontWeight: 700, fontSize: '10.5px' } }, `${activePct}%`)
+			? readout.stale
+				? h('span', {
+					className: 'agy-session-status-label',
+					title: t('header.quotaStale'),
+					style: { display: 'inline-flex', alignItems: 'center', color: 'var(--agy-text-tertiary)' },
+				}, uiIcon('refresh', 11, 'currentColor'))
+				: h('span', {
+					className: 'agy-session-status-label',
+					style: { color: pctColor, fontWeight: 700, fontSize: '10.5px', fontVariantNumeric: 'tabular-nums' },
+				}, `${activePct}%`)
 			: null,
 	);
 	return h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },

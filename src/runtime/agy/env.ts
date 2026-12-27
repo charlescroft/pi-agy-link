@@ -3,7 +3,7 @@
 // MOVED VERBATIM from src/host/runner.ts (Phase 5h). Keys and precedence are
 // unchanged — the Windows USERPROFILE / HOMEDRIVE+HOMEPATH handling and the
 // Linux D-Bus block are load-bearing for account isolation.
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 
 const IS_WIN = process.platform === 'win32'
@@ -43,17 +43,48 @@ export function supportsSshIsolation(agyVersion?: string | null): boolean {
   return major > 1 || (major === 1 && minor >= 5)
 }
 
+function resolveSharedCacheHome(dir: string, dshStateDir: string): string {
+  const candidate = process.env.HOME || homedir()
+  if (candidate && candidate !== dir && !/[\\/]agy-accounts[\\/]/.test(candidate)) return candidate
+  const parent = dirname(dshStateDir)
+  if (parent && parent !== dir && parent !== dshStateDir) return parent
+  return ''
+}
+
+function sharedCacheEnv(dir: string, realHome: string, baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  if (!realHome || realHome === dir) return {}
+  const out: Record<string, string> = {}
+  const setIfUnset = (key: string, value: string): void => {
+    if (!baseEnv[key]) out[key] = value
+  }
+  const cacheRoot = join(realHome, '.cache')
+  setIfUnset('XDG_CACHE_HOME', cacheRoot)
+  setIfUnset('UV_CACHE_DIR', join(cacheRoot, 'uv'))
+  setIfUnset('PIP_CACHE_DIR', process.platform === 'darwin' ? join(realHome, 'Library', 'Caches', 'pip') : join(cacheRoot, 'pip'))
+  setIfUnset('NPM_CONFIG_CACHE', join(realHome, '.npm'))
+  setIfUnset('npm_config_cache', join(realHome, '.npm'))
+  setIfUnset('PLAYWRIGHT_BROWSERS_PATH', process.platform === 'darwin' ? join(realHome, 'Library', 'Caches', 'ms-playwright') : join(cacheRoot, 'ms-playwright'))
+  setIfUnset('PUPPETEER_CACHE_DIR', join(cacheRoot, 'puppeteer'))
+  setIfUnset('HF_HOME', join(cacheRoot, 'huggingface'))
+  return out
+}
+
 export function isolatedHomeEnv(dir: string): Record<string, string> {
   const geminiDir = join(dir, '.gemini')
+  const dshStateDir = process.env.DSH_STATE_DIR || join(homedir(), '.pi', 'agent')
   const env: Record<string, string> = {
     HOME: dir,
     GEMINI_CLI_HOME: geminiDir,
     ANTIGRAVITY_GEMINI_DIR: geminiDir,
     ANTIGRAVITY_APP_DATA_DIR: join(geminiDir, 'antigravity-cli'),
-    DSH_STATE_DIR: process.env.DSH_STATE_DIR || join(homedir(), '.pi', 'agent'),
+    DSH_STATE_DIR: dshStateDir,
     // Instruct agy >= 1.5 to bypass the shared OS keyring / Windows Credential
     // Manager and use this isolated HOME's own antigravity-oauth-token file.
     SSH_CONNECTION: AGY_SSH_ISOLATION_VALUE,
+    // Share non-credential package/browser/ML caches with the real user home
+    // so multi-account pools do not duplicate tens of GB of uv/playwright/npm
+    // caches inside every isolated account slot.
+    ...sharedCacheEnv(dir, resolveSharedCacheHome(dir, dshStateDir)),
   }
   if (IS_WIN) {
     env.USERPROFILE = dir
@@ -183,4 +214,40 @@ export function withAgyQuietEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Pr
  */
 export function nodeScriptEnv<T extends object>(env: T): T & { ELECTRON_RUN_AS_NODE: string } {
   return { ...env, ELECTRON_RUN_AS_NODE: '1' }
+}
+
+const PROXY_ENV_KEYS = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'] as const
+let warnedSystemProxyDetection = false
+
+/**
+ * GUI-launched hosts (especially Windows) often do not inherit the shell's
+ * proxy variables. When the child env has no proxy configured at all, fall
+ * back to the host's detected system proxy so `agy acp` can reach Google
+ * APIs (issue #409). An explicit proxy in the env always wins and is never
+ * overwritten. Loopback hosts are appended to NO_PROXY so the local MCP bridge
+ * / media routes stay direct; Windows case-folding happens afterwards.
+ */
+export function applySystemProxyFallback(
+  env: NodeJS.ProcessEnv,
+  detectProxy: () => string | undefined,
+  log?: (msg: string) => void,
+  platform: string = process.platform,
+): NodeJS.ProcessEnv {
+  if (PROXY_ENV_KEYS.some((key) => (env[key] ?? '').trim() !== '')) return env
+  let proxy: string | undefined
+  try {
+    proxy = detectProxy()
+  } catch (err) {
+    if (!warnedSystemProxyDetection) {
+      warnedSystemProxyDetection = true
+      log?.(`system proxy detection failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    return env
+  }
+  const trimmed = proxy?.trim() ?? ''
+  if (trimmed === '') return env
+  Object.assign(env, proxyEnvFor(trimmed))
+  ensureLoopbackNoProxy(env)
+  foldProxyEnvCase(env, platform)
+  return env
 }

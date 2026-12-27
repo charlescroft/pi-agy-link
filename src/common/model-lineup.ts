@@ -21,7 +21,6 @@
 //   gemini-4-carbon-low|-medium|-high          Gemini 4 Carbon (Pro/Ultra)
 //   gemini-4-neon-low|-medium|-high|-xhigh     Gemini 4 Neon
 //   gemini-4-hydrogen-low|-medium|-high        Gemini 4 Hydrogen (all plans; `xhigh` retired in 1.5.18)
-//   gemini-4-argon-low|-medium|-high           Gemini 4 Argon
 //   gemini-3.8-flash-low|-medium|-high         Gemini 3.8 Flash
 //   gemini-3.7-flash-low|-medium|-high         Gemini 3.7 Flash (back on 1.5.18)
 //   gemini-3.6-flash-low|-medium|-high         Gemini 3.6 Flash (back on 1.5.18)
@@ -30,21 +29,17 @@
 //   claude-sonnet-5-5-low|-medium|-high|-max   Claude Sonnet 5.5 (`max` new in 1.5.18)
 //   gemini-pro-orchestrator                    Orchestrator
 //
-// Retired between 1.5.17 and 1.5.18: `gemini-pro-orchestrator-neon`,
-// `gemini-pro-orchestrator-argon` and `gpt-oss-120b-medium`. `PREFERRED_OPENAI`
-// still names the GPT-OSS id on purpose: it is what the plugin reaches for WHEN
-// a catalog offers that family, and it is validated against the live catalog
-// first, so it does not depend on being in this mirror.
-//
-// The Claude 4.6 line is retired upstream.
-//
-// 2026-11-30: Antigravity retired `gemini-3.8-flash`, `gemini-4-argon`,
-// `gpt-oss-120b` and the Claude 4.6 line, and the catalog probed on the
-// reporting machine now lists `gemini-4-hydrogen` alone. `DEFAULT_FALLBACK_MODELS`
-// is deliberately NOT pruned to that single id: it is read only after discovery
+// Retired upstream: `gemini-pro-orchestrator-argon`, `gemini-4-argon`,
+// `gpt-oss-120b`, `gemini-3.8-flash`, and the Claude 4.6 line. `DEFAULT_FALLBACK_MODELS`
+// is deliberately NOT pruned to a single id: it is read only after discovery
 // has already failed, and one observation cannot tell a Pro-tier catalog from
 // the whole reachable lineup (Carbon / Neon may appear on higher tiers). What
 // did move is the PREFERRED side — see `PREFERRED_GEMINI_FLASH` below.
+//
+// 2026-12-18 (agy 1.5.25): `gemini-helium-low|-medium|-high|-xhigh` appeared,
+// listed ahead of Hydrogen, which is still offered. Helium is now the default
+// Gemini pick and Hydrogen its fallback. The probed account lists only those
+// two families, so the other entries are kept for the reason given above.
 //
 // The `gemini-pro-orchestrator*` entries are ROLE models: picking one makes
 // the session run on Antigravity's orchestrator. Since agy 1.5.14, `--settings`
@@ -72,11 +67,27 @@ export interface FallbackModelDef {
  */
 export const PREFERRED_GEMINI_FLASH = 'gemini-3.8-flash'
 
-/** Gemini 4 Hydrogen — the current workhorse (every plan, all tiers). */
+/**
+ * Gemini Helium — the default Gemini pick (all tiers).
+ *
+ * The id carries no `4-`, unlike its siblings: `agy models` (1.5.25,
+ * 2026-12-18) prints `gemini-helium-<effort>`.
+ */
+export const PREFERRED_GEMINI_HELIUM = 'gemini-helium'
+
+/**
+ * Gemini 4 Hydrogen — the previous workhorse, still listed next to Helium.
+ * Used when a catalog or account does not offer Helium yet.
+ */
 export const PREFERRED_GEMINI_HYDROGEN = 'gemini-4-hydrogen'
 
-/** Gemini Pro tier / Argon (Pro & Ultra plans only). */
-export const PREFERRED_GEMINI_ARGON = 'gemini-4-argon'
+/** Default Gemini picks, best first. */
+export const PREFERRED_GEMINI_MODELS: readonly string[] = [PREFERRED_GEMINI_HELIUM, PREFERRED_GEMINI_HYDROGEN]
+
+/** The best default Gemini model `models` actually lists, if any. */
+export function pickPreferredGemini(models: ReadonlyArray<{ id: string }>): string | undefined {
+  return PREFERRED_GEMINI_MODELS.find((id) => models.some((m) => m.id === id))
+}
 
 /**
  * The image model whose OWN quota bucket `generate_image` consumes.
@@ -95,20 +106,17 @@ export const PREFERRED_CLAUDE = 'claude-sonnet-5-5'
 /** Anthropic top tier; reached through the bare `claude-opus` alias. */
 export const PREFERRED_CLAUDE_OPUS = 'claude-opus-5-5'
 
-/** OpenAI tier. */
-export const PREFERRED_OPENAI = 'gpt-oss-120b-medium'
-
 /**
- * Offline/signed-out lineup. Mirrors `agy models` (agy 1.5.20) —
+ * Offline/signed-out lineup. Mirrors `agy models` (agy 1.5.20, plus Helium from 1.5.25) —
  * same ids, same effort sets, same order.
  */
 export const DEFAULT_FALLBACK_MODELS: readonly FallbackModelDef[] = [
   { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
   { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', efforts: ['low', 'medium', 'high'] },
+  { id: 'gemini-helium', name: 'Gemini Helium', efforts: ['low', 'medium', 'high', 'xhigh'] },
   { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'] },
   { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
   { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
-  { id: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
   { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'] },
   { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'] },
 ]

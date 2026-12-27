@@ -1,4 +1,4 @@
-// Icons for the Antigravity UI: brand marks (Gemini / Claude / OpenAI), the
+// Icons for the Antigravity UI: brand marks (Gemini / Claude), the
 // clean Lucide-style outline set, and the Antigravity orbit logo. Also owns
 // the settings-nav icon injection that swaps the generic gear for the brand
 // mark in the DSH settings dialog.
@@ -10,7 +10,7 @@ import { isScrollActive, onScrollIdle } from './scroll-guard.ts';
 export type BrandKey = keyof typeof BRAND_PATHS;
 export type UiIconKey = keyof typeof UI_PATHS;
 
-/** Inline brand logo (Gemini / Claude / OpenAI) as a crisp SVG mark. */
+/** Inline brand logo (Gemini / Claude) as a crisp SVG mark. */
 export function brandIcon(key: BrandKey, size = 13): unknown {
 	return h('svg', {
 		viewBox: '0 0 24 24',
@@ -35,19 +35,59 @@ export function uiIcon(key: UiIconKey, size = 12, color = 'currentColor'): unkno
 		d: p,
 		fill: isFilled ? color : 'none',
 		stroke: isFilled ? 'none' : color,
-		'stroke-width': isFilled ? undefined : 2,
-		'stroke-linecap': isFilled ? undefined : 'round',
-		'stroke-linejoin': isFilled ? undefined : 'round',
+		strokeWidth: isFilled ? undefined : 2,
+		strokeLinecap: isFilled ? undefined : 'round',
+		strokeLinejoin: isFilled ? undefined : 'round',
 	}));
 }
 
-export const FAMILY_BRAND: Record<'google' | 'argon' | 'anthropic' | 'openai', BrandKey> = {
+export const FAMILY_BRAND: Record<'google' | 'anthropic', BrandKey> = {
 	google: 'gemini',
-	// Gemini 4 Argon is a Google model — it keeps the Gemini mark.
-	argon: 'gemini',
 	anthropic: 'claude',
-	openai: 'openai',
 };
+
+/** Hex brand accent per quota family, shared by icons, borders, and in-use badges. */
+export function familyAccentColor(familyKey: 'google' | 'anthropic'): string {
+	return BRAND_COLORS[FAMILY_BRAND[familyKey]];
+}
+
+/** Theme-adaptive badge tint derived from a family brand color. */
+export function familyBadgeTone(color: string): { background: string; color: string; border: string; iconColor: string } {
+	const text = `color-mix(in srgb, ${color} 82%, var(--agy-text-primary))`;
+	return {
+		background: `color-mix(in srgb, ${color} 13%, transparent)`,
+		color: text,
+		border: `1px solid color-mix(in srgb, ${color} 45%, transparent)`,
+		iconColor: text,
+	};
+}
+
+/**
+ * Outer border/glow style for an active account card tinted to its pinned
+ * family brand color(s). One distinct color uses a crisp solid ring; multiple
+ * colors render a subtle diagonal gradient border across all pinned families.
+ */
+export function activeCardAccentStyle(colors: readonly string[]): Record<string, string> {
+	const unique = [...new Set(colors)];
+	if (unique.length === 0) return {};
+	const primary = unique[0]!;
+	if (unique.length === 1) {
+		return {
+			'--agy-card-accent': primary,
+			border: `1px solid ${primary}`,
+			boxShadow: `inset 0 0 0 1px ${primary}, 0 4px 12px color-mix(in srgb, ${primary} 16%, transparent)`,
+		};
+	}
+	const last = unique[unique.length - 1]!;
+	return {
+		'--agy-card-accent': primary,
+		border: '1.5px solid transparent',
+		backgroundImage: `linear-gradient(var(--agy-bg-card), var(--agy-bg-card)), linear-gradient(135deg, ${unique.join(', ')})`,
+		backgroundOrigin: 'border-box',
+		backgroundClip: 'padding-box, border-box',
+		boxShadow: `0 4px 12px color-mix(in srgb, ${primary} 12%, color-mix(in srgb, ${last} 12%, transparent))`,
+	};
+}
 
 /**
  * Antigravity logo mark: 3D orbit sphere with specular highlight, luminous front/back rings
@@ -67,31 +107,31 @@ export function agyIcon(size = 16): unknown {
 	},
 		h('defs', null,
 			h('linearGradient', { id: `${uid}-orb`, x1: '12', y1: '11', x2: '25', y2: '25', gradientUnits: 'userSpaceOnUse' },
-				h('stop', { offset: '0%', 'stop-color': '#38BDF8' }),
-				h('stop', { offset: '45%', 'stop-color': '#6366F1' }),
-				h('stop', { offset: '85%', 'stop-color': '#9333EA' }),
-				h('stop', { offset: '100%', 'stop-color': '#C026D3' }),
+				h('stop', { offset: '0%', stopColor: '#38BDF8' }),
+				h('stop', { offset: '45%', stopColor: '#6366F1' }),
+				h('stop', { offset: '85%', stopColor: '#9333EA' }),
+				h('stop', { offset: '100%', stopColor: '#C026D3' }),
 			),
 			h('linearGradient', { id: `${uid}-rf`, x1: '6', y1: '24', x2: '31', y2: '12', gradientUnits: 'userSpaceOnUse' },
-				h('stop', { offset: '0%', 'stop-color': '#00D2FF' }),
-				h('stop', { offset: '40%', 'stop-color': '#38BDF8' }),
-				h('stop', { offset: '70%', 'stop-color': '#818CF8' }),
-				h('stop', { offset: '100%', 'stop-color': '#F43F5E' }),
+				h('stop', { offset: '0%', stopColor: '#00D2FF' }),
+				h('stop', { offset: '40%', stopColor: '#38BDF8' }),
+				h('stop', { offset: '70%', stopColor: '#818CF8' }),
+				h('stop', { offset: '100%', stopColor: '#F43F5E' }),
 			),
 			h('linearGradient', { id: `${uid}-rb`, x1: '7', y1: '12', x2: '29', y2: '24', gradientUnits: 'userSpaceOnUse' },
-				h('stop', { offset: '0%', 'stop-color': '#38BDF8', 'stop-opacity': '0.4' }),
-				h('stop', { offset: '100%', 'stop-color': '#A855F7', 'stop-opacity': '0.4' }),
+				h('stop', { offset: '0%', stopColor: '#38BDF8', stopOpacity: '0.4' }),
+				h('stop', { offset: '100%', stopColor: '#A855F7', stopOpacity: '0.4' }),
 			),
 			h('linearGradient', { id: `${uid}-hl`, x1: '14', y1: '12', x2: '19', y2: '18', gradientUnits: 'userSpaceOnUse' },
-				h('stop', { offset: '0%', 'stop-color': '#FFFFFF', 'stop-opacity': '0.65' }),
-				h('stop', { offset: '100%', 'stop-color': '#FFFFFF', 'stop-opacity': '0.05' }),
+				h('stop', { offset: '0%', stopColor: '#FFFFFF', stopOpacity: '0.65' }),
+				h('stop', { offset: '100%', stopColor: '#FFFFFF', stopOpacity: '0.05' }),
 			),
 		),
 		h('path', {
 			d: 'M 6.8 14.2 C 8.2 9.6 17.8 7.2 26.2 10.8 C 28.0 11.6 29.3 12.6 30.2 13.8',
 			stroke: `url(#${uid}-rb)`,
-			'stroke-width': '2.4',
-			'stroke-linecap': 'round',
+			strokeWidth: '2.4',
+			strokeLinecap: 'round',
 		}),
 		h('circle', { cx: 18, cy: 18, r: 7.5, fill: `url(#${uid}-orb)` }),
 		h('path', {
@@ -101,8 +141,8 @@ export function agyIcon(size = 16): unknown {
 		h('path', {
 			d: 'M 30.2 13.8 C 31.4 18.2 21.8 26.2 12.8 24.2 C 9.4 23.4 7.4 21.8 6.6 19.6',
 			stroke: `url(#${uid}-rf)`,
-			'stroke-width': '2.6',
-			'stroke-linecap': 'round',
+			strokeWidth: '2.6',
+			strokeLinecap: 'round',
 		}),
 		h('circle', { cx: 8.2, cy: 18.2, r: 2.2, fill: '#00D2FF' }),
 		h('circle', { cx: 8.2, cy: 18.2, r: 1.0, fill: '#FFFFFF' }),
@@ -183,19 +223,33 @@ function navIconCss(logoUrl: string): string {
 }
 
 const NAV_SYNC_DEBOUNCE_MS = 150;
+const NAV_CONTAINER_SELECTOR = '[role="dialog"], .dsh-settings-nav';
 
-function isOnlyConversationMutation(mutations: readonly MutationRecord[]): boolean {
+function hasRelevantNavMutation(mutations: readonly MutationRecord[]): boolean {
 	if (mutations.length === 0) return false;
 	for (let i = 0; i < mutations.length; i++) {
 		const m = mutations[i];
 		if (!m) continue;
+		if (m.type === 'attributes') return true;
 		const t = m.target as Node | null | undefined;
 		const el = t && t.nodeType === 1 ? (t as Element) : t?.parentElement ?? null;
-		if (!el || typeof el.closest !== 'function' || el.closest('[data-conversation-scroll]') === null) {
-			return false;
+		if (el && typeof el.closest === 'function') {
+			if (el.closest('[data-conversation-scroll]') !== null) continue;
+			if (el.closest(NAV_CONTAINER_SELECTOR) !== null) return true;
+		}
+		for (let j = 0; j < m.addedNodes.length; j++) {
+			const added = m.addedNodes[j];
+			if (!added || added.nodeType !== 1) continue;
+			const node = added as Element;
+			if (
+				node.matches?.(NAV_CONTAINER_SELECTOR) ||
+				node.querySelector?.(NAV_CONTAINER_SELECTOR) !== null
+			) {
+				return true;
+			}
 		}
 	}
-	return true;
+	return false;
 }
 
 export function installSettingsNavIcon(_ctx: unknown, resolveLabel: () => string): () => void {
@@ -227,7 +281,7 @@ export function installSettingsNavIcon(_ctx: unknown, resolveLabel: () => string
 	};
 	const schedule = (mutations?: readonly MutationRecord[]) => {
 		if (disposed) return;
-		if (mutations && isOnlyConversationMutation(mutations)) return;
+		if (mutations && !hasRelevantNavMutation(mutations)) return;
 		if (isScrollActive()) {
 			if (unbindScrollIdle === null) {
 				unbindScrollIdle = onScrollIdle(() => {

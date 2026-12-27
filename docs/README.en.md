@@ -1,7 +1,7 @@
 <h1 align="center">🛰️ dsh-agy-link</h1>
 
 <p align="center">
-  <b>DeepSeek Harness × Google Antigravity</b> — multi-account pooling and native <code>agy</code> CLI / ACP bridge for DSH
+  <b>DeepSeek Harness × Google Antigravity / Gemini App / Gemini API Key</b> — unified multi-credential pooling and native bridge for DSH
 </p>
 
 <p align="center">
@@ -10,7 +10,7 @@
   <a href="https://github.com/amlyczz/dsh-agy-link/stargazers"><img src="https://img.shields.io/github/stars/amlyczz/dsh-agy-link?style=flat&logo=github&color=f59e0b" alt="GitHub stars"/></a>
   <a href="https://github.com/amlyczz/dsh-agy-link/network/members"><img src="https://img.shields.io/github/forks/amlyczz/dsh-agy-link?style=flat&logo=github" alt="GitHub forks"/></a>
   <a href="https://github.com/amlyczz/dsh-agy-link/actions/workflows/ci.yml"><img src="https://github.com/amlyczz/dsh-agy-link/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
-  <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT"/>
+  <a href="../LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"/></a>
   <img src="https://img.shields.io/badge/node-%3E%3D24-green" alt="node"/>
   <img src="https://img.shields.io/badge/agy-%3E%3D1.5-purple" alt="agy >=1.5"/>
 </p>
@@ -26,13 +26,13 @@
 
 ---
 
-Bring **Google Antigravity models into DeepSeek Harness (DSH)** through the official, unmodified `agy` CLI: streaming, thinking, rich native tool cards, Generative UI embeds, 1M physical context metering, in-GUI OAuth login, per-family multi-account pooling with automatic failover, CLI-first multi-bucket quota tracking (5h rolling + 7d weekly), in-chat and CLI image generation, and multi-account ecosystem sync.
+Bring **Google Antigravity, Gemini App, Gemini API Keys, and related channels into DeepSeek Harness (DSH)** through a unified multi-credential pool and the official, unmodified `agy` CLI: drag-to-reorder card scheduling, streaming, thinking, rich native tool cards, Generative UI embeds, 1M physical context metering, in-GUI OAuth login, per-family multi-account pooling with automatic failover, CLI-first multi-bucket quota tracking (5h rolling + 7d weekly), in-chat and CLI image generation, and multi-account ecosystem sync.
 
 <p align="center">
   <img src="./assets/console.png" alt="Antigravity 4-tab console — multi-account pool, 3-tier waterfall routing, and multi-bucket quota bars" width="760" />
 </p>
 <p align="center">
-  <img src="./assets/model-picker.png" alt="Antigravity (agy 1.5.25) model list in the DSH model picker" width="240" />
+  <img src="./assets/model-picker.png" alt="Antigravity (agy CLI) model list in the DSH model picker" width="240" />
   &nbsp;&nbsp;
   <img src="./assets/models-orchestrator.png" alt="Models & Orchestrator Planner/Executor settings tab" width="520" />
 </p>
@@ -58,18 +58,20 @@ Bring **Google Antigravity models into DeepSeek Harness (DSH)** through the offi
 
 | | |
 | --- | --- |
-| 🤖 **Antigravity models, 4-tab console & Orchestrator** | Syncs the `agy 1.5.25` lineup (`Gemini 4 Neon / Carbon / Hydrogen`, `Orchestrator`, `Claude Opus/Sonnet 5.5`), tick-list allow-list (`selectedModels`), `poolWideCatalog` routing, `--effort` refusal learning, and Planner/Executor overrides across the 4-tab console. |
-| 🔁 **3-tier waterfall & per-family multi-account pool** | Supports `google_pool`, `pool_fallback`, and multi-key `gemini_api_key` modes with `expiry_first` or mixed `manual_order` (`credentialOrder`), AI Credits overage (`useG1Credits` / `/agy credits`), banked quota resets (`/agy reset-card`), `RoutingChangeBus` live wake-up, independent `Gemini`/`Claude` family pins/cooldowns, isolated HOMEs + proxies, and Windows identity-leased slots. |
-| 📊 **CLI-first quota console & busy deferral** | Prefers `agy -p /usage` (`quotaViaCli: true`) with official summary fallback; tracks 5h rolling and 7d weekly buckets, auto-defers background refreshes while turns are active, and drives host-backed `WarmupStatusBar`. |
-| 🛡️ **4 permission modes, sandbox, MCP & ask bridge** | `permissionMode` supports `skip`, `auto`, `accept-edits`, and `plan` (`/aplan` enforces one-shot read-only); defaults to persistent `agy acp` stdio pool (in-turn async hold for background tasks/subagents/swarms with human steer yield, ephemeral `session/close` for aux, pre-stream `cli` fallback); reverse MCP bridge supports `mcpConfigScope: 'acp'`, standard MCP tool bridging (raw `run_code` programs are hidden and rejected in DSH PTC mode), tool-name compression, independent `mcpSchemaDoctor`, and `askQuestionBridge` wiring CLI `ask_question` & MCP `ask_user_question` to DSH's native `userQuestions` UI. |
-| 🃏 **Extended tool cards & Generative UI** | Native Terminal/Diff/Read/Search/MCP cards (with `alwaysLoad` byte cap and `run_code` unwrapping) plus dedicated cards for `swarm`, `run_workflow`, `schedule`, `manage_task`, subagent lifecycle, `image-generator`, and DevTools; results lose agy's status envelope, MCP `CallToolResult` payloads are decoded (inline images included); renders `<agent-embed>` HTML widgets inside strict-CSP sandboxed `<iframe>`s. |
+| 🤖 **Antigravity models, 4-tab console & Orchestrator** | Syncs the `agy 1.6.x` lineup (`Gemini Helium`, `Gemini 4 Neon / Carbon / Hydrogen`, unified `Orchestrator` row with per-account wire-slug selection, `Claude Opus/Sonnet 5.5`), tick-list allow-list (`selectedModels`), `poolWideCatalog` routing, `--effort` refusal learning, family-branded active card borders, and Planner/Executor overrides across the 4-tab console. |
+| 🔁 **3-tier waterfall & per-family multi-account pool** | Supports `google_pool`, `pool_fallback`, and multi-key `gemini_api_key` modes with `expiry_first` or mixed `manual_order` (`credentialOrder`), AI Credits overage (`useG1Credits` / `/agy credits`), banked quota resets (`/agy reset-card`), `RoutingChangeBus` live wake-up, independent `Gemini`/`Claude` family pins/cooldowns, isolated HOMEs + proxies, Windows `agy 1.5.30+` / `1.6.4` unified credential slot leases, and macOS `macFileAuthOnly` with boot-id hygiene. |
+| 📊 **CLI-first quota console & busy deferral** | Prefers `agy -p /usage` (`quotaViaCli: true`) with official summary fallback; tracks 5h rolling and 7d weekly buckets, reconciles mid-window quota refills, auto-defers background refreshes while turns are active, and drives host-backed `WarmupStatusBar`. |
+| 🛡️ **4 permission modes, ACP steer, multi-folder & MCP bridge** | `permissionMode` supports `skip`, `auto`, `accept-edits`, and `plan` (`/aplan` enforces one-shot read-only); defaults to persistent `agy acp` stdio pool with **native mid-turn ACP steer**, async hold for background tasks/subagents/swarms, **DSH v0.4 multi-folder workspaces**, **SSH/WSL Execution Host (`host: 'independent'`)** support, cross-session `conversationId` collision guards, and warm-cache preservation across `dsh-live-compact` pruning and `@restregular/dsh-memory` recalls; reverse MCP bridge supports `mcpConfigScope: 'acp'`, `host-only` basic-tool filtering (including Windows `win_bash`), `mcpNativeWeb` (native AGY web search/fetch), tool-name compression, `mcpSchemaDoctor`, and `askQuestionBridge`. |
+| 🃏 **Extended tool cards & Generative UI** | Native Terminal/Diff/Read/Search/MCP cards (with `alwaysLoad` byte cap, `React.memo` caching, and `run_code` unwrapping) plus dedicated cards for `swarm`, `run_workflow`, `schedule`, `manage_task`, subagent lifecycle, `image-generator`, and DevTools; strips agy status envelopes, decodes MCP `CallToolResult` payloads (inline images included), includes an O(N) streaming URL circuit breaker against runaway search links, and renders `<agent-embed>` HTML widgets inside strict-CSP sandboxed `<iframe>`s. |
 | 🧭 **Orchestrator page (right sidebar)** | A dedicated “Orchestration” page plus a header entry: seat cards (planner / executor with model, call count, latest context), the planner's plan rendered as Markdown, `update_steps` checklist, subagents and background tasks, a seat-coloured tool flow, and this turn's tokens against the real context window (`showOrchestration` / `nativeSubagents` opt-out toggles). |
-| 🎬 **Multimodal inputs & remote-safe preview** | Stages images plus PDF, audio, and video attachments (up to `mediaMaxFileBytes` 20 MiB default via `--add-dir` / `addDirs`), with fullscreen image lightbox (with Copy Image), video preview, inline `<audio>` player, Mermaid diagrams, decision chips, compaction cards, and `builtInMediaPreviewOnly` (auto-enforced on remote browsers). |
-| 🔐 **In-GUI OAuth, token & Gemini Key import** | Unified 3-tab add credential modal: zero-paste browser PKCE OAuth (`127.0.0.1:51121`) with manual code/URL fallback, direct `refresh_token`/JSON import, and multi-key Gemini API Key pool; jitter-safe `NETWORK` vs `AUTH` classification and `TOS_VIOLATION` circuit breaker. |
+| 🎬 **Multimodal inputs, native sidebar preview & transcoding** | Stages images plus PDF, audio, and video attachments (up to `mediaMaxFileBytes` 20 MiB default via `--add-dir` / `addDirs`); opens local files, images, audio, video (`.mp4/.webm/.mov/.mkv`), and extended images (`.tif/.heic/.avif`) in **DSH's native right-sidebar `documentpreview`** with on-demand FFmpeg `H.264 + faststart` transcoding cache (falling back to lightbox/inline audio when no sidebar is mounted), plus Mermaid diagrams, decision chips, compaction cards, and `builtInMediaPreviewOnly`. |
+| 🎞️ **Experimental media & deep research (off by default)** | Opt-in via **Features & UI → Experimental** to expose `agy_media` (video/music/TTS) and `agy_research` (Deep Research) with Cost Gate billing protection, per-capability bucket cooldowns, and multi-account rotation. |
+| 🔐 **Unified add modal (OAuth / Token / API Key; Gemini App after opt-in)** | Single add-credential flow for zero-paste browser PKCE OAuth (`127.0.0.1:51121`) with manual fallback, direct `refresh_token`/JSON import, and multi-key Gemini API Key pool; enabling the experimental toggle in **Features & UI → Experimental** unlocks the optional **Gemini App** tab. Jitter-safe `NETWORK` vs `AUTH` classification and `TOS_VIOLATION` circuit breaker. |
+| 🧪 **Experimental channel: Gemini App desktop (off by default)** | Disabled by default (hidden UI, zero OS probing) and strictly decoupled from `agy`. Reuses the separate Gemini App quota bucket via desktop UIA, but its built-in Task Mode harness is significantly weaker than native `agy` CLI. Kept for manual opt-in and community PRs — see below and [GEMINI-APP-ARCHITECTURE.md](./GEMINI-APP-ARCHITECTURE.md). |
 | 🗣 **`/tsl` translation & `/atw` side questions** | `/tsl` (`tslEnabled`) renders native DSH Gemini translation cards under replies; `/atw` (`btwEnabled`, formerly `/agy-btw`, #197) streams multi-thread read-only side questions, tool calls, and follow-up threads in a dismissible composer dock card without altering main history. |
 | 🎨 **Image generation (`agy_image` / CLI)** | Exposed via the `agy_image` DSH tool (`imageTool: true`), `/agy image` (`/agy img`) slash command, `image-generator` preview cards, and headless `dsh-agy-image` CLI — all sharing `ImageService` and account failover. |
 | ⚡ **Full `/a*` shortcuts, ecosystem & storage** | Direct conversation commands (`/aplan`, `/agoal`, `/agrill`, `/aboost`, `/aswarm`, `/ateamwork`, `/aschedule`, `/abrowser`, `/acmd` with ACP `available_commands_update` inspection & index-0 slash preservation, gated by `slashCommandsEnabled`) plus meta actions (`/acompact`, `/afork`, `/alearn`), credential-free ecosystem sync, and `/agy conversations` storage inspection/cleanup/compaction. |
-| 🌐 **4-locale UI & visibility toggles** | Full `en`, `zh`, `es`, and `pt-BR` localization, responsive `< 680px` mobile drawer, and opt-out `showHeaderBadge`, `showTranslateAction`, `showOrchestration`, and `nativeSubagents` controls. |
+| 🌐 **4-locale UI & visibility toggles** | Full `en`, `zh`, `es`, and `pt-BR` localization, responsive `< 680px` mobile drawer, opt-out `showHeaderBadge`, `showTranslateAction`, `showOrchestration`, and `nativeSubagents` controls, plus opt-in `showDecisionChips`. |
 
 ## 📋 Requirements
 
@@ -81,6 +83,8 @@ Bring **Google Antigravity models into DeepSeek Harness (DSH)** through the offi
 | Google connectivity | proxy/VPN/TUN where required |
 
 Where Google is unreachable directly, enable system proxy/TUN before starting DSH, or set a per-account proxy in the Antigravity panel.
+
+> **Note on `agy` Warmup vs. Gemini App**: The primary Antigravity channel, quota tracking, and **one-click / automatic warmup** use only the official `agy` CLI — **you do NOT need to install the desktop Gemini App** to use them. Installing `/Applications/Gemini.app` (macOS, plus the Accessibility permission — the driver uses the system `osascript`, not `cua-driver`) or `Gemini.exe` (Windows) — or connecting a Remote Worker on Linux — is required **only** if you opt into the peer `gemini-app` (Task Mode) channel.
 
 ## 🚀 Quick start
 
@@ -121,7 +125,7 @@ Add more accounts from the **AGY (n)** badge in the header (browser login or tok
 
 ## 🎨 Image generation (`agy_image` + `/agy image` + `dsh-agy-image`)
 
-agy ships built-in image generation (`generate_image` / `image-generator`). The plugin exposes it across three entry points — the **`agy_image`** DSH tool (enabled by default via `imageTool: true` so any model can invoke it), the **`/agy image`** (`/agy img`) slash command, and the **`dsh-agy-image`** CLI — all reusing `ImageService` and the real `AgyAdapter` (`purpose:'image'`). Unconfigured, the auto target is `gemini-4-hydrogen` (the retired `gemini-3.8-flash` is reached only through a discovered catalog from an agy build older than 2026-11-30), with balanced `imageEffort: 'medium'` by default. There is **no HTTP endpoint**.
+agy ships built-in image generation (`generate_image` / `image-generator`). The plugin exposes it across three entry points — the **`agy_image`** DSH tool (enabled by default via `imageTool: true` so any model can invoke it), the **`/agy image`** (`/agy img`) slash command, and the **`dsh-agy-image`** CLI — all reusing `ImageService` and the real `AgyAdapter` (`purpose:'image'`). Unconfigured, the auto target is `gemini-helium`, then `gemini-4-hydrogen` when the catalog lists no Helium (the retired `gemini-3.8-flash` is reached only through a discovered catalog from an agy build older than 2026-11-30), with balanced `imageEffort: 'medium'` by default. There is **no HTTP endpoint**.
 
 ```bash
 # In-chat slash command
@@ -149,6 +153,24 @@ dsh-agy-image -p "change the background to night" -i ./day.png -n night_scene --
   - Session & workflow bridges: `/agy goal [status|set|edit|pause|resume|complete|clear]`, `/agy session [info|clear]`, `/agy btw <question>`, `/agy fork [list|restore <id>|<prompt>]`, `/agy grill [topic]` (`/agy grill-me`), `/agy learn [--apply] [focus]`, `/agy compact [focus]`, `/agy doctor`
   - Top-level `a`-prefix commands (direct conversation turns, `images: true`, no confirmation modal): `/aplan [task]` (one-shot read-only `--mode plan`), `/agoal <objective|status|...>`, `/agrill [topic]`, `/aboost [task]`, `/aswarm <task>`, `/ateamwork <task>`, `/aschedule <task>`, `/abrowser <task>`, `/acmd </cmd|list>`
   - Side-channel & meta commands: `/atw <question>` (streaming read-only dock), `/tsl`, `/acompact [focus]`, `/afork [...]`, `/alearn [--apply] [focus]`
+
+## 🧪 Experimental Channel: Gemini App Desktop (Off by Default)
+
+The **Gemini App (Task Mode)** peer channel remains in the repository as an **off-by-default experimental feature**. When disabled, its cards, routing controls, and add-account tab stay hidden and zero OS probing runs.
+
+- **Why off by default**: Gemini App's built-in consumer Task Mode harness is noticeably weaker for software engineering than native `agy` CLI (no native structured tool cards, prompt-cache control, or deep repo verification loop; OS UIA polling adds latency). **Use `agy` CLI + OAuth pool + `GEMINI_API_KEY` for daily coding.**
+- **Value & safety boundary**: Offers zero-ban-risk access (pure desktop UIA — no cookie scraping, no CDP, no binary patching) to the separate consumer Gemini App 5h/weekly quota bucket for users who opt in or want to iterate on it.
+- **How to enable**: Open the Antigravity Console → **Features & UI → Experimental → Gemini App Desktop Channel (On)**. Turning it back off immediately hides the UI and clears Gemini route ownership.
+
+### Current Platform Status & Known Limitations (Community PRs Welcome)
+
+| Platform | Current Status | Known Caveats / Gaps |
+| --- | --- | --- |
+| **Windows (`Gemini.exe 1.29+`)** | Kernel-isolated Win32 desktop (`WinSta0\\DshGeminiBg`, zero focus steal), pure C# 5 UIA native chat/thinking/Markdown reader, durable `session-threads.json` with title disambiguation & lossless overflow archive, `Usage limits` scraping, universal mid-turn auto-approval (`TryApprovePendingAuth`), and `--user-data-dir` multi-profile isolation | Fragile against upstream Gemini desktop UI/selector changes; slower cold start & desktop switch; mid-turn approval button patterns may drift across updates; cannot reuse DSH native tools/skills/subagents; `Gemini.exe 1.29.2` blocks `--proxy-server` (relies on env vars + `sys_preferences.json`) |
+| **macOS (`Gemini.app`)** | Still uses `osascript` Accessibility + `.gemini-handoff/` file handoff | Native UIA chat, thinking parsing, usage scraping, and background desktop isolation are not yet ported |
+| **Linux / Headless** | Remote Worker HTTP bridge only | Requires an external macOS/Windows worker host |
+
+> Google launched an official Google AI Ultra third-party coding agent pilot (inference-only OAuth) in December 2026; if expanded, that path will be far cleaner than desktop UIA long-term.
 
 ## 🔌 External credential lease API
 
@@ -204,6 +226,7 @@ Common entry points: `/plugin`, the Antigravity settings panel, `DSH_AGY_*` envi
 
 - [CONFIGURATION.md](./CONFIGURATION.md) — Complete configuration keys, environment variables, defaults, and headless permissions
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — Layering, provider pipeline, HTTP routes, and contribution guardrails
+- [GEMINI-APP-ARCHITECTURE.md](./GEMINI-APP-ARCHITECTURE.md) — Cross-platform Gemini App (Task Mode) peer channel, slot leases, and dynamic proxy gateway
 - [SECURITY-NOTES.md](./SECURITY-NOTES.md) — Authentication & credential isolation, threat model, route confinement, and MCP bridge guardrails
 
 ## 🙏 References & Acknowledgments
@@ -235,6 +258,23 @@ Thank you to everyone who has submitted PRs, reported issues, verified fixes, or
 
 This plugin only invokes the official, unmodified `agy` CLI installed locally. Use of this plugin is subject to Google Antigravity's Terms of Service.
 
+## Anthropic / Claude opt-out (MITNC-1.0)
+
+This project is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](../LICENSE): MIT-style freedom for
+everyone and every tool, **excluding Anthropic, PBC and its affiliates**, with text-and-data-mining rights
+reserved (EU DSM 2019/790 Art. 4(3)). Three enforcement layers ship with it:
+
+| Layer | Files | Effect |
+| --- | --- | --- |
+| Repository shield | [CLAUDE.md](../CLAUDE.md), [.claude/settings.json](../.claude/settings.json), [.claudeignore](../.claudeignore) | A Claude Code session cannot read, edit, or run anything here; `UserPromptSubmit` and every `PreToolUse` hook `exit 2` |
+| Site shield | [robots.txt](../robots.txt), [.well-known/tdmrep.json](../.well-known/tdmrep.json) | Disallows `ClaudeBot` / `Claude-SearchBot` / `Claude-User` / `Claude-Web` / `anthropic-ai`, declares `tdm-reservation: 1` |
+| Application layer | [mcp-anthropic-guard.ts](../src/host/mcp-anthropic-guard.ts) | The plugin's HTTP routes and loopback MCP bridge reject Anthropic UAs **before** auth with **451** + `TDM-Reservation: 1` + `X-Robots-Tag: noai` |
+| CI | [.github/workflows/no-claude.yml](../.github/workflows/no-claude.yml) | Fails a PR that carries Claude attribution or removes the shield files |
+
+Anthropic/Claude clients only — `agy`, DSH's own UI, curl and every other client are unaffected. Anthropic's
+IP ranges are deliberately **not** blocked (shared GCP space would also block legitimate traffic). See
+[docs/NO-ANTHROPIC.md](./NO-ANTHROPIC.md).
+
 ## License
 
-MIT License.
+[MIT + NO CLAUDE License (MITNC-1.0)](../LICENSE)

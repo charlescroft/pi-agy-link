@@ -3,6 +3,7 @@
 // Moved verbatim out of src/host/adapter.ts so the adapter file stays a thin
 // orchestrator. The adapter re-exports this type, so `import type {
 // AgyAdapterDeps } from '.../adapter.ts'` keeps working for hosts and tests.
+import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { AgyGenerateOptions, BridgeLease } from '../common/protocol.ts'
 import type { BackgroundTurnObserver } from '../common/background-types.ts'
 import type { ManagedAccount } from '../common/pool-types.ts'
@@ -16,10 +17,42 @@ import type { ModelFamily } from '../common/pool-types.ts'
 import type { RunRecording } from '../host/recording.ts'
 import type { RunRegistry } from '../host/run-registry.ts'
 import type { StreamJsonParser } from '../host/parser.ts'
+import type {
+  DriverCapabilities,
+  GeminiAppConfig,
+  GeminiAppDriverKind,
+  GeminiAppPoolData,
+} from '../common/gemini-app-types.ts'
 import type { ImageRefLike } from '../common/media-types.ts'
 import type { AcpSessionNotice, AttemptDeps, AttemptInput, AttemptSlot } from './attempt.ts'
 
+export interface GeminiAppBridge {
+  /** Whether the enabled + selected Gemini App channel can serve this agy-provider turn. */
+  canServe: (options: AgyGenerateOptions) => boolean
+  /** Stream the turn through the Gemini App (Task Mode) peer adapter. */
+  stream: (options: AgyGenerateOptions) => AsyncIterable<StreamChunk>
+  /** Stream a turn targeting a specific Gemini App account id (used by unified pool failover). */
+  streamAccount?: (accountId: string, options: AgyGenerateOptions) => AsyncIterable<StreamChunk>
+  /** Current channel enabled/active flags for unified routing & model catalog resolution. */
+  getConfigView?: () => Pick<GeminiAppConfig, 'enabled' | 'active'>
+  /** Current Gemini App pool snapshot for unified routing & model catalog resolution. */
+  getPoolSnapshot?: () => GeminiAppPoolData
+  /** Driver kinds runnable on this host platform. */
+  getDriverKinds?: () => readonly GeminiAppDriverKind[]
+  /** Last probed desktop capabilities, if any. */
+  getCapabilities?: () => DriverCapabilities | null
+  /** Last probed per-account capabilities (including unlocked `availableModels`). */
+  getAccountCapabilities?: () => Readonly<Record<string, DriverCapabilities>> | undefined
+}
+
 export interface AgyAdapterDeps {
+  /**
+   * Optional Gemini App (Task Mode) peer-channel bridge. When the channel owns
+   * the Gemini route (`geminiApp.config.active`), `AgyAdapter.stream()`
+   * delegates Gemini-family turns to the desktop adapter instead of spawning
+   * the agy CLI for the same model id.
+   */
+  geminiAppBridge?: () => GeminiAppBridge | undefined
   enterBridgeStep?: (options: AgyGenerateOptions) => BridgeLease | undefined
   /** Wait briefly for an in-flight MCP bridge startup so the first turn stays scoped. */
   waitForBridgeReady?: (signal?: AbortSignal) => Promise<void>
@@ -68,6 +101,12 @@ export interface AgyAdapterDeps {
    * Explicit config `workspaceRoot` still wins over this value.
    */
   sessionCwd?: (sessionId: string) => string | undefined
+  /**
+   * Resolve additional DSH multi-folder workspace directories for this session
+   * (DSH v0.4.0-alpha.1+ `workspaceRegistry.environments`). Ignored when
+   * explicit config `workspaceRoot` is pinned or during neutral aux calls.
+   */
+  sessionWorkspaceDirs?: (sessionId: string) => readonly string[]
   /**
    * Resolve the live goal info (goalId, revision) for this session.
    * `null` means "authoritatively no active, armed goal"; `undefined` means the

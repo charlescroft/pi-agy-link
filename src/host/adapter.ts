@@ -12,7 +12,7 @@ import { driveSpan as driveSpanImpl } from '../provider/span.ts'
 import { EffortPolicy, resolveAttemptEffort } from '../provider/effort-policy.ts'
 import { FailoverBudget } from '../provider/failover-budget.ts'
 import { SpawnLimiter } from '../provider/spawn-limiter.ts'
-import { listAvailableModels, resolveModelInfo, type ModelResolutionDeps } from '../provider/model-resolution.ts'
+import { activeAccount, listAvailableModels, resolveActiveCredentialKind, resolveModelInfo, type ModelResolutionDeps } from '../provider/model-resolution.ts'
 import { providerRetryPolicyFor, streamWithEffortRetry, countRoutingSlots } from '../provider/retry-policy.ts'
 import { deliverContext } from '../provider/context-delivery.ts'
 export { calcPromptTokens, mergeSentImageIds } from '../provider/finalize.ts'
@@ -26,10 +26,12 @@ import { buildAgyArgs } from '../provider/attempt.ts'
 import { runAgyAttempt } from '../provider/attempt-outcome.ts'
 export { STATUS_NOTICE_BLOCK_INDEX, StatusNoticeBlock, awaitWithNotices } from '../provider/notices.ts'
 export { AGY_PROMPT_SAFE_BYTES, AGY_SINGLE_MESSAGE_MAX_BYTES, buildDigest, collectUnsentImageRefs, elideMiddle, isRealUserMessage, isSyntheticHarnessMessage, latestUserMessageAny, latestUserTaskText, utf8Bytes } from '../provider/prompt-text.ts'
+import { pickAccountOrchestratorSlug } from '../common/orchestrator.ts'
+import type { ManagedAccount } from '../common/pool-types.ts'
 import { routingPoolSharesSingleEgress, PROVIDER_ID, type PluginConfig, type RouteTier } from '../common/types.ts'
 import { ActiveRunTracker, type LiveSessionAccount } from './active-runs.ts'
 import type { RunRecording } from './recording.ts'
-import { findEntry, resolveModelSlug } from './models.ts'
+import { findEntry, resolveModelSlug, type ModelCatalog } from './models.ts'
 import { detectSystemProxy } from './wincred.ts'
 import { classifyPlanToolContinuation, isGoalToolContinuation, isPlanMode, resolveGoalContext } from './dsh-goal.ts'
 import { classifyAskToolContinuation } from './dsh-ask.ts'
@@ -38,6 +40,7 @@ import {
   acquireSessionOwnership,
   buildAttemptDispatch,
   reserveRateLimitSpacing,
+  streamUnifiedWithGeminiApp,
   tryResumeContinuation,
   type ActiveSessionPromptEntry,
 } from './adapter-stream.ts'
@@ -47,6 +50,17 @@ export type { AgyAdapterDeps } from '../provider/adapter-contract.ts'
 export { parseEffortUnsupported, parseModelNotRecognized } from '../provider/effort-policy.ts'
 import { detectContinuation } from '../provider/continuation.ts'
 export { detectContinuation, toolCallIdOf } from '../provider/continuation.ts'
+
+function resolveAccountWireModel(
+  catalog: ModelCatalog,
+  account: ManagedAccount | undefined,
+  activeModel: string,
+): string {
+  if (!account) return activeModel
+  const accCat = typeof catalog.getAccountCatalog === 'function' ? catalog.getAccountCatalog(account.id) : undefined
+  const advertised = accCat?.source === 'discovered' ? accCat.models.map((m) => m.id) : undefined
+  return pickAccountOrchestratorSlug(activeModel, advertised, account.quotas?.google?.models?.map((m) => m.modelId))
+}
 
 export class AgyAdapter extends LlmAdapter {
   private readonly recentlyCompactedSessions = new Map<string, number>()
@@ -165,14 +179,45 @@ export class AgyAdapter extends LlmAdapter {
   }
 
   override providerInfo(_provider: string): LlmProviderInfo {
+    const cfg = this.deps.getConfig()
+    if (!cfg.poolWideCatalog) {
+      const mDeps = this.modelDeps()
+      const enabledOAuths = this.deps.pool ? this.deps.pool.getAccounts().filter((a) => a.enabled) : []
+      const activeAcc = activeAccount(mDeps, false)
+      const activeKind = resolveActiveCredentialKind(mDeps, {
+        enabledOAuths,
+        ...(activeAcc ? { activeAcc } : {}),
+      })
+      if (activeKind === 'gemini_app') {
+        return { id: PROVIDER_ID, name: 'Gemini App (Task Mode)' }
+      }
+      if (activeKind === 'gemini_key') {
+        return { id: PROVIDER_ID, name: 'Antigravity (Gemini API Key)' }
+      }
+    }
     return { id: PROVIDER_ID, name: 'Antigravity (agy CLI)' }
   }
 
   private modelDeps(): ModelResolutionDeps {
+    const ga = this.deps.geminiAppBridge?.()
+    const appCfg = ga?.getConfigView?.()
+    const appPool = ga?.getPoolSnapshot?.()
+    const appKinds = ga?.getDriverKinds?.()
+    const appCaps = ga?.getCapabilities?.()
+    const appAccCaps = ga?.getAccountCapabilities?.()
     return {
       catalog: this.deps.catalog,
       pool: this.deps.pool,
       ...(this.deps.geminiKeys === undefined ? {} : { geminiKeys: this.deps.geminiKeys }),
+      ...(appCfg && appPool ? {
+        geminiApp: {
+          config: appCfg,
+          pool: appPool,
+          ...(appKinds ? { driverKinds: appKinds } : {}),
+          ...(appCaps !== undefined ? { capabilities: appCaps } : {}),
+          ...(appAccCaps ? { accountCapabilities: appAccCaps } : {}),
+        },
+      } : {}),
       getConfig: () => this.deps.getConfig(),
       isEffortUnsupported: (model: string) => this.isEffortUnsupported(model),
       warnOnce: (key: string, msg: string) => this.warnOnce(key, msg),
@@ -219,28 +264,43 @@ export class AgyAdapter extends LlmAdapter {
   /** Effort, model, and aux-quota self-healing wrapper around streamAttempt (issue #67, PR #100). */
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     let effective = options as AgyGenerateOptions
-    if (this.deps.getConfig().mcpBridge && this.deps.waitForBridgeReady) {
-      await this.deps.waitForBridgeReady(effective.signal)
-    }
-    if (effective.purpose === 'compaction' && effective.sessionId !== undefined && this.deps.sessionPendingModel) {
-      const pending = this.deps.sessionPendingModel(String(effective.sessionId))
-      if (pending && pending !== '' && pending !== effective.model) {
-        effective = { ...effective, model: pending }
+    const runAgyStream = async function* (this: AgyAdapter, nextEffective: AgyGenerateOptions): AsyncIterable<StreamChunk> {
+      let prepared = nextEffective
+      if (this.deps.getConfig().mcpBridge && this.deps.waitForBridgeReady) {
+        await this.deps.waitForBridgeReady(prepared.signal)
       }
+      if (prepared.purpose === 'compaction' && prepared.sessionId !== undefined && this.deps.sessionPendingModel) {
+        const pending = this.deps.sessionPendingModel(String(prepared.sessionId))
+        if (pending && pending !== '' && pending !== prepared.model) {
+          prepared = { ...prepared, model: pending }
+        }
+      }
+      yield* streamWithEffortRetry({
+        streamAttempt: (opts, suppressEffort) => {
+          const cfg = this.deps.getConfig()
+          return withBridgeStep(cfg.mcpBridge ? this.deps.enterBridgeStep?.(opts) : undefined,
+            lease => this.streamAttempt(opts, cfg, suppressEffort, lease))
+        },
+        learnEffortUnsupported: (model) => this.learnEffortUnsupported(model),
+        catalogAdvertisesEffort: (model) => this.deps.catalog.advertisedEfforts(model).length > 0,
+        pool: this.deps.pool,
+        ...(this.deps.geminiKeys === undefined ? {} : { geminiKeys: this.deps.geminiKeys }),
+        getConfig: () => this.deps.getConfig(),
+        defaultModel: () => this.deps.getConfig().defaultModel,
+      }, prepared)
+    }.bind(this)
+
+    const geminiApp = this.deps.geminiAppBridge?.()
+    if (geminiApp !== undefined) {
+      yield* streamUnifiedWithGeminiApp({
+        deps: this.deps,
+        effective,
+        geminiApp,
+        runAgyStream,
+      })
+      return
     }
-    yield* streamWithEffortRetry({
-      streamAttempt: (opts, suppressEffort) => {
-        const cfg = this.deps.getConfig()
-        return withBridgeStep(cfg.mcpBridge ? this.deps.enterBridgeStep?.(opts) : undefined,
-          lease => this.streamAttempt(opts, cfg, suppressEffort, lease))
-      },
-      learnEffortUnsupported: (model) => this.learnEffortUnsupported(model),
-      catalogAdvertisesEffort: (model) => this.deps.catalog.advertisedEfforts(model).length > 0,
-      pool: this.deps.pool,
-      ...(this.deps.geminiKeys === undefined ? {} : { geminiKeys: this.deps.geminiKeys }),
-      getConfig: () => this.deps.getConfig(),
-      defaultModel: () => this.deps.getConfig().defaultModel,
-    }, effective)
+    yield* runAgyStream(effective)
   }
 
   private noteSessionRouteTier(key: string, tier: RouteTier): RouteTier | undefined {
@@ -257,6 +317,7 @@ export class AgyAdapter extends LlmAdapter {
     const ctx = resolveCallContext({
       options, cfg, bin: this.deps.bin(),
       ...(this.deps.sessionCwd === undefined ? {} : { sessionCwd: (id: string) => this.deps.sessionCwd?.(id) }),
+      ...(this.deps.sessionWorkspaceDirs === undefined ? {} : { sessionWorkspaceDirs: (id: string) => this.deps.sessionWorkspaceDirs?.(id) ?? [] }),
       warnOnce: (key: string, message: string) => this.warnOnce(key, message),
     })
     const { isTitle, isCompaction, isAux, permissionMode, sessionKey, isCodeMode, hasToolSupport } = ctx
@@ -302,7 +363,8 @@ export class AgyAdapter extends LlmAdapter {
     })
     cfg = selection.effectiveCfg ?? cfg
     const account = selection.account
-    const { family, activeModel } = selection
+    const { family } = selection
+    const activeModel = resolveAccountWireModel(this.deps.catalog, account, selection.activeModel)
     if (account && !isAux && !options.agyQuotaModel && (selection.routeTier === undefined || selection.routeTier === 'pool_free')) {
       this.deps.pool?.markAccountActive(account.id, family)
     }
@@ -326,7 +388,7 @@ export class AgyAdapter extends LlmAdapter {
     if (!isAux && sessionKey !== '') {
       const owned = yield* acquireSessionOwnership({
         deps: this.deps, activeSessionPrompts: this.activeSessionPrompts, activeRuns: this.activeRuns,
-        noticeBlock, cfg, messages: options.messages, account, plan, prompt, binding, sessionKey, isAux,
+        noticeBlock, cfg, messages: options.messages, account, activeModel, plan, prompt, binding, sessionKey, isAux,
         mirrorTools: policy.mirrorTools, hasToolSupport, isCodeMode, goalContext, bridgeTools,
         signal: options.signal, lease, warnOnce: (k, m) => this.warnOnce(k, m),
       })

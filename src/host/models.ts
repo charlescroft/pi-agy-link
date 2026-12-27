@@ -1,10 +1,9 @@
 // Model discovery cache & per-account projection (spec ADR-10).
 // Pure parsing, effort folding, and slug resolution live in ../domain/models/parse.ts.
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { writeFileAtomicSync } from '../common/atomic-write.ts'
 import type { FallbackModelDef } from '../common/types.ts'
 import type { ManagedAccount } from '../common/pool-types.ts'
-import { accountHasArgon, isArgonModel } from '../common/pool-types.ts'
 import { isAccountCriticalAuth } from '../common/quota-bench.ts'
 import { staggerJitterMs } from '../domain/quota/identity.ts'
 import type { AccountPoolManager } from './pool.ts'
@@ -26,7 +25,6 @@ import {
   type CatalogDisplaySources,
 } from '../domain/models/catalog-merge.ts'
 
-export { accountHasArgon, isArgonModel }
 export {
   buildFallbackCatalog,
   defaultEffortFor,
@@ -42,16 +40,6 @@ export {
   type RawModel,
 } from '../domain/models/parse.ts'
 
-/** Check whether any enabled account in the pool has confirmed access to Argon. */
-export function poolHasArgon(
-  pool?: AccountPoolManager | null,
-  catalog?: ModelCatalog,
-): boolean {
-  if (!pool) return false
-  const accounts = pool.getAccounts().filter((a) => a.enabled)
-  return accounts.some((acc) => accountHasArgon(acc, pool, catalog?.getAccountCatalog(acc.id)))
-}
-
 export type DiscoverFn = (
   signal?: AbortSignal,
   accountId?: string,
@@ -61,6 +49,8 @@ export interface ModelCatalogOptions {
   cacheFile?: string
   agyVersion?: () => string | null
   staggerMs?: () => number
+  /** Fired with brand-new model ids added to an existing discovered catalog. */
+  onNewModelsDiscovered?: (newModelIds: readonly string[]) => void
 }
 
 interface PersistedCatalogDisk {
@@ -78,6 +68,7 @@ export class ModelCatalog {
   private lastAttemptAt = 0
   private readonly accountAttemptAt = new Map<string, number>()
   private persistedAgyVersion: string | null = null
+  private lastDiskMtimeMs = 0
 
   constructor(
     private readonly discover: DiscoverFn,
@@ -119,6 +110,7 @@ export class ModelCatalog {
     const file = this.options.cacheFile
     if (!file || !existsSync(file)) return
     try {
+      this.lastDiskMtimeMs = statSync(file).mtimeMs
       const parsed = JSON.parse(readFileSync(file, 'utf8')) as PersistedCatalogDisk
       if (!parsed || parsed.version !== 1) return
       const liveVer = this.options.agyVersion?.() ?? null
@@ -161,6 +153,23 @@ export class ModelCatalog {
     }
   }
 
+  /**
+   * Re-read `model-catalog.json` when another process/instance updated it on disk.
+   * Keeps long-lived runtimes (such as a shared model registry) in sync with active sessions.
+   */
+  reloadFromDisk(): boolean {
+    const file = this.options.cacheFile
+    if (!file || !existsSync(file)) return false
+    try {
+      const mtimeMs = statSync(file).mtimeMs
+      if (mtimeMs <= this.lastDiskMtimeMs) return false
+      this.hydrateFromDisk()
+      return true
+    } catch {
+      return false
+    }
+  }
+
   private persistToDisk(): void {
     const file = this.options.cacheFile
     if (!file) return
@@ -180,6 +189,7 @@ export class ModelCatalog {
         accounts,
       }
       writeFileAtomicSync(file, JSON.stringify(doc, null, 2), 0o600)
+      try { this.lastDiskMtimeMs = statSync(file).mtimeMs } catch { /* ignore */ }
     } catch {
       // best-effort disk cache
     }
@@ -245,43 +255,20 @@ export class ModelCatalog {
     if (accounts.length === 0 && !pool) {
       return this.current.models
     }
-    const all = this.getAllKnownModels(accounts)
-    const hasAnyArgon = pool ? poolHasArgon(pool, this) : accounts.some((a) => accountHasArgon(a, pool, this.getAccountCatalog(a.id)))
-    return all.filter((entry) => !(isArgonModel(entry.id) && !hasAnyArgon))
+    return this.getAllKnownModels(accounts)
   }
 
-  getModelsForAccount(acc: ManagedAccount, pool?: AccountPoolManager | null): readonly CatalogEntry[] {
+  getModelsForAccount(acc: ManagedAccount, _pool?: AccountPoolManager | null): readonly CatalogEntry[] {
     const accountCat = this.accountCatalogs.get(acc.id)
     if (accountCat && accountCat.source === 'discovered' && accountCat.models.length > 0) {
       return accountCat.models
     }
 
-    // Never pass shared `this.current` to `accountHasArgon` here — a Free
-    // account must not inherit Pro/Ultra's shared catalog Argon access.
-    const hasArgon = accountHasArgon(acc, pool, this.getAccountCatalog(acc.id))
     if (this.current.source === 'discovered' && this.current.models.length > 0) {
-      const filtered = this.current.models.filter((m) => !(isArgonModel(m.id) && !hasArgon))
-      if (hasArgon && !filtered.some((m) => isArgonModel(m.id))) {
-        const argonCandidates = [
-          ...[...this.accountCatalogs.values()]
-            .filter((c) => c.source === 'discovered')
-            .flatMap((c) => c.models),
-          ...buildFallbackCatalog(this.fallbackDefs),
-        ].filter((m) => isArgonModel(m.id))
-        const seen = new Set(filtered.map((m) => m.id))
-        const extra: CatalogEntry[] = []
-        for (const m of argonCandidates) {
-          if (!seen.has(m.id)) {
-            seen.add(m.id)
-            extra.push(m)
-          }
-        }
-        if (extra.length > 0) return [...extra, ...filtered]
-      }
-      return filtered
+      return this.current.models
     }
 
-    return buildFallbackCatalog(this.fallbackDefs).filter((m) => !(isArgonModel(m.id) && !hasArgon))
+    return buildFallbackCatalog(this.fallbackDefs)
   }
 
   get(accountId?: string): Catalog {
@@ -353,6 +340,11 @@ export class ModelCatalog {
       }
     }
     if (!merged.changed && !currentUpgraded) return
+    const newlyAddedIds = target?.source === 'discovered' && merged.nextCatalog
+      ? merged.nextCatalog.models
+        .map((m) => m.id)
+        .filter((id) => !target.models.some((prevEntry) => prevEntry.id === id))
+      : []
     if (merged.nextCatalog) {
       if (accountId) {
         this.accountCatalogs.set(accountId, merged.nextCatalog)
@@ -362,6 +354,7 @@ export class ModelCatalog {
       }
     }
     this.persistToDisk()
+    if (newlyAddedIds.length > 0) this.options.onNewModelsDiscovered?.(newlyAddedIds)
     this.onUpdate?.()
   }
 
@@ -466,7 +459,13 @@ export class ModelCatalog {
           if (merged.nextCurrent) {
             this.setCurrentCatalog(merged.nextCurrent)
           }
+          const newlyAddedIds = prev.source === 'discovered'
+            ? merged.newCatalog.models
+              .map((m) => m.id)
+              .filter((id) => !prev.models.some((prevEntry) => prevEntry.id === id))
+            : []
           this.persistToDisk()
+          if (newlyAddedIds.length > 0) this.options.onNewModelsDiscovered?.(newlyAddedIds)
           if (merged.changed && announce) {
             this.onUpdate?.()
           }

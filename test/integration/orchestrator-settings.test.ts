@@ -1,5 +1,3 @@
-import '../helpers/client-render.ts'
-import { React, renderToStaticMarkup } from '../helpers/client-render.ts'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -8,16 +6,19 @@ import { join } from 'node:path'
 
 import {
   buildOrchestratorSettingsObject,
+  foldOrchestratorModels,
   isOrchestratorModel,
-  isOrchestratorRoleModel,
   mergeOrchestratorIntoAgySettings,
+  ORCHESTRATOR_DISPLAY_NAME,
+  pickAccountOrchestratorSlug,
+  PREFERRED_ORCHESTRATOR_MODEL,
   resolveOrchestratorRoleSlug,
 } from '../../src/common/orchestrator.ts'
+import { resolveModelSlug } from '../../src/domain/models/parse.ts'
 import { agySettingsFilePath, syncOrchestratorSettingsFileAt } from '../../src/runtime/agy/settings-sync.ts'
 import { prepareOrchestratorSettingsForAcp } from '../../src/features/acp/orchestrator-prep.ts'
 import { resolveConfig } from '../../src/common/config.ts'
 import { defaultConfig, type PluginConfig } from '../../src/common/types.ts'
-import { effortLabel } from '../../src/common/reasoning.ts'
 import { buildSpawnArgs, resolveEffectiveAgySettings, type AttemptDeps, type AttemptInput } from '../../src/provider/attempt.ts'
 import { runAgyAttempt } from '../../src/provider/attempt-outcome.ts'
 import { RunRegistry } from '../../src/host/run-registry.ts'
@@ -27,14 +28,6 @@ import { renderStatus } from '../../src/host/commands/status.ts'
 import { registerRoutes } from '../../src/transport/http/router.ts'
 import type { HostServices } from '../../src/host/services.ts'
 import type { Route } from '../../src/transport/http/respond.ts'
-import { orchestratorEffortOptions, orchestratorRoleModels, orchestratorRoleModelsFor, type EffortLabels } from '../../src/client/config-options.ts'
-import { renderOrchestratorRows } from '../../src/client/sections/OrchestratorSettingsRows.ts'
-import { zh } from '../../src/client/locales/zh.ts'
-import { en } from '../../src/client/locales/en.ts'
-
-const createElement = (React as { createElement: (type: unknown, props?: unknown, ...children: unknown[]) => unknown }).createElement
-
-const EFFORT_LABELS: EffortLabels = { auto: 'Auto', level: (id) => effortLabel(id) }
 
 test('isOrchestratorModel identifies orchestrator role slugs and excludes worker models', () => {
   assert.equal(isOrchestratorModel('gemini-pro-orchestrator'), true)
@@ -65,9 +58,8 @@ test('resolveOrchestratorRoleSlug builds tiered slugs and guards fixed-effort mo
     resolveOrchestratorRoleSlug('gemini-3.8-flash', 'xhigh', ['low', 'medium', 'high']),
     'gemini-3.8-flash',
   )
-  // gpt-oss-120b-medium carries `-medium` inside its canonical id and has no selectable effort tiers.
-  assert.equal(resolveOrchestratorRoleSlug('gpt-oss-120b-medium', 'high', []), 'gpt-oss-120b-medium')
-  assert.equal(resolveOrchestratorRoleSlug('gpt-oss-120b-medium', 'high'), 'gpt-oss-120b-medium')
+  // Models with an explicit empty effort list do not get an extra effort suffix appended.
+  assert.equal(resolveOrchestratorRoleSlug('custom-fixed-model', 'high', []), 'custom-fixed-model')
 })
 
 test('buildOrchestratorSettingsObject and mergeOrchestratorIntoAgySettings preserve unrelated keys', () => {
@@ -136,35 +128,6 @@ test('buildOrchestratorSettingsObject and mergeOrchestratorIntoAgySettings prese
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
-})
-
-test('issue #204: the Planner/Executor dropdown follows agy\'s role whitelist', () => {
-  const catalog = [
-    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
-    { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', efforts: ['low', 'medium', 'high'] },
-    { id: 'gemini-4-argon', name: 'Gemini 4 Argon', efforts: ['low', 'medium', 'high'] },
-    { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'] },
-    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high'] },
-    { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'] },
-    { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', efforts: ['low', 'medium', 'high'] },
-    { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
-  ]
-  assert.deepEqual(
-    orchestratorRoleModelsFor('planner', catalog).map((m) => m.id),
-    ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'claude-opus-5-5'],
-  )
-  assert.deepEqual(
-    orchestratorRoleModelsFor('executor', catalog).map((m) => m.id),
-    ['gemini-4-hydrogen', 'claude-sonnet-5-5'],
-  )
-  // Effort suffixes and the agy/ prefix are presentation variants of the same id.
-  assert.equal(isOrchestratorRoleModel('planner', 'gemini-4-neon-xhigh'), true)
-  assert.equal(isOrchestratorRoleModel('planner', 'agy/gemini-4-neon-high'), true)
-  assert.equal(isOrchestratorRoleModel('planner', 'claude-opus-5-5@default'), true)
-  assert.equal(isOrchestratorRoleModel('executor', 'gemini-4-neon'), false)
-  assert.equal(isOrchestratorRoleModel('planner', 'gemini-3.8-flash'), false)
-  // The Btw dropdown is NOT role-scoped and keeps every worker model.
-  assert.equal(orchestratorRoleModels(catalog).includes(catalog[6]!), true)
 })
 
 test('issue #204: syncOrchestratorSettingsFileAt merges settings.json and reports real changes', () => {
@@ -506,6 +469,11 @@ test('HTTP /config validation, /status exposure, and /agy status output cover or
       routes.set(r.path, r.handler)
     },
   }
+  const rawCatalogModels = [
+    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['high'] },
+    { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', efforts: null },
+    { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', efforts: null },
+  ]
   const services = {
     getConfig: () => cfg,
     log: () => undefined,
@@ -517,7 +485,11 @@ test('HTTP /config validation, /status exposure, and /agy status output cover or
     pool: { getPoolData: () => ({ accounts: [], resolvedActiveAccountIds: {} }), getAccounts: () => [], getAccount: () => undefined, setAccountEnabled: () => false },
     quota: {},
     warmup: {},
-    catalog: { get: () => ({ source: 'fallback', models: [], lastError: null }), getAllKnownModels: () => [] },
+    catalog: {
+      get: () => ({ source: 'discovered', models: rawCatalogModels, discoveredAt: 1, lastError: null }),
+      getAllKnownModels: () => rawCatalogModels,
+      getUnion: () => rawCatalogModels,
+    },
     auth: { status: () => ({ phase: 'idle' }) },
     poolAuth: { status: () => ({ phase: 'idle' }) },
     adapter: { effortUnsupportedModels: () => [] },
@@ -579,7 +551,7 @@ test('HTTP /config validation, /status exposure, and /agy status output cover or
   const badEffort = await invoke('/plugins/agy-link/config', 'POST', { key: 'orchestratorPlannerEffort', value: 'turbo' })
   assert.equal(badEffort.status, 400)
 
-  // /status exposes all 4 keys
+  // /status exposes all 4 keys and folds orchestrator entries into one Orchestrator row
   const statusRes = await invoke('/plugins/agy-link/status', 'GET')
   assert.equal(statusRes.status, 200)
   const sj = statusRes.json()
@@ -587,6 +559,13 @@ test('HTTP /config validation, /status exposure, and /agy status output cover or
   assert.equal(sj.orchestratorPlannerEffort, 'xhigh')
   assert.equal(sj.orchestratorExecutorModel, 'gemini-4-hydrogen')
   assert.equal(sj.orchestratorExecutorEffort, 'high')
+  assert.deepEqual(
+    (sj.catalogModels as Array<{ id: string; name: string }>).map((m) => [m.id, m.name]),
+    [
+      ['gemini-4-neon', 'Gemini 4 Neon'],
+      ['gemini-pro-orchestrator-neon', 'Orchestrator'],
+    ],
+  )
 
   // /agy status includes orchestrator summary line
   const md = await renderStatus({
@@ -601,43 +580,6 @@ test('HTTP /config validation, /status exposure, and /agy status output cover or
     runDoctor: async () => '',
   })
   assert.match(md, /- orchestrator: planner=gemini-4-neon-xhigh, executor=gemini-4-hydrogen-high/)
-})
-
-test('client orchestratorRoleModels, orchestratorEffortOptions, and OrchestratorSettingsRows UI work across locales', () => {
-  const catalog = [
-    { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
-    { id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
-    { id: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)', efforts: [] },
-  ]
-  assert.deepEqual(orchestratorRoleModels(catalog).map((m) => m.id), ['gemini-4-neon', 'gpt-oss-120b-medium'])
-  assert.deepEqual(orchestratorEffortOptions('', EFFORT_LABELS, '', catalog), [{ value: '', label: 'Auto' }])
-  assert.deepEqual(orchestratorEffortOptions('', EFFORT_LABELS, 'gpt-oss-120b-medium', catalog), [{ value: '', label: 'Auto' }])
-  assert.deepEqual(
-    orchestratorEffortOptions('xhigh', EFFORT_LABELS, 'gemini-4-neon', catalog).map((o) => o.value),
-    ['', 'low', 'medium', 'high', 'xhigh'],
-  )
-
-  for (const dict of [zh, en]) {
-    const t = (key: string) => (dict as Record<string, string>)[key] ?? key
-    const rows = renderOrchestratorRows(
-      t as never,
-      {
-        orchestratorPlannerModel: 'gemini-4-neon',
-        orchestratorPlannerEffort: 'xhigh',
-        orchestratorExecutorModel: '',
-        orchestratorExecutorEffort: '',
-      },
-      catalog,
-      null,
-      async () => undefined,
-      EFFORT_LABELS,
-    )
-    const html = renderToStaticMarkup(createElement('div', null, ...rows))
-    assert.ok(html.includes(dict['config.orchestratorPlanner']))
-    assert.ok(html.includes(dict['config.orchestratorExecutor']))
-    assert.equal(html.includes('gemini-pro-orchestrator-neon'), false, 'orchestrator slug must not offer itself as planner/executor')
-    assert.ok(html.includes('gemini-4-neon'))
-  }
 })
 
 test('issue #207: prepareOrchestratorSettingsForAcp clears removed seats on disk while keeping unrelated settings', () => {
@@ -675,4 +617,32 @@ test('issue #207: prepareOrchestratorSettingsForAcp clears removed seats on disk
     else process.env.HOME = prevHome
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('foldOrchestratorModels, pickAccountOrchestratorSlug, and resolveModelSlug align single Orchestrator behavior', () => {
+  const folded = foldOrchestratorModels([
+    { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'high'] },
+    { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', efforts: null },
+    { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', efforts: null },
+    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: ['high'] },
+  ])
+  assert.deepEqual(folded, [
+    { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', efforts: ['low', 'high'] },
+    { id: PREFERRED_ORCHESTRATOR_MODEL, name: ORCHESTRATOR_DISPLAY_NAME, efforts: null },
+    { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', efforts: ['high'] },
+  ])
+  assert.equal(pickAccountOrchestratorSlug('gemini-4-neon', ['gemini-pro-orchestrator']), 'gemini-4-neon')
+  assert.equal(
+    pickAccountOrchestratorSlug('gemini-pro-orchestrator-neon', ['gemini-4-neon', 'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator']),
+    'gemini-pro-orchestrator-neon',
+  )
+  assert.equal(
+    pickAccountOrchestratorSlug('gemini-pro-orchestrator-neon', ['gemini-4-carbon', 'gemini-pro-orchestrator']),
+    'gemini-pro-orchestrator',
+  )
+  assert.equal(pickAccountOrchestratorSlug('gemini-pro-orchestrator-neon', undefined, ['gemini-4-carbon-high']), 'gemini-pro-orchestrator')
+  assert.equal(pickAccountOrchestratorSlug('gemini-pro-orchestrator', undefined, ['gemini-4-neon-xhigh']), 'gemini-pro-orchestrator-neon')
+  assert.equal(resolveModelSlug('orchestrator'), PREFERRED_ORCHESTRATOR_MODEL)
+  assert.equal(resolveModelSlug('gemini-pro-orchestrator'), 'gemini-pro-orchestrator')
+  assert.equal(resolveModelSlug('gemini-pro-orchestrator-neon'), 'gemini-pro-orchestrator-neon')
 })

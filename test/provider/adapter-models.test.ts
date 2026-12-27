@@ -150,39 +150,17 @@ test('listModels exposes union of models across all accounts while resolveModel 
     ],
   }, { pool: fakePool as any })
 
-  // 1. With free account active: only models supported by acc_free are listed (argon excluded)
+  // 1. Both models resolve cleanly via the catalog without mutating active account (pure query)
   activeId = 'acc_free'
   const freeModels = await adapter.listModels('antigravity')
   assert.ok(freeModels.some((m) => m.id === 'gemini-3.8-flash'))
-  assert.ok(!freeModels.some((m) => m.id === 'gemini-4-argon'), 'free account without argon must not advertise argon in picker')
+  assert.ok(freeModels.some((m) => m.id === 'gemini-4-argon'))
 
-  // 2. When switched to pro account: argon is listed in the picker
-  activeId = 'acc_pro'
-  const proModels = await adapter.listModels('antigravity')
-  assert.ok(proModels.some((m) => m.id === 'gemini-4-argon'), 'pro account must advertise argon in picker')
-
-  // 3. Resolving gemini-4-argon succeeds from union models without mutating active account (pure query)
+  // 2. Resolving a model succeeds without mutating active account (pure query)
   activeId = 'acc_free'
   const resolved = await adapter.resolveModel('antigravity', 'gemini-4-argon')
   assert.equal(resolved.id, 'gemini-4-argon')
   assert.equal(activeId, 'acc_free', 'resolveModel must remain side-effect free')
-
-  // 3. When NO account in the pool has Argon access, Argon is excluded
-  const fakePoolNoArgon = {
-    ...fakePool,
-    getAccounts: () => [accounts['acc_free']],
-    getPoolData: () => ({ primaryAccountId: 'acc_free', lastActiveAccountId: 'acc_free', accounts: [accounts['acc_free']] }),
-    hasDedicatedGroup: () => false,
-    accountHasArgon: () => false,
-  }
-  const { adapter: adapterNoArgon } = makeAdapter({
-    fallbackModels: [
-      { id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
-      { id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
-    ],
-  }, { pool: fakePoolNoArgon as any })
-  const freeOnlyModels = await adapterNoArgon.listModels('antigravity')
-  assert.ok(!freeOnlyModels.some((m) => m.id === 'gemini-4-argon'), 'pool without any argon accounts must not show gemini-4-argon')
 })
 
 test('N lookups of an unavailable model do not rewrite or mutate the pool', async () => {
@@ -210,7 +188,7 @@ test('N lookups of an unavailable model do not rewrite or mutate the pool', asyn
 
 test('stream error provides unsupported hint when no account has access to the requested family', async () => {
   const fakePool = {
-    getAccounts: () => [{ id: 'acc_free', enabled: true, quotas: {} }],
+    getAccounts: () => [{ id: 'acc_free', enabled: true, quotas: { google: {} } }],
     explainIneligibility: () => 'unsupported' as const,
     isAccountEligible: () => false,
     selectAccount: () => null,
@@ -219,10 +197,10 @@ test('stream error provides unsupported hint when no account has access to the r
   }
   const { adapter } = makeAdapter({}, { pool: fakePool as any })
   await assert.rejects(
-    () => collect(adapter.stream(opts([msg('user', 'hi')], { model: 'gemini-4-argon' }))),
+    () => collect(adapter.stream(opts([msg('user', 'hi')], { model: 'claude-sonnet-5-5' }))),
     (err: any) => {
-      assert.ok(err.message.includes('1 lack argon access'), `expected lack argon access in ${err.message}`)
-      assert.ok(err.message.includes('No enabled account has access to argon'), `expected unsupported hint in ${err.message}`)
+      assert.ok(err.message.includes('1 lack anthropic access'), `expected lack anthropic access in ${err.message}`)
+      assert.ok(err.message.includes('No enabled account has access to anthropic'), `expected unsupported hint in ${err.message}`)
       return true
     },
   )
@@ -241,4 +219,62 @@ test('listModels hides orchestrator entries when showOrchestration=false while r
   assert.deepEqual(ids, ['gemini-4-hydrogen'])
   const resolved = await adapter.resolveModel('antigravity', 'gemini-pro-orchestrator-neon')
   assert.equal(resolved.id, 'gemini-pro-orchestrator-neon')
+  assert.equal(resolved.name, 'Orchestrator')
+})
+
+test('listModels folds multiple orchestrator variants into one Orchestrator row aligned with agy /model', async () => {
+  const { adapter } = makeAdapter({
+    fallbackModels: [
+      { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+      { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+      { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+      { id: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+    ],
+  })
+  const models = await adapter.listModels('antigravity')
+  assert.deepEqual(
+    models.map((m) => [m.id, m.name]),
+    [
+      ['gemini-4-hydrogen', 'Gemini 4 Hydrogen'],
+      ['gemini-pro-orchestrator-neon', 'Orchestrator'],
+      ['claude-opus-5-5', 'Claude Opus 5.5'],
+    ],
+  )
+
+  // Both legacy and preferred slugs resolve with unified Orchestrator label while echoing id.
+  const neonResolved = await adapter.resolveModel('antigravity', 'gemini-pro-orchestrator-neon')
+  assert.equal(neonResolved.id, 'gemini-pro-orchestrator-neon')
+  assert.equal(neonResolved.name, 'Orchestrator')
+  const carbonResolved = await adapter.resolveModel('antigravity', 'gemini-pro-orchestrator')
+  assert.equal(carbonResolved.id, 'gemini-pro-orchestrator')
+  assert.equal(carbonResolved.name, 'Orchestrator')
+
+  // Account/fallback offering only gemini-pro-orchestrator keeps that id with Orchestrator label.
+  const { adapter: carbonOnly } = makeAdapter({
+    fallbackModels: [
+      { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+      { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+    ],
+  })
+  const carbonModels = await carbonOnly.listModels('antigravity')
+  assert.deepEqual(
+    carbonModels.map((m) => [m.id, m.name]),
+    [
+      ['gemini-4-carbon', 'Gemini 4 Carbon'],
+      ['gemini-pro-orchestrator', 'Orchestrator'],
+    ],
+  )
+
+  // Hiding the folded id or bare "orchestrator" hides the single row; legacy selectedModels keeps it visible.
+  const { adapter: hiddenById } = makeAdapter({ hiddenModels: ['gemini-pro-orchestrator-neon'] })
+  assert.equal((await hiddenById.listModels('antigravity')).some((m) => m.id.startsWith('gemini-pro-orchestrator')), false)
+
+  const { adapter: hiddenByAlias } = makeAdapter({ hiddenModels: ['orchestrator'] })
+  assert.equal((await hiddenByAlias.listModels('antigravity')).some((m) => m.id.startsWith('gemini-pro-orchestrator')), false)
+
+  const { adapter: legacySelected } = makeAdapter({ selectedModels: ['gemini-pro-orchestrator'] })
+  assert.deepEqual(
+    (await legacySelected.listModels('antigravity')).map((m) => [m.id, m.name]),
+    [['gemini-pro-orchestrator-neon', 'Orchestrator']],
+  )
 })

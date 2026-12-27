@@ -66,14 +66,9 @@ test('weekly-only (no 5h window) stays Free', () => {
   assert.equal(resolveAccountPlanTier(acc({ quotas: weeklyOnly, planTier: 'free' })), 'free')
 })
 
-test('a dedicated Argon bucket is Pro; a member list naming Argon proves nothing', () => {
-  // 2026-11-24: agy 1.5.15 enumerates "… Gemini 4 Argon …" in the shared Gemini
-  // group's description for EVERY paid plan and no longer emits a separate Argon
-  // group, so the description shape below is all a Pro account looks like too.
-  // Six Pro accounts were badged Ultra purely because of this string.
+test('a paid 5h window is Pro (no quota signal can prove Ultra)', () => {
   assert.equal(inferAccountPlanTier({ quotas: sharedArgon }), 'pro')
   assert.equal(inferAccountPlanTier({ quotas: dedicatedArgon }), 'pro')
-  assert.equal(inferAccountPlanTier({ quotas: dedicatedArgon, dedicatedGroups: ['argon'] }), 'pro')
 })
 
 test('a stale Ultra badge with no Argon evidence at all is corrected to Pro', () => {

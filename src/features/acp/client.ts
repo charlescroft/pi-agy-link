@@ -7,7 +7,8 @@ import { raceAbort, type PermissionMode } from '../../common/types.ts'
 import { preemptAgyAutoUpdate } from '../../host/auto-updater.ts'
 import { killTree } from '../../runtime/agy/process.ts'
 import { consoleOutputEncoding, makeLineDecoder } from '../../runtime/agy/console.ts'
-import { withAgyQuietEnv } from '../../runtime/agy/env.ts'
+import { applySystemProxyFallback, withAgyQuietEnv } from '../../runtime/agy/env.ts'
+import { detectSystemProxy } from '../../runtime/net/system-proxy.ts'
 import { assertProcessIdentity, awaitAuthEvidence, readAuthEmailFromLog, type AuthEvidence } from './identity.ts'
 import {
   describePermissionRequest,
@@ -193,6 +194,8 @@ export class AcpProcess extends EventEmitter {
   private ensureStarted(): void {
     if (this.child !== null) return
     const env = withAgyQuietEnv(this.opts.env ?? process.env)
+    // GUI hosts often lack shell proxy vars (#409): fall back only when none set.
+    applySystemProxyFallback(env, detectSystemProxy, (msg) => this.opts.log?.(`[acp] ${msg}`))
     if (this.opts.preemptAutoUpdate !== false) preemptAgyAutoUpdate(env)
     const args = buildAcpSpawnArgs(this.opts, this.resolveLogFile())
 
@@ -550,7 +553,7 @@ export class AcpProcess extends EventEmitter {
   }
 
   /** Fail-closed close for ownership handoff: waits for active prompt settle and confirms `session/close`. */
-  async closeSessionConfirmed(sessionId: string, timeoutMs = 3_000, signal?: AbortSignal): Promise<boolean> {
+  async closeSessionConfirmed(sessionId: string, timeoutMs = 3_000, signal?: AbortSignal, opts?: { skipCancel?: boolean }): Promise<boolean> {
     const existing = this.closeRequests.get(sessionId)
     if (existing) return existing
     this.emit('session-closing', sessionId)
@@ -564,7 +567,7 @@ export class AcpProcess extends EventEmitter {
       waitPromptSettled: (sid, ms, sig) => waitPromptSettledOnEmitter(this, sid, ms, sig),
       requestClose: async (sid, ms, sig) => { await this.request('session/close', { sessionId: sid }, ms, sig) },
       clearSessionState: (sid) => { this.clearSessionState(sid); this.emit('session-closed', sid) },
-    }, sessionId, timeoutMs, signal)
+    }, sessionId, timeoutMs, signal, opts)
     this.closeRequests.set(sessionId, close)
     try { return await close } finally { this.closeRequests.delete(sessionId) }
   }
@@ -589,9 +592,7 @@ export class AcpProcess extends EventEmitter {
     const c = this.child
     this.initPromise = null
     if (!c) return
-    // Keep `child` until its close event: a late request must fail cleanly
-    // instead of respawning a replacement that the old child's close event
-    // would then wipe out.
+    // Keep `child` until close: a late request must fail, not respawn.
     try { c.stdin?.end() } catch { /* ignore */ }
     killTree(c)
   }

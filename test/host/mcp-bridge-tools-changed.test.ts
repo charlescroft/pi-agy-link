@@ -72,7 +72,7 @@ test('issue #257: /tools includes diagnostic reason when no step binding matches
 for (const scenario of ['early-empty', 'no-empty-epoch', 'delayed-empty'] as const) {
   test(`stdio announces the first binding (${scenario})`, { timeout: 6_000 }, async t => {
     const bridgeScript = resolve('src/host/bridge.mjs')
-    const schemas = TOOLS.schemas()
+    const schemas = [...TOOLS.schemas(), { name: 'notion-create-file-upload', description: 'upload', parameters: { type: 'object' } }]
     const step = { agent: { session: { id: 'stdio' } }, signal: t.signal, schemas,
       toolSet: { view: () => new Map(schemas.map(tool => [tool.name, tool])) } }
     const execute: ToolsServiceLike['execute'] = async ({ calls }) => ({
@@ -158,8 +158,12 @@ for (const scenario of ['early-empty', 'no-empty-epoch', 'delayed-empty'] as con
       assert.deepEqual((await empty).tools, [])
     }
     assert.deepEqual(await receive(), { jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
-    assert.deepEqual((await rpc('tools/list')).tools.map((tool: { name: string }) => tool.name), ['bash'])
+    assert.deepEqual((await rpc('tools/list')).tools.map((tool: { name: string }) => tool.name), ['bash', 'notion-create-file-upload'])
     assert.deepEqual((await rpc('tools/call', { name: 'bash' })).content, [{ type: 'text', text: 'bash' }])
+    // issue #399: a dynamically loaded tool may be called by its original DSH name
+    // when the advertised name was compressed to fit AGY's 64-char limit.
+    assert.deepEqual((await rpc('tools/call', { name: 'notion-create-file-upload' })).content,
+      [{ type: 'text', text: 'notion-create-file-upload' }])
     const bound = await fetch(bridge.url + '/tools', { headers: { ...headers(bridge), 'x-dsh-route': 'process-route' } })
     assert.equal((await bound.json() as { epoch: number }).epoch, 1)
     assert.equal(bridge.toolsEpoch(), 0)
@@ -317,10 +321,16 @@ test('a stale unbind cannot remove a replacement process alias', () => {
   assert.equal(aliases.resolve('process-a'), 'process-a')
 })
 
-test('issue #257: closing the bridge releases every parked waiter', async () => {
+test('issue #257: closing the bridge releases every parked waiter', async t => {
   const bridge = await startMcpBridge({ bridgeScript: '/unused', tools: () => TOOLS, allowlist: () => '' })
+  const waiterParked = gate()
+  const originalWait = ToolChangeHub.prototype.waitForChange
+  t.mock.method(ToolChangeHub.prototype, 'waitForChange', function (this: ToolChangeHub, ...args: Parameters<typeof originalWait>) {
+    waiterParked.open()
+    return originalWait.apply(this, args)
+  })
   const parked = fetch(bridge.url + '/tools/wait?epoch=0&timeoutMs=10000', { headers: headers(bridge) })
-  await new Promise((r) => setTimeout(r, 20))
+  await waiterParked.pending
   await bridge.close()
   const res = await parked
   assert.equal(res.status, 200)

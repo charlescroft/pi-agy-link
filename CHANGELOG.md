@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.3.0 (2026-12-28)
+
+### English
+
+- **Fix Stale Model Catalog / Pool State in Long-Lived Runtimes (`src/host/models.ts`, `src/host/pool.ts`, `src/host/services.ts`, `src/pi/index.ts`)**:
+  - Added mtime-checked `reloadFromDisk()` to `ModelCatalog` (`model-catalog.json`) and `AccountPoolManager` (`pool.json`), and exposed `invalidateConfig()` on `HostServices`.
+  - Updated `refreshModels()` in the Pi provider adapter to invalidate cached config and reload both `pool.json` and `model-catalog.json` before calling `refreshIfNeeded()`, ensuring long-lived shared runtimes (such as PiCrust's sidecar) immediately see newly discovered models and visibility changes.
+  - Bundled upstream's new lazy `dist/undici-runtime.cjs` entry in `scripts/build-pi.mjs` and included it in `package.json` `files`.
+- **Sync Upstream `dsh-agy-link` (`v0.6.179` → `v0.6.202`)**:
+  - Added `gemini-helium` support (`PREFERRED_GEMINI_HELIUM`, fallback catalog entry, `pickPreferredGemini`) and `onNewModelsDiscovered` auto-include for `selectedModels`.
+  - Removed retired `argon` / `openai` family references in `src/pi/index.ts`, folded unified Orchestrator entries, and pulled in upstream ACP native steer, multi-folder workspace fixes, quota refill fixes, media capability modules, and performance optimizations.
+- **License**:
+  - Synced upstream `MIT + NO CLAUDE License (MITNC-1.0)` (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`) and updated `package.json` `license` to `SEE LICENSE IN LICENSE`.
+
+### 中文
+
+- **修复长驻运行时中模型目录与账号池缓存过期的问题（`src/host/models.ts`、`src/host/pool.ts`、`src/host/services.ts`、`src/pi/index.ts`）**：
+  - 为 `ModelCatalog`（`model-catalog.json`）和 `AccountPoolManager`（`pool.json`）新增基于 `mtimeMs` 检测的 `reloadFromDisk()`，并在 `HostServices` 上暴露 `invalidateConfig()`。
+  - 在 Pi provider 的 `refreshModels()` 中先失效配置缓存并从磁盘重载 `pool.json` 和 `model-catalog.json`，确保长驻共享运行时（如 PiCrust sidecar）能立即看到最新发现的模型与可见性变更。
+  - 在 `scripts/build-pi.mjs` 和 `package.json` `files` 中补充打包上游新增的 `dist/undici-runtime.cjs`。
+- **同步上游 `dsh-agy-link`（`v0.6.179` → `v0.6.202`）**：
+  - 支持最新 `gemini-helium` 模型与 `onNewModelsDiscovered` 自动加入 `selectedModels`。
+  - 清理 `src/pi/index.ts` 中已退役的 `argon` / `openai` 枚举引用，合入统一 Orchestrator 折叠、ACP 原生 steer、多文件夹工作区修复、配额刷新与性能优化等上游更新。
+- **许可证**：
+  - 同步上游 `MIT + NO CLAUDE License (MITNC-1.0)`（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`），并更新 `package.json` 的 `license` 字段为 `SEE LICENSE IN LICENSE`。
+
 ## 2.2.0 (2026-12-19)
 
 ### English

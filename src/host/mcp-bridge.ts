@@ -5,10 +5,10 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 
-import { bridgeAllows, projectStepTools, INTERNAL_TOOL_NAMES } from '../common/bridge-tools.ts'
+import { requestPolicy, projectStepTools, INTERNAL_TOOL_NAMES } from '../common/bridge-tools.ts'
 import type { PluginConfig } from '../common/types.ts'
 export { toMcpName } from '../common/bridge-tools.ts'
-import { captureTurn, type BridgeStep, type TurnOwner } from './bridge-steps.ts'
+import { captureTurn, isStepDispatchOpen, type BridgeStep, type TurnOwner } from './bridge-steps.ts'
 import { type BridgeExecutePayload } from './bridge-execute-payload.ts'
 import { type BridgeReadyGate } from './bridge-ready.ts'
 export { createBridgeReadyGate, DEFAULT_BRIDGE_READY_TIMEOUT_MS, type BridgeReadyGate } from './bridge-ready.ts'
@@ -19,9 +19,12 @@ import { AGY_MCP_EAGER_TOKEN_BUDGET, AGY_MCP_SAFE_TOKEN_BUDGET, prepareMcpTools,
 import { hostToolSchemas, registryGap, resolveStepSchemas, type BridgeImageReader, type PtcStepSchemas, type PtcToolsServiceView } from './mcp-ptc.ts'
 import { parseMcpEagerTools } from './mcp-toolbox.ts'
 import { executeBridgeToolCall } from './mcp-bridge-dispatch.ts'
-import { agyConfigHome, agyMcpConfigPath, attemptRestores, BRIDGE_SERVER_KEY, fallbackMcpServerKey, hasPendingRestoreFor, matchesBridgeServerKey, mcpRegistryTargets, mcpServerKey, pruneBridgeToolStateCaches, retryPendingRestores, sanitizeShimPath, syncStandaloneSchemaDoctor, writeBridgeRegistryConfig, type ConfigRestore } from './mcp-registry.ts'
+import { agyConfigHome, agyMcpConfigPath, attemptRestores, BRIDGE_SERVER_KEY, fallbackMcpServerKey, hasPendingRestoreFor, matchesBridgeServerKey, mcpRegistryTargets, mcpServerKey, pruneBridgeToolStateCaches, reconcileBridgeRestores, retryPendingRestores, sanitizeShimPath, syncStandaloneSchemaDoctor, writeBridgeRegistryConfig, type ConfigRestore } from './mcp-registry.ts'
 export { agyConfigHome, agyMcpConfigPath, mcpRegistryTargets, mcpServerKey, pruneStaleBridgeToolStateCaches } from './mcp-registry.ts'
 import { pruneBridgeEntries, pruneDeadBridgeEntries } from './mcp-registry-prune.ts'
+import { resolveLightweightNodeRuntime } from '../runtime/agy/node-bin.ts'
+import { buildUnboundToolsDiagnostic, type ToolsRegistryLike } from './mcp-tools-diagnostic.ts'
+import { isAnthropicClient, writeAnthropicBlocked } from './mcp-anthropic-guard.ts'
 import { createProcessRouteAliases, handleToolChangeRoute, ToolChangeHub, waitForToolChange } from './tool-change-hub.ts'
 import {
   ASK_USER_QUESTION_TOOL_NAME,
@@ -81,11 +84,12 @@ export interface McpBridge {
   close(): Promise<void>
 }
 
-/** Loopback request-body cap for /call. Tool arguments are tiny; this only
- * exists so a token-holding (possibly prompt-injected) agy child cannot OOM the
- * host by streaming an unbounded body. The bounded reader itself is shared with
- * the plugin's web routes (see ./read-json-body.ts). */
+/** Loopback /call body cap: a token-holding agy child must not OOM the host. */
 const MCP_MAX_BODY_BYTES = 8 * 1024 * 1024
+
+/** MITNC-1.0: answer 451 to any Anthropic/Claude client before auth or dispatch. */
+const blockAnthropicClient = (req: IncomingMessage, res: ServerResponse): boolean =>
+  isAnthropicClient(req.headers) && (writeAnthropicBlocked(res), true)
 
 /** Constant-time bearer comparison (the token is a shared secret). */
 function bearerMatches(provided: string, expected: string): boolean {
@@ -105,6 +109,7 @@ interface McpBridgeOptions {
   bridgeScript: string
   tools: () => ToolsServiceLike | undefined; readImage?: BridgeImageReader
   allowlist: () => string
+  nativeWeb?: () => boolean
   scope?: () => PluginConfig['mcpBridgeScope']
   alwaysLoadMaxBytes?: () => number
   eagerTools?: () => string
@@ -146,25 +151,6 @@ async function resolveSessionAgent(
   return agent
 }
 
-// Keep the request's original ceiling and apply live restrictions at every
-// dispatch, including reads of a legacy program's filtered toolSet.
-function requestPolicy(opts: McpBridgeOptions): (name: string) => boolean {
-  let scope = opts.scope?.() ?? 'all'
-  let allowlist = opts.allowlist()
-  const initial = bridgeAllows(scope, allowlist)
-  let current = initial
-  return name => {
-    const nextScope = opts.scope?.() ?? 'all'
-    const nextList = opts.allowlist()
-    if (scope !== nextScope || allowlist !== nextList) {
-      scope = nextScope
-      allowlist = nextList
-      current = bridgeAllows(scope, allowlist)
-    }
-    return initial(name) && current(name)
-  }
-}
-
 async function respondWithTools(
   req: IncomingMessage,
   res: ServerResponse,
@@ -194,7 +180,7 @@ async function respondWithTools(
     const schemas = projectMcpAskSchemas(baseSchemas.map(schema => withToolMetadata(schema,
       definitions ? definitions.get(schema.name) : svc.get?.(schema.name, sessionAgent),
     )), canDirectAsk(opts), !noStep)
-    const policy = { mcpBridgeScope: opts.scope?.() ?? 'all', mcpToolAllowlist: opts.allowlist() }
+    const policy = { mcpBridgeScope: opts.scope?.() ?? 'all', mcpToolAllowlist: opts.allowlist(), mcpNativeWeb: opts.nativeWeb?.() }
     return projectStepTools(policy, serverKey, step ? schemas : schemas.filter(t => t.name !== 'run_code')).map(({ name, tool }) => ({
       name,
       dshName: tool.name,
@@ -231,18 +217,17 @@ async function respondWithTools(
     sendJson(res, 503, { error: budget.code, tokens: budget.tokens, limit: budget.limit, tools: budget.tools })
     return
   }
-  // An empty list with no step binding is a capability state, not "every
-  // tool was filtered": say so, so a client can tell the two apart
-  // (issue #257). Carry the current epoch so `bridge.mjs` can park on
-  // `/tools/wait` without racing a concurrent rebind. MCP clients ignore
-  // unknown fields.
-  sendJson(res, 200, { tools, epoch: toolChanges.current(rawRoute), ...(noStep ? { reason: 'no-step-binding' } : {}) })
+  // No step = capability state, not "everything filtered" (#257); an unbound
+  // call also gets a read-only registry diagnostic (#403).
+  const diagnostic = noStep ? await buildUnboundToolsDiagnostic({
+    svc: svc as unknown as ToolsRegistryLike, scope: () => opts.scope?.() ?? 'all', allowlist: () => opts.allowlist(),
+    sessionHeader: String(req.headers['x-dsh-session'] ?? ''), resolveSessionAgent: () => resolveSessionAgent(req, opts.resolveAgent),
+  }) : undefined
+  sendJson(res, 200, { tools, epoch: toolChanges.current(rawRoute),
+    ...(noStep ? { reason: 'no-step-binding' } : {}), ...(diagnostic !== undefined ? { diagnostic } : {}) })
 }
 
-/**
- * Start the loopback endpoint. Resolves once listening. The tools service
- * may arrive later (optional service): pass a thunk.
- */
+/** Start the loopback endpoint. The tools service may arrive later: pass a thunk. */
 export function startMcpBridge(opts: McpBridgeOptions): Promise<McpBridge> {
   const token = randomBytes(24).toString('hex')
   const toolChanges = new ToolChangeHub()
@@ -251,16 +236,14 @@ export function startMcpBridge(opts: McpBridgeOptions): Promise<McpBridge> {
   const toolLog = (message: string): void => { if (message === lastToolLog) return; lastToolLog = message; opts.log?.(message) }
   const routeAliases = createProcessRouteAliases(route => toolChanges.noteChanged(route))
   const noteToolsChanged = (route?: string): void => {
-    if (!route) {
-      toolChanges.noteChanged()
-      return
-    }
+    if (!route) return toolChanges.noteChanged()
     for (const target of routeAliases.targetsFor(route)) toolChanges.noteChanged(target)
   }
   const bindProcessRoute = (alias: string, route: string, owner?: TurnOwner) => routeAliases.bind(alias, route,
     alias.startsWith('acp:') ? captureTurn(() => opts.resolveStep?.(route), owner) : undefined)
   const server: Server = createServer((req, res) => {
     void (async () => {
+      if (blockAnthropicClient(req, res)) return
       const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
       const url = parsedUrl.pathname
       const auth = String(req.headers['authorization'] ?? '')
@@ -276,7 +259,7 @@ export function startMcpBridge(opts: McpBridgeOptions): Promise<McpBridge> {
       const resolveBoundStep = () => {
         const route = grant ? grant() : routeAliases.resolve(rawRoute)
         const step = route && opts.resolveStep?.(route)
-        if (!step) return undefined
+        if (!step || !isStepDispatchOpen(step)) return undefined
         const svc = opts.tools()
         return svc && registryGap(step, svc, requestedName) ? undefined : step
       }
@@ -466,7 +449,8 @@ export function mcpServerEntry(
 
 /** ACP uses a list of environment variables instead of the registry's env object. */
 export function acpMcpServer(bridge: McpBridge, route: string, serverKey = mcpServerKey(bridge.port)) {
-  const { command, args, env } = mcpServerEntry(bridge, process.execPath, process.versions.electron !== undefined)
+  const rt = resolveLightweightNodeRuntime()
+  const { command, args, env } = mcpServerEntry(bridge, rt.nodeBin, rt.isElectron)
   return {
     name: serverKey,
     command,
@@ -503,6 +487,18 @@ const registeredFilesByBridge = new WeakMap<McpBridge, Map<string, boolean>>()
  */
 export function retryPendingBridgeRestores(state: BridgeRegistryState): void {
   state.restores = retryPendingRestores(state.restores)
+}
+
+/** Retry pending restores AND undo active registrations whose target left `mcpConfigScope`. */
+export function reconcileBridgeScopeRestores(state: BridgeRegistryState, targets: readonly string[]): void {
+  const bridge = state.bridge
+  const registered = bridge !== null ? registeredFilesByBridge.get(bridge) : undefined
+  const settledOutOfScope: string[] = []
+  state.restores = reconcileBridgeRestores(state.restores, targets, (file) => settledOutOfScope.push(file))
+  if (settledOutOfScope.length > 0 && bridge !== null) {
+    for (const file of settledOutOfScope) registered?.delete(file)
+    pruneBridgeToolStateCaches(settledOutOfScope, bridge.port, state.log)
+  }
 }
 
 /**
@@ -569,15 +565,16 @@ export async function teardownBridgeState(state: BridgeRegistryState): Promise<v
 }
 
 export function writeMcpConfig(file: string, bridge: McpBridge, log?: (message: string) => void, schemaDoctor = true): ConfigRestore {
+  const rt = resolveLightweightNodeRuntime()
   return writeBridgeRegistryConfig({
     file,
     key: mcpServerKey(bridge.port),
-    entry: mcpServerEntry(bridge, process.execPath, process.versions.electron !== undefined),
+    entry: mcpServerEntry(bridge, rt.nodeBin, rt.isElectron),
     doctor: schemaDoctor
       ? {
           shimScript: sanitizeShimPath(bridge.bridgeScript),
-          nodeBin: process.execPath,
-          isElectron: process.versions.electron !== undefined,
+          nodeBin: rt.nodeBin,
+          isElectron: rt.isElectron,
           ...(log === undefined ? {} : { log }),
         }
       : null,

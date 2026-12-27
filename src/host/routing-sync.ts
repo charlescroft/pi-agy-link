@@ -1,8 +1,9 @@
 // Synchronize host runtime caches, ACP pool eviction, and live waterfall waiters
 // when routing-relevant config keys change.
-import { extractKeyIdsFromUnified, extractOAuthIdsFromUnified } from '../common/credential-order.ts'
+import { extractAppIdsFromUnified, extractKeyIdsFromUnified, extractOAuthIdsFromUnified } from '../common/credential-order.ts'
 import { GEMINI_KEY_ACCOUNT_ID } from '../common/pool-types.ts'
 import { ensureGeminiKeyHome } from './gemini-key-store.ts'
+import { quarantineIsolatedKeychain } from './runner.ts'
 import type { HostServices } from './services.ts'
 
 /** Apply side effects when a routing-related configuration key is written. */
@@ -10,6 +11,7 @@ export function handleRoutingConfigChange(services: HostServices, key: string, v
   if (key === 'poolSelectionPolicy') {
     services.pool.resetActivePointersForPolicyChange?.()
     services.geminiKeys?.clearActivePin?.()
+    services.geminiApp?.clearActive()
     services.notifyPicker()
     services.routingBus?.notify()
     return
@@ -23,9 +25,14 @@ export function handleRoutingConfigChange(services: HostServices, key: string, v
         const keyIds = extractKeyIdsFromUnified(tokens, new Set(services.geminiKeys.getPool().keys.map((k) => k.id)))
         if (keyIds.length > 0) services.geminiKeys.reorderKeys?.(keyIds)
       }
+      if (services.geminiApp) {
+        const appIds = extractAppIdsFromUnified(tokens, new Set(services.geminiApp.pool.getAccounts().map((a) => a.id)))
+        if (appIds.length > 0) services.geminiApp.reorderAccounts(appIds)
+      }
     }
     services.pool.resetActivePointersForPolicyChange?.()
     services.geminiKeys?.clearActivePin?.()
+    services.geminiApp?.clearActive()
     services.notifyPicker()
     services.routingBus?.notify()
     return
@@ -48,7 +55,7 @@ export function handleRoutingConfigChange(services: HostServices, key: string, v
     services.routingBus?.notify()
     return
   }
-  if (key === 'mcpEagerTools') {
+  if (key === 'mcpEagerTools' || key === 'mcpNativeWeb') {
     services.bridgeState?.bridge?.noteToolsChanged()
     return
   }
@@ -57,12 +64,30 @@ export function handleRoutingConfigChange(services: HostServices, key: string, v
     services.routingBus?.notify()
     return
   }
+  if (key === 'macFileAuthOnly') {
+    if (value === true && process.platform === 'darwin') {
+      let quarantined = 0
+      for (const acc of services.pool.getAccounts()) {
+        if (acc.systemHome) {
+          if (acc.enabled) services.pool.setAccountEnabled(acc.id, false)
+        } else if (acc.dir) {
+          if (quarantineIsolatedKeychain(acc.dir)) quarantined++
+        }
+      }
+      if (quarantined > 0) {
+        services.log(`quarantined legacy isolated keychain(s) for ${quarantined} pool account(s) (macFileAuthOnly)`)
+      }
+      services.notifyPicker()
+    }
+    return
+  }
   if (
     key === 'poolFallbackOrder' ||
     key === 'useG1Credits' ||
     key === 'poolResetWaitMs' ||
     key === 'autoFallbackModel' ||
-    key === 'proxyUrl'
+    key === 'proxyUrl' ||
+    key === 'paidMediaFallback'
   ) {
     services.routingBus?.notify()
   }

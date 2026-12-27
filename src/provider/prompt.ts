@@ -23,6 +23,12 @@ import { ASK_BRIDGE_PREFIX, askAnswerPrompt, askQuestionsOfCall } from '../host/
 import { stageHistoricalAttachments, stageLivePromptMedia } from './history-media.ts'
 import { plannedWatermarks, systemDelta, systemPrefix, type SystemWatermarks } from './system-budget.ts'
 import { deliverSystemPrompt } from './system-delivery.ts'
+import {
+  extractRuntimeWorkspaceDirs,
+  mergeWorkspaceDirs,
+  WORKSPACE_DIRS_SNAPSHOT_KEY,
+  workspaceDirsContextText,
+} from './workspace-dirs.ts'
 import { extractLeadingAgySlash, formatWithLeadingAgySlash } from './leading-slash.ts'
 import type { PurposePolicy } from './purpose-policy.ts'
 import { currentTurnHumanMessages } from './prompt-identity.ts'
@@ -87,15 +93,18 @@ function bridgeRouting({ bridgeServer: server, routingTools, cfg, options, ctx }
   const names = exposed.map(t => t.name).join(', ')
   // Bound the hint for large registries. The server's actual catalog remains authoritative.
   const listed = names.length <= 640 ? names : 'the operations listed by this server'
-  const scope = cfg.mcpBridgeScope === 'all' && !cfg.mcpToolAllowlist.trim() ? ' in workspace and DSH tasks' : ''
+  const scope = cfg.mcpBridgeScope === 'all' && !cfg.mcpNativeWeb && !cfg.mcpToolAllowlist.trim() ? ' in workspace and DSH tasks' : ''
   let hint = `Only for ${listed}${scope} always use MCP server ${server} with its advertised tool names and schemas.`
-  if (cfg.mcpBridgeScope === 'host-only') hint += ' Use native AGY workspace readers where permitted.'
+  if (cfg.mcpBridgeScope === 'host-only') hint += ' Use native AGY workspace file, image, and terminal tools where permitted.'
+  if (cfg.mcpNativeWeb) hint += ' Use native AGY web search and fetch where permitted.'
   hint += ' Respect plan limits. Report missing tools or denials. Never bypass restrictions or read MCP config files.'
   if (colliding.length) {
     const labels = colliding.map(({ tool, name }) => tool.name === name ? name : `${tool.name} (MCP name ${name})`)
     hint += ` For workspace operations with ${labels.join(', ')}, you MUST use MCP server ${server}. Never call AGY's same-named built-in tools for these operations.`
   }
-  hint += ' Only for exact context-transfer or media files staged by the adapter, use AGY built-in read_file/view_file as indicated, never DSH MCP. Do not browse adjacent files.'
+  hint += cfg.mcpBridgeScope === 'host-only'
+    ? ' For context-transfer or media files staged by the adapter, use AGY built-in read_file/view_file only on the exact indicated paths, never DSH MCP. Do not browse adjacent files.'
+    : ' Only for exact context-transfer or media files staged by the adapter, use AGY built-in read_file/view_file as indicated, never DSH MCP. Do not browse adjacent files.'
   return { hint: hint + '\n\n', skill: exposed.some(({ tool }) => tool.name === 'skill') }
 }
 
@@ -120,10 +129,37 @@ function trailingSpanOf(messages: readonly Message[]): { lastAssistantIdx: numbe
  * pure-text aux calls: their neutral cwd is deliberately empty and re-adding it
  * would reintroduce project context.
  */
-function resolveAddDirs(workspaceRoot: string, stagedDirs: string[], neutralAuxWorkspace: boolean): string[] {
+function resolveAddDirs(
+  workspaceRoot: string,
+  extraWorkspaceDirs: readonly string[],
+  stagedDirs: string[],
+  neutralAuxWorkspace: boolean,
+): string[] {
   if (neutralAuxWorkspace) return [...stagedDirs]
-  if (workspaceRoot === '') return stagedDirs
-  return stagedDirs.includes(workspaceRoot) ? stagedDirs : [workspaceRoot, ...stagedDirs]
+  const dirs: string[] = []
+  const push = (dir: string): void => {
+    const trimmed = dir.trim()
+    if (trimmed !== '' && !dirs.includes(trimmed)) dirs.push(trimmed)
+  }
+  push(workspaceRoot)
+  for (const dir of extraWorkspaceDirs) push(dir)
+  for (const dir of stagedDirs) push(dir)
+  return dirs
+}
+
+function resolveExtraWorkspaceDirs(ctx: CallContext, cfg: PluginConfig, messages: readonly Message[]): string[] {
+  if (ctx.neutralAuxWorkspace || cfg.workspaceRoot !== '') return []
+  return mergeWorkspaceDirs(ctx.workspaceRoot, ctx.workspaceDirs, extractRuntimeWorkspaceDirs(messages))
+}
+
+function workspaceDirsDeltaText(
+  isAux: boolean,
+  forward: boolean,
+  extraDirs: readonly string[],
+  binding: SessionBinding | undefined,
+): string | undefined {
+  if (isAux || forward) return undefined
+  return workspaceDirsContextText(extraDirs, binding?.sentSnapshotHashes?.[WORKSPACE_DIRS_SNAPSHOT_KEY] !== undefined)
 }
 
 /** Never reuse a mounted prefix across a root switch. Expired legacy
@@ -222,10 +258,12 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
   // The skill menu follows the exposed tool, independently of host instructions.
   // An explicit empty system prevents fallback to system messages in catalog-only mode.
   const skillCatalog = !isAux && bridge?.skill ? messages.findLast(isSkillCatalog) : undefined
+  const extraWorkspaceDirs = resolveExtraWorkspaceDirs(ctx, cfg, messages)
+  const workspaceSnapshot = workspaceDirsDeltaText(isAux, forward, extraWorkspaceDirs, bindingForDelta)
   const makeDelta = (previous?: SessionBinding) => systemDelta(
-    forward ? options.system : '', messages, cfg.cloakSystemPrompt, forward && !isAux, previous, skillCatalog,
+    forward ? options.system : '', messages, cfg.cloakSystemPrompt, forward && !isAux, previous, skillCatalog, workspaceSnapshot,
   )
-  const delta = forward || skillCatalog ? makeDelta(bindingForDelta) : undefined
+  const delta = forward || skillCatalog || workspaceSnapshot !== undefined ? makeDelta(bindingForDelta) : undefined
   const maxBytes = promptBudgetBytes(cfg)
   if (delta && !isAux) {
     const prefixExpired = Boolean(bindingForDelta?.prefixFilesExpireAt && bindingForDelta.prefixFilesExpireAt <= Date.now())
@@ -256,7 +294,7 @@ export async function buildPromptPlan(input: PromptPlanInput, freshConversation 
     const overhead = Math.max(0, resolvedBinding.contextOverheadTokens ?? 0)
     compactionNotice.afterTokens = Math.max(100, estimatePromptTokens(prompt) + overhead)
   }
-  const addDirs = resolveAddDirs(workspaceRoot, stagedDirs, neutralAuxWorkspace)
+  const addDirs = resolveAddDirs(workspaceRoot, extraWorkspaceDirs, stagedDirs, neutralAuxWorkspace)
   return {
     prompt, stagedDirs, addDirs, binding, bindingKey, persistBinding, sessionAccountKey,
     ...(delta ? plannedWatermarks(delta) : {}),

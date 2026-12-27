@@ -336,7 +336,9 @@ test('prompt assembly uses real user task instead of trailing time context', asy
 
 test('plan approval continues execution via agy (drops --mode plan) while dismissal stops cleanly', async () => {
   const { adapter, store } = makeAdapter({ permissionMode: 'accept-edits' })
-  store.set('sess-plan:primary', { conversationId: 'conv-plan-1', lastMessageCount: 2, updatedAt: Date.now() })
+  // Only the prior user message ('make a plan') was already sent; the bridge
+  // approval tool-result at index 1 is the new trailing message to forward.
+  store.set('sess-plan:primary', { conversationId: 'conv-plan-1', lastMessageCount: 1, updatedAt: Date.now() })
   const argsFile = join(workDir, 'args-plan-exec.json')
   process.env.FAKE_AGY_MODE = 'ok'
   process.env.FAKE_AGY_ARGS_FILE = argsFile
@@ -397,4 +399,24 @@ test('isRealHumanTurnStart skips tool continuations, synthetic harness messages,
   assert.equal(isRealHumanTurnStart([assistant, timeCtx]), false, 'synthetic harness message must not reset timers')
   assert.equal(isRealHumanTurnStart([assistant, wakeNotice]), false, 'agy-link wake notice must not reset timers')
   assert.equal(isRealHumanTurnStart([assistant, wakeNotice, timeCtx]), false, 'trailing synthetic context after wake notice must not reset timers')
+})
+
+test('first-contact prompt yields to later turns when agy native compaction replays seed turn', async () => {
+  const { adapter } = makeAdapter({ contextTransferFileAboveBytes: 5_000_000 })
+  process.env.FAKE_AGY_MODE = 'ok'
+  const argsFile = join(workDir, 'args-wrap-scope.json')
+  process.env.FAKE_AGY_ARGS_FILE = argsFile
+  await runTurn(adapter, [
+    msg('user', 'q1'),
+    msg('assistant', 'a1'),
+    msg('user', 'q2'),
+  ])
+  const argv = JSON.parse(readFileSync(argsFile, 'utf8')) as string[]
+  const prompt = argv[argv.indexOf('-p') + 1] ?? ''
+  assert.equal(
+    prompt.includes('answer this and only this'),
+    false,
+    'seed wrapper must not include unconditional directive that hijacks future compacted checkpoints',
+  )
+  assert.ok(prompt.includes('seed turn only'))
 })
