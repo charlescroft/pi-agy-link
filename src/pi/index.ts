@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from '@earendil-works/pi-coding-agent'
@@ -39,6 +40,43 @@ import {
 
 export const AGY_PROVIDER_ID = 'agy-link'
 export const AGY_PROVIDER_NAME = 'Antigravity (agy CLI)'
+
+/**
+ * When Pi's global `settings.json` uses an explicit `enabledModels` allow-list
+ * that already includes `agy-link/*` entries, ensure the given model ids are
+ * also present so newly discovered or unhidden AGY models are not silently
+ * filtered out by Pi / PiCrust's model picker.
+ */
+function ensureModelsInPiEnabledList(modelIds: readonly string[]): void {
+  const ids = modelIds.map((s) => s.trim()).filter(Boolean)
+  if (ids.length === 0) return
+  try {
+    const agentDir = (process.env.PI_CODING_AGENT_DIR || '').trim() || join(homedir(), '.pi', 'agent')
+    const settingsFile = join(agentDir, 'settings.json')
+    if (!existsSync(settingsFile)) return
+    const raw = JSON.parse(readFileSync(settingsFile, 'utf8')) as Record<string, unknown>
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.enabledModels) || raw.enabledModels.length === 0) {
+      return
+    }
+    const list = raw.enabledModels.filter((x): x is string => typeof x === 'string')
+    const prefix = `${AGY_PROVIDER_ID}/`
+    if (!list.some((x) => x.startsWith(prefix))) return
+    const existing = new Set(list)
+    const toAdd: string[] = []
+    for (const id of ids) {
+      const ref = `${prefix}${id}`
+      if (!existing.has(ref)) {
+        existing.add(ref)
+        toAdd.push(ref)
+      }
+    }
+    if (toAdd.length === 0) return
+    const next = { ...raw, enabledModels: [...list, ...toAdd] }
+    writeFileAtomicSync(settingsFile, JSON.stringify(next, null, 2) + '\n')
+  } catch {
+    // Best-effort sync; never break provider registration or commands.
+  }
+}
 
 interface AgyWidgetModelQuota {
   name: string
@@ -2372,6 +2410,11 @@ export default function (pi: ExtensionAPI): void {
         return
       }
       if (sub === 'hidden-models') {
+        const prevHidden = new Set(
+          (Array.isArray(services.getConfig().hiddenModels) ? services.getConfig().hiddenModels : [])
+            .map((s: string) => s.trim())
+            .filter(Boolean),
+        )
         const raw = rest.join(' ').trim()
         const list =
           !raw || raw === 'clear' || raw === 'none'
@@ -2380,7 +2423,12 @@ export default function (pi: ExtensionAPI): void {
                 .split(',')
                 .map((s: string) => s.trim())
                 .filter(Boolean)
+        const nextHidden = new Set(list)
+        const unhidden = [...prevHidden].filter((id) => !nextHidden.has(id))
         services.setOverride('hiddenModels', list)
+        if (unhidden.length > 0) {
+          ensureModelsInPiEnabledList(unhidden)
+        }
         registerAgyProvider()
         publishAgyUi(ctx, services)
         emitOutput(ctx, list.length > 0 ? `Hidden models: ${list.join(', ')}` : 'Cleared hidden models')

@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.3.1 (2026-12-29)
+
+### English
+
+- **Sync Unhidden AGY Models to Pi `enabledModels` (`src/pi/index.ts`)**:
+  - When `/agy hidden-models` removes a model from `hiddenModels` and `~/.pi/agent/settings.json` uses an explicit `enabledModels` allow-list containing `agy-link/*`, `pi-agy-link` now ensures `agy-link/<id>` is also added to `enabledModels` so newly enabled models (such as `gemini-helium`) appear immediately in Pi and PiCrust.
+- **Fix npm Publish CI (`package-lock.json`)**:
+  - Normalized `registry.npmmirror.com` tarball URLs in `package-lock.json` to `registry.npmjs.org` so `npm ci` passes under npm 11+ (`EALLOWREMOTE`).
+
+### 中文
+
+- **取消隐藏模型时同步写入 Pi `enabledModels`（`src/pi/index.ts`）**：
+  - 当通过 `/agy hidden-models` 取消隐藏模型，且 `~/.pi/agent/settings.json` 存在包含 `agy-link/*` 的显式 `enabledModels` 白名单时，自动将 `agy-link/<id>` 同步写入 `enabledModels`，避免 `gemini-helium` 等新模型在启用后仍被模型选择器过滤。
+- **修复 NPM 发布 CI（`package-lock.json`）**：
+  - 将 `package-lock.json` 中的 `registry.npmmirror.com` 地址统一修正为 `registry.npmjs.org`，解决 npm 11+ 下 `npm ci` 触发 `EALLOWREMOTE` 失败的问题。
+
 ## 2.3.0 (2026-12-28)
 
 ### English
